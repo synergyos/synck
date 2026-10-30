@@ -880,14 +880,14 @@ after it. Subitems live in their owner's ledger; they are not items.
 
 | Family | Events | Subitems |
 | --- | --- | --- |
-| TASK_LIST | `CREATE`, `SET_TITLE`, `SET_LINK`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE`, `FEDERATE` | `TASK` and `TASK.COMMENT`: `CREATE`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE` |
+| TASK_LIST | `CREATE`, `SET_TITLE`, `SET_LINK`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE`, `FEDERATE` | `TASK`: `CREATE`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE`. `TASK.COMMENT`: `CREATE` |
 | TASK | `CREATE`, `SET_METADATA`, `SET_CONTEXT`, `CAPTURE_EMAIL`, `TRASH`, `RESTORE`, `TOMBSTONE` | `COMMENT`: `CREATE` |
 | CHAT | `CREATE`, `SET_TITLE`, `SET_LINK`, `SET_METADATA`, `SET_PROFILE`, `ADD_ASSISTANT`, `REMOVE_ASSISTANT`, `UPSERT_USER_PARTICIPANT`, `REMOVE_USER_PARTICIPANT`, `TRASH`, `RESTORE`, `TOMBSTONE`, `FEDERATE` | `MESSAGE` and `MESSAGE.REACTION`: `CREATE`, `SET_CONTENT`, `TRASH`, `RESTORE`, `TOMBSTONE`. `MESSAGE.ATTACHMENT` and `FILE`: those and `SET_METADATA`. `MESSAGE.FILE_REF` and `FILE_FOLDER`: `CREATE`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE` |
 | LOCAL_COMPANION | `CREATE`, `SET_LINK`, `SET_METADATA`, `TOMBSTONE` | None |
 | CALENDAR | `CREATE`, `SET_METADATA` | None |
 | CALENDAR_EVENT | `CREATE`, `SET_METADATA`, `SET_DESCRIPTION`, `SET_EVENT_TYPE`, `SET_OCCURRENCE_DESCRIPTION`, `EDIT_OCCURRENCE`, `RESCHEDULE_OCCURRENCE`, `CANCEL_OCCURRENCE`, `CANCEL_FOLLOWING`, `SPLIT_FOLLOWING_SOURCE`, `SPLIT_FOLLOWING_TARGET`, `ATTENDEE_RESPONSE`, `DELEGATE_CREATE`, `DELEGATE_RESPONSE`, `ORGANIZER_DEPARTURE`, `CONFIGURE_EXTERNAL`, `EXTERNAL_RESPONSE`, `REVIEW_EXTERNAL`, `IMPORT_INVITATION`, `IMPORT_ICS_EVENT` | None |
-| CALL | `CREATE`, `SET_METADATA`, `END` | `PARTICIPANT`: `ANSWER`, `JOIN` |
-| POST | `CREATE`, `SET_CONTENT`, `SET_METADATA`, `PUBLISH`, `ARCHIVE`, `TRASH`, `RESTORE`, `TOMBSTONE` | `COMMENT`: `CREATE`, `SET_CONTENT`, `TRASH`, `RESTORE`, `TOMBSTONE`. `ASSET`: `CREATE`, `SET_METADATA`, `TOMBSTONE` |
+| CALL | `CREATE`, `END` | `PARTICIPANT`: `ANSWER`, `JOIN` |
+| POST | `CREATE`, `SET_CONTENT`, `SET_METADATA` | `COMMENT`: `CREATE`, `SET_CONTENT`, `TRASH`, `RESTORE`, `TOMBSTONE`. `ASSET`: `CREATE`, `TOMBSTONE` |
 | DATABASE | `CREATE`, `SET_TITLE`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE` | None |
 | TABLE | `CREATE`, `SET_TITLE`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE`, `FEDERATE` | `RECORD` and `RECORD.COMMENT`: `CREATE`, `SET_METADATA`, `SET_CONTENT`, `TRASH`, `RESTORE`, `TOMBSTONE` |
 | TIME_SETTINGS, TIME_BOOK, TIME_ENTRY | `CREATE`, `SET_METADATA` | None |
@@ -901,6 +901,51 @@ A title is the last `title` string in a record's `CREATE` or `SET_TITLE` metadat
 title is nonempty, and two records may share one. A family's `SET_METADATA` may hold
 `source_modified_at`, an RFC 3339 string, the time the source last changed outside
 this repository.
+
+Content roles:
+
+| Events | Roles |
+| --- | --- |
+| `TASK::COMMENT::CREATE`, `TASK_LIST::TASK.COMMENT::CREATE`, `POST::SET_CONTENT`, `POST::COMMENT::CREATE` and `SET_CONTENT`, `TABLE::RECORD.COMMENT::CREATE` and `SET_CONTENT`, `CALENDAR_EVENT::SET_DESCRIPTION` and `SET_OCCURRENCE_DESCRIPTION` | Exactly `body`, UTF-8 text |
+| `TABLE::RECORD::CREATE` and `SET_CONTENT` | Exactly `data`, a canonical JSON object |
+| `POST::ASSET::CREATE`, `CHAT::FILE::CREATE` and `SET_CONTENT`, `CHAT::MESSAGE.ATTACHMENT::CREATE` and `SET_CONTENT`, `FILE_RESOURCE_FORK::SET` | Exactly `bytes` |
+| `TASK::CREATE`, `TASK::CAPTURE_EMAIL` with a saved email | The roles its `email_source` names, and no others |
+
+Every other event of these families has no content.
+
+Metadata keys. An unlisted key is left in place and has no meaning. Subitem events
+hold their keys in a `meta` object, beside the family's `item_seq`.
+
+| Item or event | Keys |
+| --- | --- |
+| TASK | `task_list_id`, `parent_task_id` (each an item ID or null), and `meta`: `subject`, `description`, `assigned_users`, `assigned_groups`, `priority` (`URGENT`, `HIGH`, `NORMAL`, `LOW`), `status` (`TODO`, `IN_PROGRESS`, `BLOCKED`, `FOLLOW_UP`, `DONE`, `CANCELED`), `due_at`, `due`, `column_values`, `index`, `created_by`, `created_at`, optional `email_source` |
+| `TASK::COMMENT::CREATE` | `comment_id` |
+| CALENDAR | `title`, `description`, `color`, `archived` |
+| CALENDAR_EVENT | `calendar_item_id`, `case_item_id`, `title`, `time`, `location`, `meeting_url`, `organizer_user_id`, `state`, `attendees`, `invitation_counter`, `reminders`, `reminder_schedule_generation`, and optional `event_type_id`, `attachment_item_ids`, `recurrence`, `exceptions`, `occurrence_responses`, `occurrence_attendees`, `occurrence_details`, `occurrence_descriptions`, `canceled_from`, `split_from`, `split_to`, `external` |
+| `CALENDAR_EVENT::DELEGATE_CREATE` | `represented_user_id`, `grant_version`, `data` (a CALENDAR_EVENT payload) |
+| `CALENDAR_EVENT::ATTENDEE_RESPONSE` | `invitation_generation`, `expected_response_revision`, `response`, optional `occurrence_start` |
+| `CALENDAR_EVENT::DELEGATE_RESPONSE` | `represented_user_id`, `grant_version`, `response` (an attendee response) |
+| `CALENDAR_EVENT::SET_OCCURRENCE_DESCRIPTION`, `CANCEL_OCCURRENCE` | `original_start` |
+| `CALENDAR_EVENT::RESCHEDULE_OCCURRENCE` | `original_start`, `time` |
+| `CALENDAR_EVENT::SPLIT_FOLLOWING_SOURCE` | `original_start`, `target_item_id` |
+| `CALENDAR_EVENT::SET_EVENT_TYPE` | `from_type_id`, `event_type_id` |
+| CALL | `kind` (`CREATE`, `ANSWER`, `JOIN`, `END`) and its fields: `creation`; `principal_id`, `at`, `answer`, `native_device_id`; `principal_id`, `at`, `native_device_id`; `end` |
+| POST | `channel_id`, `title`, `summary`, `audience_class`, `comments_allowed`, `lifecycle_state` |
+| `POST::COMMENT::CREATE` | `comment_id` |
+| `POST::ASSET::CREATE` | `asset_id`, `media_type`, `filename`, `size` |
+| DATABASE | `title`, `database_key`, `description`, `lifecycle_state`, `system_registry` |
+| TABLE | `title`, `database_key`, `table_key`, `description`, `primary_field_key`, `fields`, `unique_constraints`, `source_policy`, `lifecycle_state`, `system_registry` |
+| TIME_SETTINGS | `currency`, `offices`, `practices` |
+| TIME_BOOK | `user_id`, `display_name`, `hourly_rate_minor`, `office_id`, `practice_id`, `active_entry_id` |
+| TIME_ENTRY | `book_id`, `user_id`, `display_name`, `draft`, `status`, `currency`, `company_id`, `company_name`, `case_name`, `office_name`, `practice_name`, `value_minor`, `started_at`, `intervals`, `submitted_at`, `approved_at`, `reviewed_by`, `reviewed_at`, `reason`, `correction_of` |
+| LOCAL_COMPANION | `item_acl_mode` (`ITEM_ONLY`, `COMBINE`), `revision`. `SET_LINK` carries them beside `set_link` |
+
+A saved email's `email_source` has `identity`, `generation` and `snapshot`, and each
+stored part in it has `role` and `size_bytes`. The original is `role: source`.
+Metadata names roles and never object IDs, so erasing it leaves closure intact.
+
+All of this metadata is erasable, as every payload is. Keys, links and sources are
+structural, and stay.
 
 ### FILE revision labels
 
