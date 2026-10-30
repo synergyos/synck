@@ -894,14 +894,13 @@ after it. Subitems live in their owner's ledger; they are not items.
 | PROFILE | `CREATE`, `SET_METADATA` | None |
 | FEDERATED_MOUNT | `CREATE`, `SET_NAME`, `SET_PARENT`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE` | None |
 
-`ITEM::DATA_LINK::PUT` and `DELETE`, and `ITEM::SOURCE_MODIFIED_AT::SET`, apply to any
-item. `FILE_RESOURCE_FORK::SET` and `CLEAR` are ref events on a FILE's ledger, beside
-`FILE_VERSION::*`.
+`ITEM::DATA_LINK::PUT` and `DELETE` apply to any item. `FILE_RESOURCE_FORK::SET` and
+`CLEAR` are ref events on a FILE's ledger, beside `FILE_VERSION::*`.
 
 A title is the last `title` string in a record's `CREATE` or `SET_TITLE` metadata. A
-title is nonempty, and two records may share one. `ITEM::SOURCE_MODIFIED_AT::SET`
-metadata holds exactly `source_modified_at`, an RFC 3339 string, the time the source
-last changed outside this repository. It leaves the item's metadata as it is.
+title is nonempty, and two records may share one. A family's `SET_METADATA` may hold
+`source_modified_at`, an RFC 3339 string, the time the source last changed outside
+this repository.
 
 ### FILE revision labels
 
