@@ -375,8 +375,9 @@ or merge records one, and a commit of a working tree records none.
 ### FILE and FOLDER events
 
 Version 1 of the FILE family is exactly `FILE::CREATE`, `SET_NAME`, `SET_PARENT`,
-`SET_METADATA`, `SET_CONTENT`, `TRASH`, `RESTORE`, `TOMBSTONE` and `FEDERATE`. The
-FOLDER family is exactly the same list without `SET_CONTENT`. A typed FILE or FOLDER
+`SET_METADATA`, `SET_CONTENT`, `REVISION_SUPPRESS`, `REVISION_UNSUPPRESS`, `TRASH`,
+`RESTORE`, `TOMBSTONE` and `FEDERATE`. The FOLDER family is the list without
+`SET_CONTENT` and the two revision events. A typed FILE or FOLDER
 reader reports any other event type on these items as unsupported, and never guesses.
 
 Each event holds only the fields the core table gives it, with these additions:
@@ -868,6 +869,38 @@ metadata holds that subtype's field definitions. A workspace kind's profile also
 holds its lifecycles. Each change is a new revision of the record, so items keep
 their meaning as definitions evolve. User preferences such as saved views are not
 definitions and stay outside history.
+
+### Other families
+
+These families have no public writer. Their lists let any reader replay what a
+server wrote, and each list is exact: a typed reader reports any other event type
+as unsupported. An event type in the table is the family name, `::`, and the entry.
+A subitem entry, such as `MESSAGE.REACTION`, stands for that segment and the events
+after it. Subitems live in their owner's ledger; they are not items.
+
+| Family | Events | Subitems |
+| --- | --- | --- |
+| TASK_LIST | `CREATE`, `SET_TITLE`, `SET_LINK`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE`, `FEDERATE` | `TASK` and `TASK.COMMENT`: `CREATE`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE` |
+| TASK | `CREATE`, `SET_METADATA`, `SET_CONTEXT`, `CAPTURE_EMAIL`, `TRASH`, `RESTORE`, `TOMBSTONE` | `COMMENT`: `CREATE` |
+| CHAT | `CREATE`, `SET_TITLE`, `SET_LINK`, `SET_METADATA`, `SET_PROFILE`, `ADD_ASSISTANT`, `REMOVE_ASSISTANT`, `UPSERT_USER_PARTICIPANT`, `REMOVE_USER_PARTICIPANT`, `TRASH`, `RESTORE`, `TOMBSTONE`, `FEDERATE` | `MESSAGE` and `MESSAGE.REACTION`: `CREATE`, `SET_CONTENT`, `TRASH`, `RESTORE`, `TOMBSTONE`. `MESSAGE.ATTACHMENT` and `FILE`: those and `SET_METADATA`. `MESSAGE.FILE_REF` and `FILE_FOLDER`: `CREATE`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE` |
+| LOCAL_COMPANION | `CREATE`, `SET_LINK`, `SET_METADATA`, `TOMBSTONE` | None |
+| CALENDAR | `CREATE`, `SET_METADATA` | None |
+| CALENDAR_EVENT | `CREATE`, `SET_METADATA`, `SET_DESCRIPTION`, `SET_EVENT_TYPE`, `SET_OCCURRENCE_DESCRIPTION`, `EDIT_OCCURRENCE`, `RESCHEDULE_OCCURRENCE`, `CANCEL_OCCURRENCE`, `CANCEL_FOLLOWING`, `SPLIT_FOLLOWING_SOURCE`, `SPLIT_FOLLOWING_TARGET`, `ATTENDEE_RESPONSE`, `DELEGATE_CREATE`, `DELEGATE_RESPONSE`, `ORGANIZER_DEPARTURE`, `CONFIGURE_EXTERNAL`, `EXTERNAL_RESPONSE`, `REVIEW_EXTERNAL`, `IMPORT_INVITATION`, `IMPORT_ICS_EVENT` | None |
+| CALL | `CREATE`, `SET_METADATA`, `END` | `PARTICIPANT`: `ANSWER`, `JOIN` |
+| POST | `CREATE`, `SET_CONTENT`, `SET_METADATA`, `PUBLISH`, `ARCHIVE`, `TRASH`, `RESTORE`, `TOMBSTONE` | `COMMENT`: `CREATE`, `SET_CONTENT`, `TRASH`, `RESTORE`, `TOMBSTONE`. `ASSET`: `CREATE`, `SET_METADATA`, `TOMBSTONE` |
+| DATABASE | `CREATE`, `SET_TITLE`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE` | None |
+| TABLE | `CREATE`, `SET_TITLE`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE`, `FEDERATE` | `RECORD` and `RECORD.COMMENT`: `CREATE`, `SET_METADATA`, `SET_CONTENT`, `TRASH`, `RESTORE`, `TOMBSTONE` |
+| TIME_SETTINGS, TIME_BOOK, TIME_ENTRY | `CREATE`, `SET_METADATA` | None |
+| PROFILE | `CREATE`, `SET_METADATA` | None |
+| FEDERATED_MOUNT | `CREATE`, `SET_NAME`, `SET_PARENT`, `SET_METADATA`, `TRASH`, `RESTORE`, `TOMBSTONE` | None |
+
+`ITEM::DATA_LINK::PUT` and `DELETE` apply to any item. `FILE_RESOURCE_FORK::SET` and
+`CLEAR` are ref events on a FILE's ledger, beside `FILE_VERSION::*`.
+
+A title is the last `title` string in a record's `CREATE` or `SET_TITLE` metadata. A
+title is nonempty, and two records may share one. A family's `SET_METADATA` may hold
+`source_modified_at`, an RFC 3339 string, the time the source last changed outside
+this repository.
 
 ### FILE revision labels
 
