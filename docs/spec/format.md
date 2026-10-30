@@ -913,8 +913,10 @@ Content roles:
 
 Every other event of these families has no content.
 
-Metadata keys. An unlisted key is left in place and has no meaning. Subitem events
-hold their keys in a `meta` object, beside the family's `item_seq`.
+Metadata keys. This table is provisional: it records what writers produce today, and
+a conversion of older history confirms it. An unlisted key is left in place and has no
+meaning. Subitem events hold their keys in a `meta` object, beside the family's
+`item_seq`.
 
 | Item or event | Keys |
 | --- | --- |
