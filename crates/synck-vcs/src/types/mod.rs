@@ -21,6 +21,44 @@ use crate::metadata::{Metadata, MetadataRef};
 /// canonical RFC 3339 UTC with a `Z` suffix.
 pub type Timestamp = DateTime<Utc>;
 
+/// The format's one spelling of a time: nine fractional digits and `Z`.
+pub mod format_time {
+    use super::Timestamp;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+
+    pub fn serialize<S: Serializer>(
+        time: &Option<Timestamp>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        time.map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Timestamp>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|time| super::parse_hashed_time(&time).map_err(D::Error::custom))
+            .transpose()
+    }
+}
+
+/// Parse a time that is hashed, where only the writer's spelling is valid.
+pub fn parse_hashed_time(value: &str) -> Result<Timestamp, String> {
+    let time = DateTime::parse_from_rfc3339(value)
+        .map_err(|error| format!("invalid time: {error}"))?
+        .with_timezone(&Utc);
+    if time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true) != value {
+        return Err("a hashed time has nine fractional digits and Z".to_string());
+    }
+    Ok(time)
+}
+
+/// The time format has four year digits, so another year could never be read back.
+pub fn timestamp_has_format_year(time: Timestamp) -> bool {
+    (0..=9999).contains(&chrono::Datelike::year(&time))
+}
+
 /// Returns the current time in UTC.
 pub fn now() -> Timestamp {
     Utc::now()
@@ -123,6 +161,15 @@ macro_rules! sha256_id {
 
         impl $name {
             /// Parses and validates a `sha256:<hex64>` identifier from a string.
+            /// Only people type uppercase. Stored and wire IDs have one spelling.
+            pub fn parse_stored(s: &str) -> Result<Self, String> {
+                let id = Self::parse(s).map_err(|error| error.to_string())?;
+                if id.as_str() != s {
+                    return Err("digest IDs are lowercase".to_string());
+                }
+                Ok(id)
+            }
+
             pub fn parse<S: AsRef<str>>(s: S) -> Result<Self, IdParseError> {
                 let s_ref = s.as_ref();
                 const PREFIX: &str = "sha256:";
@@ -169,8 +216,7 @@ macro_rules! sha256_id {
             where
                 D: Deserializer<'de>,
             {
-                let s = String::deserialize(deserializer)?;
-                Self::parse(&s).map_err(D::Error::custom)
+                Self::parse_stored(&String::deserialize(deserializer)?).map_err(D::Error::custom)
             }
         }
 
@@ -572,6 +618,7 @@ pub struct CommitRow {
     pub committer_id: CommitterId,
     pub message: Option<String>,
     /// Optional origin/author timestamp ("author date") for history views.
+    #[serde(default, with = "format_time")]
     pub occurred_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub event_count: i32,
@@ -1020,7 +1067,7 @@ fn validate_hashed_json(value: &serde_json::Value, depth: usize) -> Result<(), C
         Value::Number(number) => {
             let exact = number
                 .as_i64()
-                .filter(|integer| integer.abs() <= MAX_SAFE_JSON_INTEGER)
+                .filter(|integer| (-MAX_SAFE_JSON_INTEGER..=MAX_SAFE_JSON_INTEGER).contains(integer))
                 .is_some_and(|integer| integer.to_string() == number.to_string());
             if !exact {
                 return invalid(format!(
@@ -1072,6 +1119,16 @@ pub fn compute_commit_id(bytes: &[u8]) -> CommitId {
 pub fn sha256_prefixed_hex_from_digest_bytes(bytes: [u8; 32]) -> String {
     let hex = hex::encode(bytes);
     format!("sha256:{hex}")
+}
+
+/// The `events_digest` of a commit with no events, which hashes the commit's
+/// sequence as eight big-endian bytes. Nothing else tells two such commits
+/// apart, and no run of 33-byte event records can equal these bytes.
+pub fn empty_commit_events_digest(repo_seq: i64) -> Sha256Digest {
+    Sha256Digest::parse(sha256_prefixed_hex_from_digest_bytes(compute_sha256_digest_bytes(
+        &repo_seq.to_be_bytes(),
+    )))
+    .expect("internal SHA-256 digest is valid")
 }
 
 /// Convert a `CommitId` into raw 32-byte digest bytes.
@@ -1184,12 +1241,14 @@ pub fn canonical_commit_bytes_for_hash(
     events_digest: &Sha256Digest,
 ) -> Result<Vec<u8>, CoreError> {
     crate::limits::validate_commit_metadata(author_id, committer_id, message, None)?;
-    if event_count == 0 {
-        return Err(CoreError::EmptyCommit);
-    }
     if occurred_at.is_some_and(|time| time.timestamp_subsec_nanos() >= 1_000_000_000) {
         return Err(CoreError::InvalidProposal(
             "leap seconds are not supported".into(),
+        ));
+    }
+    if occurred_at.is_some_and(|time| !timestamp_has_format_year(time)) {
+        return Err(CoreError::InvalidProposal(
+            "a time's UTC year must be 0000 through 9999".into(),
         ));
     }
     let value = serde_json::json!({
@@ -1245,8 +1304,17 @@ mod tests {
     }
 
     #[test]
-    fn sha256_ids_deserialize_and_canonicalize_hex() {
-        let json = "\"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"";
+    fn a_hashed_time_has_one_spelling() {
+        let time = "2026-10-28T12:00:00.000000000Z";
+        assert!(parse_hashed_time(time).is_ok());
+        for other in ["2026-10-28T12:00:00Z", "2026-10-28T13:00:00.000000000+01:00"] {
+            assert!(parse_hashed_time(other).is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn sha256_ids_round_trip_in_lowercase_hex() {
+        let json = "\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"";
         let id: CommitId = serde_json::from_str(json).expect("deserialize CommitId");
         assert_eq!(
             id.as_str(),
@@ -1372,8 +1440,35 @@ mod tests {
     }
 
     #[test]
+    fn digest_ids_accept_uppercase_only_from_people() {
+        let upper = format!("sha256:{}", "A".repeat(64));
+        assert!(Sha256Digest::parse(&upper).is_ok());
+        assert!(serde_json::from_value::<Sha256Digest>(serde_json::json!(upper)).is_err());
+    }
+
+    #[test]
+    fn commit_times_outside_the_format_years_are_refused() {
+        let digest = Sha256Digest::parse(format!("sha256:{}", "0".repeat(64))).unwrap();
+        let header = |time: &str| {
+            let time = DateTime::parse_from_rfc3339(time).unwrap().with_timezone(&Utc);
+            canonical_commit_bytes_for_hash(
+                &"a".to_string(),
+                &"b".to_string(),
+                Some(time),
+                None,
+                1,
+                &digest,
+            )
+        };
+        assert!(header("9999-12-31T23:59:59Z").is_ok());
+        assert!(header("0000-01-01T00:00:00Z").is_ok());
+        assert!(header("9999-12-31T23:59:59-23:59").is_err());
+        assert!(header("0000-01-01T00:00:00+23:59").is_err());
+    }
+
+    #[test]
     fn canonical_metadata_rejects_numbers_outside_the_integer_range() {
-        for integer in ["9007199254740992", "-9007199254740992", "18446744073709551615", "1000000000000000000000", "1.5", "1e3"] {
+        for integer in ["9007199254740992", "-9007199254740992", "-9223372036854775808", "9223372036854775807", "18446744073709551615", "1000000000000000000000", "1.5", "1e3"] {
             let value: serde_json::Value = serde_json::from_str(&format!(r#"{{"outer":{{"inner":[{integer}]}}}}"#)).unwrap();
             let error = canonical_json_bytes(&value).unwrap_err();
             assert!(matches!(error, CoreError::InvalidProposal(ref message) if message.contains("not an integer within")));

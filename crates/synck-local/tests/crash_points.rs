@@ -83,8 +83,12 @@ fn copy(from: &Path, to: &Path) {
 
 /// A repository with history, ready for the operation under test.
 fn base(root: &Path) {
+    base_in("WHOLE_FILE", root);
+}
+
+fn base_in(mode: &str, root: &Path) {
     fs::create_dir(root).unwrap();
-    ok(root, &["init", "--author", "tester", "--storage-mode", "WHOLE_FILE"]);
+    ok(root, &["init", "--author", "tester", "--storage-mode", mode]);
     fs::create_dir(root.join("folder")).unwrap();
     fs::write(root.join("folder/keep.txt"), "keep\n").unwrap();
     fs::write(root.join("edit.txt"), "before\n").unwrap();
@@ -92,6 +96,24 @@ fn base(root: &Path) {
     ok(root, &["commit", "-m", "first"]);
     fs::write(root.join("edit.txt"), "second\n").unwrap();
     ok(root, &["commit", "-m", "second"]);
+}
+
+/// Whatever a kill left, the repository can collect, and nothing stays behind.
+fn assert_clean_metadata(root: &Path, context: &str) {
+    let gc = synck(root, &["gc"], None);
+    assert!(gc.status.success(), "{context}: {}", String::from_utf8_lossy(&gc.stderr));
+    let names = |path: &str| -> Vec<String> {
+        fs::read_dir(root.join(path))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    assert_eq!(names(".synck/tmp"), Vec::<String>::new(), "{context}");
+    let stray = names(".synck")
+        .into_iter()
+        .filter(|name| name.ends_with(".json") && name != "config.json" && name != "checkout.json")
+        .collect::<Vec<_>>();
+    assert_eq!(stray, Vec::<String>::new(), "{context}");
 }
 
 fn scenario(prepare: impl Fn(&Path), args: &[&str]) {
@@ -104,9 +126,13 @@ fn scenario(prepare: impl Fn(&Path), args: &[&str]) {
 }
 
 fn scenario_with(prepare: impl Fn(&Path) -> Vec<String>) {
+    scenario_in("WHOLE_FILE", prepare);
+}
+
+fn scenario_in(mode: &str, prepare: impl Fn(&Path) -> Vec<String>) {
     let directory = tempfile::tempdir().unwrap();
     let prepared = directory.path().join("prepared");
-    base(&prepared);
+    base_in(mode, &prepared);
     let args = prepare(&prepared);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let args = args.as_slice();
@@ -158,6 +184,7 @@ fn scenario_with(prepare: impl Fn(&Path) -> Vec<String>) {
         assert_eq!(tree(&crashed), expected_tree, "{context}");
         let fsck = synck(&crashed, &["fsck"], None);
         assert!(fsck.status.success(), "{context}: {}", String::from_utf8_lossy(&fsck.stderr));
+        assert_clean_metadata(&crashed, &context);
 
         fs::remove_dir_all(&crashed).unwrap();
         point += 1;
@@ -312,6 +339,42 @@ fn checkout_survives_a_kill_at_every_mutation() {
     });
 }
 
+/// A writer reads checkout state, so a kill must not leave one under its old author.
+#[test]
+#[ignore = "kills a real process at every mutation"]
+fn checkout_of_a_writer_survives_a_kill_at_every_mutation() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    base(&source);
+    let expected = tree(&source);
+    let writer = directory.path().join("writer");
+    ok(&source, &["repository", "import", ".", writer.to_str().unwrap()]);
+    ok(&writer, &["repository", "activate", ".", "--author", "before", "--source-retired"]);
+    let args = ["repository", "checkout", ".", "--author", "reader"];
+    each_kill(&writer, &args, |crashed, context| {
+        succeeds(crashed, &args, context);
+        assert_eq!(tree(crashed), expected, "{context}");
+        succeeds(crashed, &["fsck"], context);
+    });
+}
+
+/// A kill before enabling commits leaves a follower, and activating that makes a writer
+/// with nothing of the abandoned checkout.
+#[test]
+#[ignore = "kills a real process at every mutation"]
+fn activating_after_a_killed_checkout_leaves_a_working_repository() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    base(&source);
+    let follower = directory.path().join("follower");
+    ok(&source, &["repository", "import", ".", follower.to_str().unwrap()]);
+    let args = ["repository", "checkout", ".", "--author", "reader"];
+    each_kill(&follower, &args, |crashed, context| {
+        succeeds(crashed, &["repository", "activate", ".", "--author", "writer", "--source-retired"], context);
+        succeeds(crashed, &["repository", "verify", "."], context);
+    });
+}
+
 const OPERATION: &str = "019a2900-0000-4000-8000-000000000001";
 
 #[test]
@@ -321,6 +384,56 @@ fn create_file_survives_a_kill_at_every_mutation() {
         |root| fs::write(root.join("../source.txt"), "new\n").unwrap(),
         &["repository", "create-file", "new.txt", "../source.txt", "-m", "add", "--operation-id", OPERATION],
     );
+}
+
+/// A kill can land after acceptance and before sequencing, and a caller is told to
+/// repeat the identical call: the replay alone must leave a verifying repository.
+#[test]
+#[ignore = "kills a real process at every mutation"]
+fn replaying_an_operation_finishes_a_killed_acceptance() {
+    let directory = tempfile::tempdir().unwrap();
+    let prepared = directory.path().join("prepared");
+    base(&prepared);
+    let source = directory.path().join("source.txt");
+    fs::write(&source, "new\n").unwrap();
+    let args = ["repository", "create-file", "new.txt", source.to_str().unwrap(), "-m", "add", "--operation-id", OPERATION];
+    each_kill(&prepared, &args, |crashed, context| {
+        succeeds(crashed, &args, context);
+        succeeds(crashed, &["fsck"], context);
+    });
+}
+
+#[test]
+#[ignore = "kills a real process at every mutation"]
+fn replaying_a_save_finishes_a_killed_acceptance() {
+    let directory = tempfile::tempdir().unwrap();
+    let prepared = directory.path().join("prepared");
+    base(&prepared);
+    let source = directory.path().join("source.txt");
+    fs::write(&source, "saved\n").unwrap();
+    let listed: serde_json::Value = serde_json::from_str(&ok(&prepared, &["item", "list"])).unwrap();
+    let entry = listed["items"].as_array().unwrap().iter().find(|i| i["name"] == "edit.txt");
+    let item = entry.unwrap()["item_id"].as_str().unwrap().to_string();
+    let args = ["repository", "save-file", &item, source.to_str().unwrap(), "-m", "save", "--operation-id", OPERATION];
+    each_kill(&prepared, &args, |crashed, context| {
+        succeeds(crashed, &args, context);
+        succeeds(crashed, &["fsck"], context);
+    });
+}
+
+#[test]
+#[ignore = "kills a real process at every mutation"]
+fn replaying_an_email_import_finishes_a_killed_acceptance() {
+    let directory = tempfile::tempdir().unwrap();
+    let prepared = directory.path().join("prepared");
+    base(&prepared);
+    let source = directory.path().join("message.eml");
+    fs::write(&source, "From: a@example.com\r\nTo: b@example.com\r\nSubject: Hello\r\n\r\nBody\r\n").unwrap();
+    let args = ["repository", "import-email", source.to_str().unwrap(), "-m", "mail", "--operation-id", OPERATION];
+    each_kill(&prepared, &args, |crashed, context| {
+        succeeds(crashed, &args, context);
+        succeeds(crashed, &["fsck"], context);
+    });
 }
 
 #[test]
@@ -347,4 +460,46 @@ fn import_email_survives_a_kill_at_every_mutation() {
         },
         &["repository", "import-email", "../message.eml", "-m", "mail"],
     );
+}
+
+/// Bytes that split into several chunks, so a kill can land between them.
+fn chunked_content() -> Vec<u8> {
+    let mut state = 1u32;
+    (0..300 * 1024)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "kills a real process at every mutation"]
+fn chunked_commit_survives_a_kill_at_every_mutation() {
+    scenario_in("CHUNKED", |root| {
+        fs::write(root.join("large.bin"), chunked_content()).unwrap();
+        fs::write(root.join("edit.txt"), "third\n").unwrap();
+        ["commit", "-m", "third"].map(str::to_string).to_vec()
+    });
+}
+
+#[test]
+#[ignore = "kills a real process at every mutation"]
+fn chunked_create_file_survives_a_kill_at_every_mutation() {
+    scenario_in("CHUNKED", |root| {
+        fs::write(root.join("../source.bin"), chunked_content()).unwrap();
+        ["repository", "create-file", "large.bin", "../source.bin", "-m", "add", "--operation-id", OPERATION]
+            .map(str::to_string)
+            .to_vec()
+    });
+}
+
+#[test]
+#[ignore = "kills a real process at every mutation"]
+fn chunked_gc_survives_a_kill_at_every_mutation() {
+    scenario_in("CHUNKED", |root| {
+        fs::write(root.join("large.bin"), chunked_content()).unwrap();
+        ok(root, &["commit", "-m", "large"]);
+        ["gc"].map(str::to_string).to_vec()
+    });
 }

@@ -2,7 +2,7 @@
 //!
 //! The source schema in a header is provenance, not a target schema instruction.
 //! Only the current bundle encoding is accepted.
-use crate::limits::MAX_EVENT_PAYLOAD_BYTES;
+use crate::limits::{MAX_BUNDLE_RECORD_BYTES, MAX_EVENT_PAYLOAD_BYTES};
 use crate::errors::CoreError;
 use crate::types::{
     COMMIT_FORMAT_VERSION, EventProposal, RefEventProposal, RepoId, Sha256Digest,
@@ -13,7 +13,7 @@ use crate::types::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 
 /// Canonical commit outcome shared by offline bundle command wrappers.
 #[derive(Debug)]
@@ -232,13 +232,16 @@ impl<'a> BundleReader<'a> {
     /// Read one line, which every record ends with. `None` is end of input.
     fn line(&mut self) -> Result<Option<String>, String> {
         let mut line = String::new();
-        if self
-            .reader
+        if (&mut self.reader)
+            .take(MAX_BUNDLE_RECORD_BYTES + 1)
             .read_line(&mut line)
             .map_err(|error| format!("read: {error}"))?
             == 0
         {
             return Ok(None);
+        }
+        if line.len() as u64 > MAX_BUNDLE_RECORD_BYTES {
+            return Err("bundle record exceeds its size bound".to_string());
         }
         if !line.ends_with('\n') {
             return Err("bundle record has no final line feed".to_string());
@@ -274,7 +277,7 @@ impl<'a> BundleReader<'a> {
             let Some(line) = self.line()? else {
                 return Err("bundle has no end record".to_string());
             };
-            if !line.trim_end().is_empty() {
+            if line != "\n" {
                 break line;
             }
             self.hasher.update(line.as_bytes());
@@ -284,13 +287,14 @@ impl<'a> BundleReader<'a> {
         let kind = value
             .get("type")
             .and_then(|value| value.as_str())
-            .ok_or_else(|| "record missing string field: type".to_string())?;
+            .ok_or_else(|| "record missing string field: type".to_string())?
+            .to_string();
         if kind == "synck_vcs_bundle_end" {
             self.finish(value)?;
             return Ok(None);
         }
         self.accept(&line);
-        decode_record(kind, value.clone()).map(Some)
+        decode_record(&kind, value).map(Some)
     }
 
     /// Read and validate the header before acquiring repository authority.
@@ -309,9 +313,12 @@ fn decode_record(kind: &str, value: serde_json::Value) -> Result<BundleRecord, S
             serde_json::from_value(value).map_err(|error| format!("decode metadata: {error}"))?,
         ),
         "commit" => BundleRecord::Commit(decode_commit_record(value)?),
-        "event" => BundleRecord::Event(
-            serde_json::from_value(value).map_err(|error| format!("decode event: {error}"))?,
-        ),
+        "event" => {
+            require_fields(&value, "event", &["parent_folder_id", "parent_folder_id_before"])?;
+            BundleRecord::Event(
+                serde_json::from_value(value).map_err(|error| format!("decode event: {error}"))?,
+            )
+        }
         "ref_event" => BundleRecord::RefEvent(
             serde_json::from_value(value).map_err(|error| format!("decode ref_event: {error}"))?,
         ),
@@ -427,7 +434,11 @@ fn decode_header(line: &str) -> Result<BundleHeader, String> {
 pub fn parse_rfc3339_utc(s: &str) -> Result<DateTime<Utc>, String> {
     let dt =
         DateTime::parse_from_rfc3339(s).map_err(|e| format!("invalid rfc3339 timestamp: {e}"))?;
-    Ok(dt.with_timezone(&Utc))
+    let dt = dt.with_timezone(&Utc);
+    if !crate::types::timestamp_has_format_year(dt) {
+        return Err("timestamp UTC year must be 0000 through 9999".to_string());
+    }
+    Ok(dt)
 }
 
 pub fn validate_import_repo_seq(prev: Option<i64>, current: i64) -> Result<i64, String> {
@@ -480,7 +491,7 @@ pub fn validate_bundle_event_payload_json_and_digest(
 
     let event_hash = compute_sha256_digest_bytes(payload_bytes);
     let expected_event_digest =
-        Sha256Digest::parse(event_payload_digest).map_err(|e| e.to_string())?;
+        Sha256Digest::parse_stored(event_payload_digest)?;
     if sha256_digest_to_digest_bytes(&expected_event_digest) != event_hash {
         return Err("event_payload_digest mismatch".to_string());
     }
@@ -502,7 +513,7 @@ pub fn validate_bundle_ref_event_payload_json_and_digest(
     }
     let event_hash = compute_sha256_digest_bytes(payload_bytes);
     let expected_event_digest =
-        Sha256Digest::parse(event_payload_digest).map_err(|e| e.to_string())?;
+        Sha256Digest::parse_stored(event_payload_digest)?;
     if sha256_digest_to_digest_bytes(&expected_event_digest) != event_hash {
         return Err("event_payload_digest mismatch".to_string());
     }
@@ -555,18 +566,53 @@ mod bundle_tests {
     }
 
     #[test]
-    fn bundle_commit_requires_explicit_optional_fields_and_current_version() {
+    fn a_record_past_the_size_bound_is_refused_before_it_is_parsed() {
+        let mut input = std::io::Cursor::new(vec![b' '; MAX_BUNDLE_RECORD_BYTES as usize + 2]);
+        let error = BundleReader::new(&mut input).read_record().unwrap_err();
+        assert!(error.contains("size bound"), "{error}");
+    }
+
+    #[test]
+    fn an_event_record_names_its_parents_even_when_null() {
+        let mut value = serde_json::json!({
+            "commit_id": format!("sha256:{}", "a".repeat(64)),
+            "parent_folder_id": null,
+            "parent_folder_id_before": null,
+        });
+        value.as_object_mut().unwrap().remove("parent_folder_id");
+        let error = decode_record("event", value).err().unwrap();
+        assert!(error.contains("parent_folder_id"), "{error}");
+    }
+
+    #[test]
+    fn bundle_commit_requires_explicit_optional_fields() {
         let value = commit_json();
         assert!(decode_commit_record(value.clone()).is_ok());
-        {
-            let field = "operation_id";
+        for field in ["operation_id", "message", "occurred_at"] {
             let mut missing = value.clone();
             missing.as_object_mut().unwrap().remove(field);
-            assert!(decode_commit_record(missing).is_err());
+            assert!(decode_commit_record(missing).is_err(), "{field}");
         }
         let mut blank = value;
         blank["operation_id"] = serde_json::json!(" ");
         assert!(decode_commit_record(blank).is_err());
+    }
+
+    #[test]
+    fn a_bundle_event_digest_is_lowercase() {
+        let item_id = crate::types::ItemId::new();
+        let event = EventProposal::from_fields(serde_json::json!({
+            "item_id": item_id, "event_type": "ITEM::NOTE", "base_seq": 1
+        }))
+        .unwrap();
+        let payload = canonical_event_proposal_bytes(&event).unwrap();
+        let digest = crate::types::sha256_prefixed_hex_from_digest_bytes(
+            compute_sha256_digest_bytes(&payload),
+        );
+        let payload = std::str::from_utf8(&payload).unwrap();
+        assert!(validate_bundle_event_payload_json_and_digest(payload, &digest).is_ok());
+        let upper = format!("sha256:{}", digest[7..].to_uppercase());
+        assert!(validate_bundle_event_payload_json_and_digest(payload, &upper).is_err());
     }
 
     #[test]

@@ -208,6 +208,20 @@ impl Repo {
         Ok(())
     }
 
+    /// An encrypted repository's caller publishes encrypted objects first, and an
+    /// event only names them. Metadata that arrives here is SALTED plaintext.
+    fn require_metadata_form(
+        &self,
+        metadata: Option<&crate::metadata::MetadataRef>,
+    ) -> Result<(), CoreError> {
+        if self.config.encrypted && metadata.is_some_and(|value| value.payload().is_some()) {
+            return Err(CoreError::InvalidProposal(
+                "an encrypted repository stores no plaintext metadata".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(storage: Storage, config: CoreConfig) -> Self {
         Self {
             storage,
@@ -1103,13 +1117,18 @@ impl Repo {
         }
 
         // Enforce at most one federation mode change per item within a commit.
+        // A federated item's tombstone comes from outside, so an append cannot
+        // federate an item and tombstone it in one commit.
         let mut mode_change_seen: HashMap<ItemId, ()> = HashMap::new();
         for (idx, ev) in proposal.events.iter().enumerate() {
-            if ev.set_is_federated.is_some() {
-                let item_id = &event_item_ids[idx];
-                if mode_change_seen.insert(item_id.clone(), ()).is_some() {
-                    return Err(CoreError::IllegalFederationTransition);
-                }
+            let item_id = &event_item_ids[idx];
+            if ev.set_tombstoned.is_some() && mode_change_seen.contains_key(item_id) {
+                return Err(CoreError::IllegalFederationTransition);
+            }
+            if ev.set_is_federated.is_some()
+                && mode_change_seen.insert(item_id.clone(), ()).is_some()
+            {
+                return Err(CoreError::IllegalFederationTransition);
             }
         }
 
@@ -1597,12 +1616,7 @@ impl Repo {
                 match ev.set_is_federated {
                     Some(false) => {
                         // Unfederate is allowed via ingest, but must be structurally pure.
-                        if ev.set_federation_stream_id.is_some()
-                            || ev.set_parent.is_some()
-                            || ev.set_name.is_some()
-                            || ev.set_tombstoned.is_some()
-                            || ev.set_in_trash.is_some()
-                        {
+                        if ev.set_federation_stream_id.is_some() || ev.modifies_item() {
                             return Err(CoreError::IllegalFederationTransition);
                         }
                         mode_change_count += 1;
@@ -1620,13 +1634,9 @@ impl Repo {
                             .set_federation_stream_id
                             .as_deref()
                             .is_some_and(|fid| fid == proposal.federation_stream_id);
-                        let structurally_pure = ev.set_parent.is_none()
-                            && ev.set_name.is_none()
-                            && ev.set_tombstoned.is_none()
-                            && ev.set_in_trash.is_none();
                         if !bootstrap_create
                             || !same_stream
-                            || !structurally_pure
+                            || ev.modifies_item()
                             || bootstrap_rebind_seen
                         {
                             return Err(CoreError::IllegalFederationTransition);
@@ -1793,6 +1803,9 @@ impl Repo {
                     return Err(CoreError::InvalidProposal(
                         "unknown federation_stream_id; first event must be create_item".to_string(),
                     ));
+                }
+                if item_row.item_type == "LOCAL_COMPANION" {
+                    return Err(CoreError::IllegalFederationTransition);
                 }
 
                 first.set_is_federated = Some(true);
@@ -2656,10 +2669,16 @@ async fn check_final_items<T: StorageTxn + ?Sized>(
     ctx: &InvariantContext<'_>,
     txn: &mut T,
     items: &HashMap<ItemId, ItemRow>,
+    events: &[EventProposal],
     check_names: bool,
 ) -> Result<(), CoreError> {
     let repo_id = ctx.repo_id;
     let invalid = |detail: &str| Err(CoreError::InvalidProposal(detail.to_string()));
+    let set_links: HashSet<&ItemId> = events
+        .iter()
+        .filter(|event| event.set_link.is_some())
+        .filter_map(|event| event.item_id.as_ref())
+        .collect();
     let live = || {
         items
             .values()
@@ -2715,21 +2734,31 @@ async fn check_final_items<T: StorageTxn + ?Sized>(
         if folder.item_type != "FOLDER" {
             return invalid("link target is not a FOLDER");
         }
+        if matches!(folder.lifecycle_state, LifecycleState::Live) {
+            continue;
+        }
+        let set_here = set_links.contains(&item.item_id)
+            || txn.get_item(repo_id, &item.item_id).await?.is_none();
         match folder.lifecycle_state {
             LifecycleState::Live => {}
-            LifecycleState::Tombstoned => return invalid("link target is tombstoned"),
-            LifecycleState::Trash => {
-                let before = txn.get_item(repo_id, &item.item_id).await?;
-                if before.is_none_or(|row| row.link_folder_id.as_ref() != Some(target)) {
-                    return invalid("link set to a folder that is not live");
+            LifecycleState::Tombstoned => {
+                if set_here || folder.sequencing_mode != SequencingMode::Federated {
+                    return invalid("link target is tombstoned");
                 }
             }
+            LifecycleState::Trash if set_here => {
+                return invalid("link set to a folder that is not live");
+            }
+            LifecycleState::Trash => {}
         }
     }
 
     for folder in items.values() {
+        // A federated folder's tombstone comes from elsewhere and cannot clear a local
+        // link, and nothing local may refuse it: the record reads as unfiled.
         if folder.item_type != "FOLDER"
             || !matches!(folder.lifecycle_state, LifecycleState::Tombstoned)
+            || folder.sequencing_mode == SequencingMode::Federated
         {
             continue;
         }
@@ -2757,11 +2786,15 @@ fn event_type_matches_item_type(event_type: &str, item_type: &str) -> bool {
     }
 }
 
-fn validate_event_type_matches_item(
+fn validate_event_for_item(
     item_id: &ItemId,
     item_type: &str,
-    event_type: &str,
+    event: &EventProposal,
 ) -> Result<(), CoreError> {
+    if item_type == "LOCAL_COMPANION" && event.changes_federation() {
+        return Err(CoreError::IllegalFederationTransition);
+    }
+    let event_type = event.event_type.as_str();
     let Some(_) = item_type_prefix_from_event_type(event_type) else {
         return Err(CoreError::InvalidProposal(format!(
             "event_type must include item type prefix: `{event_type}`"
@@ -2781,7 +2814,7 @@ fn validate_event_types_match_item(
     events: &[EventProposal],
 ) -> Result<(), CoreError> {
     for ev in events {
-        validate_event_type_matches_item(item_id, item_type, ev.event_type.as_str())?;
+        validate_event_for_item(item_id, item_type, ev)?;
     }
     Ok(())
 }

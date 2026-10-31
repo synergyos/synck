@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use synck_file_folder::{
     BlobRef, CurrentItem, Intent, IntentProposal, Location, ProfileLifecycleState,
 };
-use synck_vcs::object::{Form, HEADER_BYTES, Object, VerifyingWriter, content_form, verify_stored};
+use synck_vcs::object::{Form, HEADER_BYTES, Object, SaltedFrame, VerifyingWriter, content_form};
 use synck_items::reader::{ItemReader, ReadContext, ReadableItem, RefReadContext};
 use synck_vcs::bundle::{
     BundleReader, validate_bundle_event_payload_json_and_digest,
@@ -438,7 +438,10 @@ impl PortableRepository {
             return Err(unsupported_format(version));
         }
         let mut config: Config = serde_json::from_value(value)?;
-        config.checkout = crate::checkout::read_checkout(&root.join(".synck"))?;
+        // A checkout takes effect with the config that names its writer.
+        if config.authority != Authority::Follower {
+            config.checkout = crate::checkout::read_checkout(&root.join(".synck"))?;
+        }
         if let Some(author) = &config.author {
             author_valid(author)?;
         } else if config.authority != Authority::Follower {
@@ -482,11 +485,14 @@ impl PortableRepository {
         config: &crate::repository::Config,
         tokens: &[String],
     ) -> Result<Self> {
+        // `checkout` lives in its own file, so serde does not carry it.
+        let mut view: Config = serde_json::from_value(serde_json::to_value(config)?)?;
+        view.checkout = config.checkout.clone();
         Ok(Self {
             agent_lock_tokens: tokens.to_vec(),
             root: root.to_path_buf(),
             metadata: directory(&root.join(".synck"))?,
-            config: serde_json::from_value(serde_json::to_value(config)?)?,
+            config: view,
             storage,
             _lock: lock,
         })
@@ -587,15 +593,15 @@ impl PortableRepository {
     }
 
     pub async fn gc(&mut self) -> Result<crate::GcReport> {
-        if entries(&self.metadata)?
-            .iter()
-            .any(|name| name.ends_with(".json") && !matches!(name.as_str(), "config.json" | "checkout.json"))
-        {
+        if self.recovery_pending()? {
             return Err(invalid(
                 "finish checkout recovery before garbage collection",
             ));
         }
         self.verify().await?;
+        self.remove_abandoned_checkout()?;
+        // The repository lock is held, so nothing in staging belongs to a live writer.
+        self.clear_staging()?;
         // The repository lock is held from here through removal, and every writer
         // holds it from reusing an object through its commit.
         let (referenced, _) = self.references().await?;
@@ -631,12 +637,7 @@ impl PortableRepository {
 
     /// Convert physical storage only. Canonical history and all IDs stay intact.
     pub async fn optimize_storage(&mut self) -> Result<bool> {
-        if self
-            .config
-            .checkout
-            .as_ref()
-            .is_some_and(|c| c.pending.is_some())
-        {
+        if self.recovery_pending()? {
             return Err(invalid(
                 "finish checkout selection before optimizing storage",
             ));
@@ -659,8 +660,7 @@ impl PortableRepository {
             .at("inspect object store", store.path())?
         {
             let temporary = self
-                .root
-                .join(".synck")
+                .staging_directory()?
                 .join(format!("object-store-{}.sqlite3", Uuid::new_v4()));
             ChunkStore::create(&temporary, self.repo_id())?;
             rename_noreplace(&temporary, store.path()).at("publish object store", store.path())?;
@@ -682,7 +682,10 @@ impl PortableRepository {
         store.verify_all()?;
         store.checkpoint()?;
         self.config.storage_mode = StorageMode::Chunked;
-        self.write_config()?;
+        if let Err(error) = self.write_config() {
+            self.config.storage_mode = StorageMode::WholeFile;
+            return Err(error);
+        }
         self.remove_whole_file_objects()?;
         Ok(true)
     }
@@ -727,24 +730,19 @@ impl PortableRepository {
     /// The existing source may remain live. There is no synchronization or rejoin.
     pub async fn enable_checkout(&mut self, author: &str, paths: &[String]) -> Result<()> {
         author_valid(author)?;
+        self.holds_keys()?;
+        let paths = crate::checkout::normalize_paths(paths)?;
         if let Some(checkout) = &self.config.checkout {
-            if checkout.pending.is_none() {
-                // A repeat of the finished request has nothing left to do.
-                if self.config.author.as_deref() == Some(author)
-                    && checkout.paths == crate::checkout::normalize_paths(paths)?
-                {
-                    return Ok(());
-                }
+            if self.config.author.as_deref() != Some(author) || checkout.paths != paths {
                 return Err(invalid("checkout already enabled; use checkout selection"));
             }
-            // An interrupted enable finishes the transition it recorded.
+            // A repeat finishes whatever the first attempt recorded.
             let mut working = self.checkout_adapter()?;
             working.recover_current().await?;
             working.finish_checkout_transition().await?;
             self.config.checkout = working.config().checkout.clone();
             return Ok(());
         }
-        let paths = crate::checkout::normalize_paths(paths)?;
         self.verify().await?;
         let root = directory(&self.root)?;
         if entries(&root)? != BTreeSet::from([".synck".to_string()]) {
@@ -752,15 +750,7 @@ impl PortableRepository {
                 "checkout requires a directory containing only .synck; existing files are never overwritten",
             ));
         }
-        for name in ["tmp"] {
-            match self.metadata.create_dir(name) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    self.metadata.open_dir_nofollow(name).map_err(corrupt)?;
-                }
-                Err(error) => return Err(invalid(error)),
-            }
-        }
+        self.staging_directory()?;
         crate::repository::initialize_checkout_schema(&self.storage)?;
         let checkout = crate::checkout::Checkout {
             hidden_files: Default::default(),
@@ -786,11 +776,28 @@ impl PortableRepository {
         )?;
         working.recover_current().await?;
         working.validate_checkout_selection().await?;
-        working.write_checkout_source(&[])?;
+        // A follower ignores checkout state, so its config is the commit point and
+        // goes last: a kill before it leaves a follower that can simply start again.
+        // A writer reads checkout state, so its config has to be right first.
+        let follower = self.config.authority == Authority::Follower;
+        let before = self.config.clone();
         self.config.author = Some(author.to_string());
         self.config.authority = Authority::IndependentLocal;
-        self.write_config()?;
-        working.publish_checkout_config()?;
+        let published: Result<()> = (|| {
+            if !follower {
+                self.write_config()?;
+            }
+            working.write_checkout_source(&[])?;
+            working.publish_checkout_config()?;
+            if follower {
+                self.write_config()?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = published {
+            self.config = before;
+            return Err(error);
+        }
         self.config.checkout = Some(checkout);
         working.finish_checkout_transition().await?;
         self.config.checkout = working.config().checkout.clone();
@@ -813,16 +820,33 @@ impl PortableRepository {
             ));
         }
         author_valid(author)?;
+        self.holds_keys()?;
         self.verify().await?;
+        self.remove_abandoned_checkout()?;
         self.config.author = Some(author.into());
         self.config.authority = Authority::Local;
         self.write_config()
     }
 
+    /// Checkout files with no checkout are what a kill during `enable_checkout` left.
+    /// A writer would read them, so a repository becoming one must not keep them.
+    fn remove_abandoned_checkout(&self) -> Result<()> {
+        if self.config.checkout.is_some() {
+            return Ok(());
+        }
+        for name in crate::checkout::CHECKOUT_FILES {
+            match self.metadata.remove_file(name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(invalid(error)),
+            }
+        }
+        sync_open_directory(&self.metadata, &self.root.join(".synck"))
+    }
+
     fn write_config(&self) -> Result<()> {
         let path = self
-            .root
-            .join(".synck")
+            .staging_directory()?
             .join(format!("config-{}.json", Uuid::new_v4()));
         write_new(&path, &serde_json::to_vec(&self.config)?)?;
         replace_file(&path, &self.root.join(".synck/config.json"))
@@ -839,12 +863,54 @@ impl PortableRepository {
             },
         )
     }
-    fn writable(&self) -> Result<()> {
+    fn holds_keys(&self) -> Result<()> {
         if self.config.encrypted {
             return Err(invalid(
                 "this repository is encrypted, and this client holds no key: it can only verify it",
             ));
         }
+        Ok(())
+    }
+
+    /// Staging lives in `.synck/tmp`. A kill can leave it behind, and it is cleared
+    /// under the lock by `gc` and by opening a checkout.
+    fn staging_directory(&self) -> Result<PathBuf> {
+        match self.metadata.create_dir("tmp") {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.metadata.open_dir_nofollow("tmp").map_err(corrupt)?;
+            }
+            Err(error) => return Err(invalid(error)),
+        }
+        Ok(self.root.join(".synck/tmp"))
+    }
+
+    fn clear_staging(&self) -> Result<()> {
+        crate::repository::cleanup_tmp(&self.staging_directory()?)
+    }
+
+    /// A named journal is an operation that opening the checkout must finish.
+    fn recovery_pending(&self) -> Result<bool> {
+        let present = |name: &str| match self.metadata.symlink_metadata(name) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(invalid(error)),
+        };
+        if let Some(checkout) = &self.config.checkout
+            && (checkout.pending.is_some() || present(crate::checkout::CHECKOUT_SOURCE_FILE)?)
+        {
+            return Ok(true);
+        }
+        for name in crate::commands::INTENT_NAMES {
+            if present(name)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn writable(&self) -> Result<()> {
+        self.holds_keys()?;
         if self.config.format_version != FORMAT_VERSION
             || self.config.authority == Authority::Follower
         {
@@ -959,7 +1025,9 @@ impl PortableRepository {
 
     /// Stable historical namespace page, rebuilding the disposable cache as needed.
     /// Live records in item ID order, after `after`. With `link`, only those
-    /// filed in that folder. Records have no path, so a namespace listing omits them.
+    /// filed in that folder; a tombstoned folder has none filed in it, even if a
+    /// federated tombstone left their links. Records have no path, so a namespace
+    /// listing omits them.
     pub async fn list_records(
         &self,
         link: Option<&ItemId>,
@@ -972,7 +1040,9 @@ impl PortableRepository {
         let connection = self.storage.open_readonly().map_err(corrupt)?;
         let mut query = connection.prepare(
             "SELECT item_id FROM vcs_items WHERE repo_id=?1 AND name_key IS NULL \
-             AND lifecycle_state='LIVE' AND (?2 IS NULL OR link_folder_id=?2) \
+             AND lifecycle_state='LIVE' AND (?2 IS NULL OR (link_folder_id=?2 AND NOT EXISTS( \
+             SELECT 1 FROM vcs_items folder WHERE folder.repo_id=?1 AND folder.item_id=?2 \
+             AND folder.lifecycle_state='TOMBSTONED'))) \
              AND (?3 IS NULL OR item_id>?3) ORDER BY item_id LIMIT ?4",
         )?;
         let ids = query
@@ -1189,13 +1259,17 @@ impl PortableRepository {
                 )
                 .map_err(corrupt)?;
                 let mut event: EventProposal = row.proposal()?;
-                if let Some(content_id) = event.set_content.as_ref().and_then(|content| content.get("body")) {
-                    let objects = BTreeMap::from([(content_id.clone(), self.read_body(content_id.clone())?)]);
-                    synck_items::body_events::restore(
-                        std::slice::from_mut(&mut event),
-                        &objects,
-                    )
-                    .map_err(corrupt)?;
+                if let Some(content_id) = event.set_content.as_ref().and_then(|content| content.get("body")).cloned() {
+                    if self.object_held(&content_id)? {
+                        let objects = BTreeMap::from([(content_id.clone(), self.read_body(content_id)?)]);
+                        synck_items::body_events::restore(
+                            std::slice::from_mut(&mut event),
+                            &objects,
+                        )
+                        .map_err(corrupt)?;
+                    } else {
+                        event.set_content = None;
+                    }
                 }
                 let commit = self
                     .storage
@@ -1239,6 +1313,18 @@ impl PortableRepository {
             }
         }
         Ok(reader)
+    }
+
+    /// Whether this repository holds an object; erasure leaves only its reference.
+    fn object_held(&self, id: &ObjectId) -> Result<bool> {
+        if self.storage_mode() == StorageMode::Chunked {
+            return self.object_store().holds_blob(id);
+        }
+        match self.metadata.symlink_metadata(format!("objects/{}", &id.as_str()[7..])) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(corrupt(error)),
+        }
     }
 
     pub fn read_body(&self, id: ObjectId) -> Result<Object> {
@@ -1817,7 +1903,12 @@ impl PortableRepository {
     }
 
     async fn accepted(&mut self, commit: AcceptedCommit) -> Result<CommitId> {
-        let id = commit.commit_id;
+        self.finished(commit.commit_id).await
+    }
+
+    /// A commit is durable once accepted. An error here says it needs recovery, and a
+    /// replay of an accepted operation comes through here for the kill it follows.
+    async fn finished(&mut self, id: CommitId) -> Result<CommitId> {
         self.finish_acceptance()
             .await
             .map_err(|error| LocalError::AcceptedNeedsRecovery {
@@ -1846,18 +1937,65 @@ impl PortableRepository {
         }
     }
 
+    /// Find the email import already accepted under `operation_id`. A reused ID must
+    /// name the same source, link and title; anything else is a caller error.
+    async fn replayed_email_import(
+        &self,
+        options: &WriteOptions,
+        create: &EventProposal,
+    ) -> Result<Option<(ItemId, CommitId)>> {
+        let Some(operation_id) = options.operation_id else {
+            return Ok(None);
+        };
+        let core = self.core();
+        let Some(commit) = core
+            .get_commit_by_operation_id(self.repo_id().clone(), &stored_operation_id(&operation_id))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let accepted = core
+            .list_events_for_commit(self.repo_id().clone(), commit.commit_id.clone(), 1)
+            .await?;
+        let accepted = accepted.first().map(|row| row.proposal()).transpose()?;
+        let title = |event: &EventProposal| {
+            event
+                .set_metadata
+                .as_ref()
+                .and_then(synck_vcs::metadata::MetadataRef::value)
+                .and_then(|metadata: &serde_json::Value| metadata.get("title"))
+                .cloned()
+        };
+        let link = |event: &EventProposal| event.create_item.as_ref().and_then(|item| item.link.clone());
+        let source = |event: &EventProposal| {
+            event.set_content.as_ref().and_then(|content| content.get("source")).cloned()
+        };
+        match accepted {
+            Some(accepted)
+                if accepted.event_type == create.event_type
+                    && link(&accepted) == link(create)
+                    && source(&accepted) == source(create)
+                    && title(&accepted) == title(create) =>
+            {
+                let item = accepted.item_id.ok_or_else(|| corrupt("accepted event has no item ID"))?;
+                Ok(Some((item, commit.commit_id)))
+            }
+            _ => Err(invalid("operation ID was already used for a different write")),
+        }
+    }
+
     /// Find the FILE write already accepted under `operation_id`.
     ///
     /// A reused ID must name the same FILE (or, for a creation, the same
     /// location) and the same bytes; anything else is a caller error.
     async fn replayed_file_write(
         &self,
-        operation_id: Option<Uuid>,
+        options: &WriteOptions,
         item: Option<&ItemId>,
         location: Option<&Location>,
         content: &BlobRef,
     ) -> Result<Option<(ItemId, CommitId)>> {
-        let Some(operation_id) = operation_id else {
+        let Some(operation_id) = options.operation_id else {
             return Ok(None);
         };
         let core = self.core();
@@ -1893,7 +2031,14 @@ impl PortableRepository {
                 }),
                 (None, None) => false,
             };
-            if same_item && blob.size == content.size {
+            let same_sources = event.merged_from == options.merged_from
+                && events.iter().all(|create| {
+                    create.create_item.as_ref().is_none_or(|created| {
+                        create.item_id.as_ref() != Some(id)
+                            || created.derived_from == options.derived_from
+                    })
+                });
+            if same_item && same_sources && blob.size == content.size {
                 let mut previous = crate::objects::PlainDigest::default();
                 let mut proposed = crate::objects::PlainDigest::default();
                 self.copy_blob(&blob.blob_id, &mut previous)?;
@@ -1916,9 +2061,9 @@ impl PortableRepository {
             Form::Plain | Form::Opaque if unhashed => self.copy_blob(id, &mut std::io::sink()).map(|_| ()),
             Form::Plain | Form::Opaque => Ok(()),
             Form::Salted => {
-                let mut stored = Vec::new();
-                self.copy_blob(id, &mut stored)?;
-                verify_stored(id, form, &stored).map_err(corrupt)
+                let mut frame = SaltedFrame::default();
+                self.copy_blob(id, &mut frame)?;
+                frame.finish().map_err(corrupt)
             }
             Form::Encrypted => {
                 let mut frame = FrameStart::default();
@@ -1947,9 +2092,8 @@ impl PortableRepository {
             return Ok(name);
         }
         let temporary = self
-            .root
-            .join(".synck/objects")
-            .join(format!(".pending-{}", Uuid::new_v4()));
+            .staging_directory()?
+            .join(format!("object-{}", Uuid::new_v4()));
         let result = (|| {
             write_new(&temporary, bytes)?;
             rename_noreplace(&temporary, &path).at("publish immutable object", &path)
@@ -1972,6 +2116,7 @@ impl PortableRepository {
         std::io::Seek::rewind(&mut file).at("rewind capture source", source)?;
         let store = self.object_store();
         let captured = crate::raw_object::capture(file, before.len(), regions, &self.root.join(".synck/objects"),
+            &self.staging_directory()?,
             (self.storage_mode() == StorageMode::Chunked).then_some(&store), true)?;
         let after = fs::symlink_metadata(source).at("inspect capture source", source)?;
         if !after.is_file() || before.len() != after.len() || before.modified().ok() != after.modified().ok() {
@@ -2029,15 +2174,7 @@ impl PortableRepository {
         content: &BlobRef,
         options: &WriteOptions,
     ) -> Result<(ItemId, CommitId)> {
-        if self
-            .config
-            .checkout
-            .as_ref()
-            .is_some_and(|checkout| checkout.pending.is_some())
-            || entries(&self.metadata)?
-                .iter()
-                .any(|name| name.ends_with(".json") && !matches!(name.as_str(), "config.json" | "checkout.json"))
-        {
+        if self.recovery_pending()? {
             return Err(invalid(
                 "finish checkout recovery with synck status before writing files",
             ));
@@ -2075,7 +2212,8 @@ impl PortableRepository {
             .is_ok();
         let changes = working.status().await?;
         if changes.iter().any(|change| {
-            (change.path == path && !written)
+            (change.path == path
+                && !(written && matches!(change.kind, crate::worktree::ChangeKind::Add | crate::worktree::ChangeKind::Modify)))
                 || change.source_path.as_deref() == Some(&path)
                 || path.starts_with(&format!("{}/", change.path))
         }) {
@@ -2113,6 +2251,12 @@ impl PortableRepository {
             .await?;
         let commit = match outcome {
             crate::CommitOutcome::Committed(id) => CommitId::parse(id).map_err(corrupt)?,
+            // Equal bytes add no history, so a requested merge would not be recorded.
+            crate::CommitOutcome::Clean if options.merged_from.is_some() => {
+                return Err(LocalError::Invalid(
+                    "a merge with no change to the bytes records nothing".into(),
+                ));
+            }
             crate::CommitOutcome::Clean => {
                 let head = working
                     .log(Some(1))
@@ -2202,10 +2346,11 @@ impl PortableRepository {
             name: name.into(),
         };
         if let Some(replayed) = self
-            .replayed_file_write(options.operation_id, None, Some(&location), &content)
+            .replayed_file_write(options, None, Some(&location), &content)
             .await?
         {
-            return Ok(replayed);
+            let (item, commit) = replayed;
+            return Ok((item, self.finished(commit).await?));
         }
         if let Some(parent) = parent.as_ref() {
             self.local_owner(parent, "FOLDER").await?;
@@ -2261,8 +2406,8 @@ impl PortableRepository {
             .await
     }
 
-    /// Import an email with caller attribution. Imports do not accept an
-    /// operation ID.
+    /// Import an email with caller attribution. A replayed operation ID returns
+    /// its original item and commit.
     pub async fn import_email_with(
         &mut self,
         link: Option<ItemId>,
@@ -2272,17 +2417,18 @@ impl PortableRepository {
     ) -> Result<(ItemId, CommitId)> {
         self.writable()?;
         options.validate()?;
-        if options.operation_id.is_some() {
-            return Err(invalid("email imports do not accept an operation ID"));
-        }
         let filename = source.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
             invalid("EMAIL_IMPORT_INVALID_FORMAT: email source filename must be UTF-8")
         })?;
+        let id = ItemId::new();
+        let prepared = crate::email_import::prepare(&id, link.clone(), filename, title, source)?;
+        let create = prepared.events.first().ok_or_else(|| corrupt("an email import has no events"))?;
+        if let Some((item, commit)) = self.replayed_email_import(options, create).await? {
+            return Ok((item, self.finished(commit).await?));
+        }
         if let Some(link) = link.as_ref() {
             self.local_owner(link, "FOLDER").await?;
         }
-        let id = ItemId::new();
-        let prepared = crate::email_import::prepare(&id, link, filename, title, source)?;
         for (_, bytes) in prepared.objects {
             self.store_bytes(&bytes)?;
         }
@@ -2318,10 +2464,10 @@ impl PortableRepository {
         options.validate()?;
         let content = self.store_file(source)?;
         if let Some((_, commit)) = self
-            .replayed_file_write(options.operation_id, Some(id), None, &content)
+            .replayed_file_write(options, Some(id), None, &content)
             .await?
         {
-            return Ok(commit);
+            return self.finished(commit).await;
         }
         let item = self.local_owner(id, "FILE").await?;
         let name = item.name.as_deref().ok_or_else(|| corrupt("a FILE has no name"))?;
@@ -2466,14 +2612,11 @@ impl PortableRepository {
     }
 
     pub async fn archive_with_mode(&self, destination: &Path, mode: StorageMode) -> Result<()> {
-        if let Some(checkout) = &self.config.checkout
-            && (checkout.pending.is_some()
-                || !entries(&self.metadata.open_dir_nofollow("tmp").map_err(corrupt)?)?.is_empty())
-            {
-                return Err(invalid(
-                    "finish checkout recovery before copying the repository",
-                ));
-            }
+        if self.recovery_pending()? {
+            return Err(invalid(
+                "finish checkout recovery before copying the repository",
+            ));
+        }
         let report = self.verify().await?;
         if !report.missing_objects.is_empty() || !report.missing_metadata.is_empty() {
             return Err(invalid("complete export requires all referenced content and metadata objects"));

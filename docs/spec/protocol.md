@@ -49,8 +49,8 @@ path. Install object metadata through Core's metadata API. Do not log content.
 `Capabilities` contains `protocol_version: 1`, `repository`, `encrypted` (a client
 needs it to compute the genesis value), `latest` complete cursor and `policy`. Fixed transfer bounds are **512 records per page** and
 **8 MiB of serialized JSON per page**. These are not commit limits. The byte
-bound fits any format-valid individual event even with JSON numeric-byte history
-encoding. Producers stop a page before either bound, and paginate again. They
+bound fits any format-valid individual event, with `payload_json` escaped.
+Producers stop a page before either bound, and paginate again. They
 bound the source query and construction, not just the final serialization.
 Receivers cap network bytes before parsing; in-memory validation alone cannot
 protect an unbounded parser. Headers are small because format limits are fixed.
@@ -108,7 +108,8 @@ guard_count, guards_digest
 SHA-256 of its canonical payload, with all ordinary events before refs.
 `guards_digest` is SHA-256 of the concatenation of SHA-256 digests of each guard's
 canonical RFC 8785 JSON, in sorted order; an empty guard stream hashes empty
-bytes. `request_digest` hashes canonical RFC 8785 JSON of the final typed request.
+bytes. `request_digest` hashes canonical RFC 8785 JSON of the final typed request,
+with `occurred_at` in the format's one spelling.
 It binds generation, operation, metadata and both stream summaries. Page size or
 boundaries do not affect these identities.
 
@@ -205,14 +206,16 @@ both item and ref events. The completed cursor never advances inside a commit.
 
 A `HistoryPage` contains the exact requested `after`, ordered `fragments` and
 `has_more`. Each `HistoryFragment` has its own `header` (`CommitRow` and resulting
-checkpoint) and nonempty ordered `events`. Continuations repeat the identical
+checkpoint) and ordered `events`, empty only for a commit with no events.
+Continuations repeat the identical
 header. The first fragment may continue the pending commit, followed by any
 number of complete commits and at most one incomplete final fragment. A page
 may also contain only a portion of the pending commit. Never begin another
 commit before finishing the current one, or split one commit into multiple
 fragments within the same page.
 
-The **sum** of events across fragments must not exceed 512, and the entire
+The **sum** of events across fragments must not exceed 512, with a fragment of no
+events counting as one, and the entire
 serialized page, including every header, must fit 8 MiB. The server packs commits
 until the requested event limit or byte bound is reached; it does not stop just
 because a commit ended. An empty fragment list is allowed only at a complete

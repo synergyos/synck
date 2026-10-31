@@ -21,14 +21,26 @@
     },
     {
       "repo_seq": 4,
-      "commit_id": "sha256:a522a6b0cff60089e358cc82575e663bdf50514b19a0aa3c7571b75dbd1da753",
-      "checkpoint": "sha256:e14e0cafa957c14305cc7e20848cb05f1ddee0467a051d7f56037bfc5dce3022",
-      "state_digest": "sha256:64605b1b08100706c2d17f120b38fc180dbbeaf156b684cbb434eeca825348ec"
+      "commit_id": "sha256:1c373943aafb5c7730e06bf7523915944d02be87a5c3680ee992261852922d11",
+      "checkpoint": "sha256:d13c21d6165c517ae142c911f0550c42f8614e8756b85868e4b9316b1062006f",
+      "state_digest": "sha256:8ae484474d537dd6a2d1289c65f9569824e4befb14f81374fee4ccdfca1967c1"
     },
     {
       "repo_seq": 5,
+      "commit_id": "sha256:a522a6b0cff60089e358cc82575e663bdf50514b19a0aa3c7571b75dbd1da753",
+      "checkpoint": "sha256:0c70c79202f9c7209addbceaf8c3c9fe4365f9973549fc081ae90b0a9e17b5c9",
+      "state_digest": "sha256:64605b1b08100706c2d17f120b38fc180dbbeaf156b684cbb434eeca825348ec"
+    },
+    {
+      "repo_seq": 6,
       "commit_id": "sha256:1c37625f644922756fcfcf68029a773056bbdfc1812ebbefbe54435ccd8c1777",
-      "checkpoint": "sha256:7b5f9c5e123826d30aa05deb7ccb966ceabf8863cdecc3af8ab1ac51ecd4c19d",
+      "checkpoint": "sha256:43a7d232c12daf3a364e5f93f961ed6044f3df76e798e9867fc38bf46a37abad",
+      "state_digest": "sha256:4b6c00af6f3c560688761b3dcdafe35ef832869b80bcf0523272a20e741b8a5b"
+    },
+    {
+      "repo_seq": 7,
+      "commit_id": "sha256:c070cef225b76216577c78ca845b1d612db494382c9f2c109a4c0adacf2780b4",
+      "checkpoint": "sha256:8df5a1e42da95c2d5f76312a9fc2fcc727dd21876dbb44f8f2e5ff00e7718bc2",
       "state_digest": "sha256:4b6c00af6f3c560688761b3dcdafe35ef832869b80bcf0523272a20e741b8a5b"
     }
   ],

@@ -97,6 +97,10 @@ def events_digest(items):
     return sha_id(b"".join(bytes([family]) + digest for family, digest in items))
 
 
+def empty_commit_digest(repo_seq):
+    return sha_id(repo_seq.to_bytes(8, "big"))
+
+
 def checkpoint(previous, seq, commit_id, seconds, nanos):
     return sha(
         b"synck-checkpoint-v1"
@@ -285,6 +289,11 @@ def reserved(name):
     return "".join(c for c in fold(name) if c not in IGNORED) in (".synck", "synck~1")
 
 
+def ascii_upper(text):
+    """Python's upper() maps U+0131 to I, and the format folds ASCII only."""
+    return "".join(c.upper() if c.isascii() else c for c in text)
+
+
 def name_valid(name):
     if not name or len(name.encode("utf-8")) > 255 or name in (".", ".."):
         return False
@@ -296,7 +305,7 @@ def name_valid(name):
         return False
     if reserved(name):
         return False
-    return name.split(".")[0].rstrip(" ").upper() not in DEVICES
+    return ascii_upper(name.split(".")[0].rstrip(" ")) not in DEVICES
 
 
 # --- Vectors ---------------------------------------------------------------
@@ -378,6 +387,10 @@ def new_names():
         ("not a short name", "synck~2", True, "synck~2"),
         ("no dot", "synck", True, "synck"),
         ("control directory with suffix", ".synck (2)", True, ".synck (2)"),
+        ("truncation exposes a device name", "CON" + " " * 300 + "x", False, "_CON"),
+        ("truncation exposes the control directory", ".synck" + " " * 300 + "x", False, "_.synck"),
+        ("truncation leaves nothing", " " * 300 + "x", False, "_"),
+        ("device name prefix overflows", "CON." + "a" * 251, False, "_CON." + "a" * 250),
     ]
     generated = {name for _, name, _, _ in additions}
     cases = [c for c in load("names.json")["cases"] if c["name"] not in generated]
@@ -743,16 +756,17 @@ def new_sync_wire():
     ref_payload = jcs_bytes(records[1]["value"])
     digest = events_digest([(0, sha(item_payload)), (1, sha(ref_payload))])
     guards = b"".join(sha(jcs_bytes(r["value"])) for r in records[2:])
+    occurred = "2026-10-28T09:00:00.000000000Z"
     metadata = {
         "author_id": "owner", "committer_id": "device", "message": "Tidy",
-        "occurred_at": None,
+        "occurred_at": occurred,
     }
     request = {
         "repository": identity, "operation_id": "op:guarded", "metadata": metadata,
         "event_count": 2, "events_digest": digest,
         "guard_count": 2, "guards_digest": sha_id(guards),
     }
-    commit_id = sha_id(jcs_bytes(header("owner", "device", None, "Tidy", 2, digest)))
+    commit_id = sha_id(jcs_bytes(header("owner", "device", occurred, "Tidy", 2, digest)))
     request_digest = sha_id(jcs_bytes(request))
 
     seconds, nanos = accepted_time(accepted)
@@ -762,7 +776,7 @@ def new_sync_wire():
     row = {
         "repo_id": identity["repo_id"], "commit_id": commit_id, "repo_seq": 1,
         "format_version": 6, "author_id": "owner", "committer_id": "device",
-        "message": "Tidy", "occurred_at": None, "created_at": accepted,
+        "message": "Tidy", "occurred_at": occurred, "created_at": accepted,
         "event_count": 2, "events_digest": digest,
     }
     item_row = {
@@ -905,15 +919,15 @@ def new_repository():
     ], [])]
     second_commit = None
 
-    def identify(events, refs, message):
+    def identify(events, refs, message, seq):
         pairs = [(0, sha(jcs_bytes(e))) for e in events] + [(1, sha(jcs_bytes(r))) for r in refs]
-        digest = events_digest(pairs)
+        digest = events_digest(pairs) if pairs else empty_commit_digest(seq)
         return sha_id(jcs_bytes(header("owner", "owner", None, message, len(pairs), digest))), digest
 
-    second_commit = identify(commits[1][1], commits[1][2], commits[1][0])[0]
+    second_commit = identify(commits[1][1], commits[1][2], commits[1][0], 2)[0]
     commits += [("Name the second revision", [], [
         label(2, 2, "MAJOR", 2048, "second-label", 0, second_commit),
-    ]), ("Move the notes and file a task", [
+    ]), ("Nothing remains of this commit", [], []), ("Move the notes and file a task", [
         {"item_id": notes, "base_seq": 2, "event_type": "FILE::SET_PARENT", "set_parent": None},
         {"item_id": scratch, "event_type": "FILE::CREATE",
          "create_item": {"item_type": "FILE", "name": "scratch.txt"},
@@ -922,7 +936,7 @@ def new_repository():
          "create_item": {"item_type": "TASK", "link": docs}},
     ], []), ("Trash the scratch file", [
         {"item_id": scratch, "base_seq": 1, "event_type": "FILE::TRASH", "set_in_trash": True},
-    ], [])]
+    ], []), ("Nothing remains of this commit", [], [])]
 
     def quote(text):
         return "NULL" if text is None else "'" + text.replace("'", "''") + "'"
@@ -942,7 +956,7 @@ def new_repository():
     expected = []
     for index, (message, events, refs) in enumerate(commits, 1):
         at = stamp(index)
-        commit_id, digest = identify(events, refs, message)
+        commit_id, digest = identify(events, refs, message, index)
         pk = f"019a2900-0000-7000-8000-00000000c{index:03x}"
         replayed = replay_commit(items, {"events": events, "ref_events": refs, "message": message})
         rows["commits"].append(
@@ -1092,6 +1106,12 @@ def replay_commit(items, commit):
         source = event.get("merged_from") or (create or {}).get("derived_from")
         if create is not None and "merged_from" in event:
             raise Invalid("merged_from on a created item")
+        modifies = any(field in event for field in (
+            "set_parent", "set_name", "set_link", "set_tombstoned", "set_in_trash"))
+        if create is not None and modifies:
+            raise Invalid("a creation carries its fields in create_item")
+        if modifies and ("set_is_federated" in event or "set_federation_stream_id" in event):
+            raise Invalid("a federation transition changes nothing else")
         if source is not None:
             if set(source) != {"item_id", "item_seq"}:
                 raise Invalid("unknown source field")
@@ -1175,6 +1195,8 @@ def replay_commit(items, commit):
                 raise Invalid("a FOLDER has no content")
             item["content"] = event["set_content"]
         if event.get("set_is_federated") is True:
+            if item["type"] == "LOCAL_COMPANION":
+                raise Invalid("a LOCAL_COMPANION is never federated")
             item["mode"] = "FEDERATED"
             item["stream"] = event["set_federation_stream_id"]
         if event.get("set_is_federated") is False:
@@ -1217,7 +1239,8 @@ def replay_commit(items, commit):
         target = items.get(item["link"])
         if target is None or target["type"] != "FOLDER":
             raise Invalid("link target is not a folder")
-        if target["life"] == "TOMBSTONED":
+        if target["life"] == "TOMBSTONED" and (
+                item_id in changed_links or target["mode"] != "FEDERATED"):
             raise Invalid("link to a tombstoned folder")
         if item_id in changed_links and target["life"] != "LIVE":
             raise Invalid("link set to a folder that is not live")
@@ -1410,6 +1433,43 @@ def new_records():
               update("r1", 1, "CHAT::FEDERATE", set_is_federated=True,
                      set_federation_stream_id="s"),
               record("c1", "LOCAL_COMPANION", key=ids["r1"], link=f1)], True),
+        ]),
+        ("a companion never federates", [
+            ([record("c1", "LOCAL_COMPANION", key=ids["r1"])], True),
+            ([update("c1", 1, "LOCAL_COMPANION::FEDERATE", set_is_federated=True,
+                     set_federation_stream_id="s")], False),
+        ]),
+        ("a creation carries its link in create_item", [
+            ([folder("F"), dict(record("r1", "CHAT"), set_link=f1)], False),
+        ]),
+        ("a federated folder's tombstone passes a local link", [
+            ([folder("F")], True),
+            ([update("f1", 1, "FOLDER::FEDERATE", set_is_federated=True,
+                     set_federation_stream_id="s")], True),
+            ([record("r1", "CHAT", link=f1)], True),
+            ([tombstone("f1", 2, "FOLDER")], True),
+            ([update("r1", 1, "CHAT::SET_METADATA")], True),
+        ]),
+        ("a new link never targets a tombstoned folder", [
+            ([folder("F")], True),
+            ([update("f1", 1, "FOLDER::FEDERATE", set_is_federated=True,
+                     set_federation_stream_id="s")], True),
+            ([record("r1", "CHAT")], True),
+            ([tombstone("f1", 2, "FOLDER")], True),
+            ([update("r1", 1, "CHAT::SET_LINK", set_link=f1)], False),
+        ]),
+        ("a commit with no events", [
+            ([record("r1", "CHAT")], True),
+            ([], True),
+            ([update("r1", 1, "CHAT::SET_METADATA")], True),
+        ]),
+        ("a creation changes nothing else", [
+            ([dict(record("r1", "CHAT"), set_in_trash=True)], False),
+        ]),
+        ("a federation transition changes nothing else", [
+            ([record("r1", "CHAT")], True),
+            ([update("r1", 1, "CHAT::FEDERATE", set_is_federated=True,
+                     set_federation_stream_id="s", set_in_trash=True)], False),
         ]),
         ("link a federated record", [
             ([folder("F"), record("r1", "CHAT")], True),
@@ -1638,11 +1698,14 @@ def bundle_line(record):
     return json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
 
 
+MAX_BUNDLE_RECORD = 8 * 1024 * 1024
+
+
 def bundle_end(lines, tip):
     body = "".join(lines)
     return bundle_line({
         "type": "synck_vcs_bundle_end",
-        "record_count": sum(1 for line in lines if line.strip()),
+        "record_count": sum(1 for line in lines if line != "\n"),
         "checkpoint": tip,
         "digest": sha_id(body.encode("utf-8")),
     })
@@ -1653,6 +1716,8 @@ def bundle_valid(text, genesis_value):
     if not text.endswith("\n"):
         return False
     lines = text.split("\n")[:-1]
+    if any(len(line.encode("utf-8")) >= MAX_BUNDLE_RECORD for line in lines):
+        return False
     try:
         end = json.loads(lines[-1])
     except ValueError:
@@ -1660,7 +1725,7 @@ def bundle_valid(text, genesis_value):
     if end.get("type") != "synck_vcs_bundle_end":
         return False
     body = text[: len(text) - len(lines[-1]) - 1]
-    records = [json.loads(line) for line in lines[:-1] if line.strip()]
+    records = [json.loads(line) for line in lines[:-1] if line]
     if any(record["type"] == "synck_vcs_bundle_end" for record in records):
         return False
     commits = [record for record in records if record["type"] == "commit"]
@@ -1669,6 +1734,12 @@ def bundle_valid(text, genesis_value):
     if any(
         record["type"] == "event" and accepted_time(record["created_at"]) != times[record["commit_id"]]
         for record in records
+    ):
+        return False
+    if any(
+        record["event_count"] == 0
+        and record["events_digest"] != empty_commit_digest(record["repo_seq"])
+        for record in commits
     ):
         return False
     return (
@@ -1760,9 +1831,24 @@ def new_bundle():
         return "".join(retimed) + bundle_end(retimed, tip)
 
     blank = lines[:3] + ["\n"] + lines[3:]
+
+    def with_empty_commit(digest):
+        commit_id = sha_id(jcs_bytes(header("owner", "device", None, "nothing left", 0, digest)))
+        end_tip = "sha256:" + checkpoint(
+            bytes.fromhex(tip[7:]), 2, commit_id, *accepted_time(at)).hex()
+        body = lines[:5] + [bundle_line({
+            "type": "commit", "commit_id": commit_id, "checkpoint": end_tip, "repo_seq": 2,
+            "operation_id": None, "format_version": 6, "author_id": "owner",
+            "committer_id": "device", "message": "nothing left", "occurred_at": None,
+            "created_at": at, "event_count": 0, "events_digest": digest,
+        })] + lines[5:]
+        return "".join(body) + bundle_end(body, end_tip)
+
     cases = [
         ("complete", whole, True),
         ("empty history", head + bundle_end([head], genesis_value), True),
+        ("a commit with no events", with_empty_commit(empty_commit_digest(2)), True),
+        ("an empty commit hashes its position", with_empty_commit(events_digest([])), False),
         ("blank body line", "".join(blank) + bundle_end(blank, tip), True),
         ("event spells the same instant another way", event_time("2026-10-30T12:00:00Z"), True),
         ("event time differs from its commit", event_time("2026-10-30T12:00:00.000000001Z"), False),

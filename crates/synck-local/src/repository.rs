@@ -302,14 +302,7 @@ impl Repository {
         };
         let _ = repository.validate_pending_operations()?;
         repository.recover_name_repairs()?;
-        if repository
-            .config
-            .checkout
-            .as_ref()
-            .is_some_and(|c| c.pending.is_some())
-        {
-            repository.finish_checkout_transition().await?;
-        }
+        repository.finish_checkout_transition().await?;
         repository.recover_pending_working_tree_edit()?;
         repository.recover_pending_move().await?;
         repository.recover_pending_recover().await?;
@@ -1420,7 +1413,7 @@ fn local_schema_objects(connection: &Connection) -> Result<synck_vcs_sqlite::sch
     Ok(synck_vcs_sqlite::schema::inspect(connection, "local_")?)
 }
 
-fn cleanup_tmp(path: &Path) -> Result<()> {
+pub(crate) fn cleanup_tmp(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path).at("inspect", path)?;
     if !metadata.file_type().is_dir() || is_link_or_reparse(&metadata) {
         return Err(LocalError::Invalid(format!(
@@ -1473,10 +1466,25 @@ fn remove_entry(parent: &Dir, name: &std::ffi::OsStr, display: &Path) -> Result<
     Ok(())
 }
 
+/// `fsync` leaves a rename in the drive's cache on Apple systems. Some filesystems have
+/// no full flush, and there `fsync` is all there is.
+#[cfg(unix)]
+fn flush_directory(directory: impl rustix::fd::AsFd) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    match rustix::fs::fcntl_fullfsync(&directory) {
+        Ok(()) => return Ok(()),
+        Err(
+            rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL | rustix::io::Errno::NOTTY,
+        ) => {}
+        Err(error) => return Err(error.into()),
+    }
+    rustix::fs::fsync(directory).map_err(io::Error::from)
+}
+
 pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        use rustix::fs::{CWD, Mode, OFlags, fsync, openat};
+        use rustix::fs::{CWD, Mode, OFlags, openat};
 
         let directory = openat(
             CWD,
@@ -1486,9 +1494,7 @@ pub(crate) fn sync_directory(path: &Path) -> Result<()> {
         )
         .map_err(std::io::Error::from)
         .at("open directory", path)?;
-        fsync(directory)
-            .map_err(std::io::Error::from)
-            .at("sync directory", path)
+        flush_directory(directory).at("sync directory", path)
     }
     #[cfg(windows)]
     {
@@ -1539,9 +1545,7 @@ pub(crate) fn sync_open_directory(directory: &Dir, display: &Path) -> Result<()>
         )
         .map_err(io::Error::from)
         .at("open directory for sync", display)?;
-        rustix::fs::fsync(handle)
-            .map_err(io::Error::from)
-            .at("sync directory", display)
+        flush_directory(handle).at("sync directory", display)
     }
     #[cfg(windows)]
     {

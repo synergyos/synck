@@ -24,12 +24,21 @@ Core SQLite schema 7. Repositories from 0.1 are refused. Copy files across with
 - Hashed JSON is a strict subset of RFC 8785, with a fixed integer range and depth.
 - History bundles end with a record count, tip and digest, so a truncated bundle is
   refused.
+- History may hold a commit with no events, which changes nothing and keeps its
+  position. Its digest hashes that position, so two of them never share a commit ID.
+  No writer adds one.
+- A FEDERATED folder's tombstone passes a local record's link, and the record reads
+  as unfiled: listing that folder finds nothing. A link set in a commit must target
+  a LIVE folder, even if it names the folder the record already had.
 - Language-neutral vectors now cover names, JSON, objects, encryption, metadata,
   events, replay, state digests, checkpoints, bundles, labels, the sync wire and a
   whole repository, and an independent generator computes all of them.
 
 ### Engine
 
+- `item show` prints a ref's payload as `payload_json`, a string, not a byte array.
+- `RESERVED_WORKTREE_PATH` is gone. `.synck` is a reserved name, so it reports
+  `INVALID_NAME`.
 - Every write path goes through one set of admission rules.
 - macOS writes flush the drive cache. Every SQLite connection refuses schema tricks
   from a repository it opens.
@@ -38,7 +47,8 @@ Core SQLite schema 7. Repositories from 0.1 are refused. Copy files across with
 
 ### Testing
 
-- A crash matrix kills a real `synck` at every filesystem mutation.
+- A crash matrix kills a real `synck` at each filesystem mutation it makes through
+  libc, which on macOS is all of them.
 - Every format read from untrusted input has a fuzz target and a mutation test.
 
 ## 0.1.1

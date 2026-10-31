@@ -522,6 +522,204 @@ async fn checkout_file_writers_preserve_clean_state_identity_and_dirty_files() {
     }
 }
 
+#[tokio::test]
+async fn a_file_write_refuses_a_rename_onto_its_path_and_a_merge_that_records_nothing() {
+    use synck_local::portable::{PortableRepository, WriteOptions, init_repository};
+    use synck_vcs::types::ItemRevision;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    init_repository(&root, "tester").await.unwrap();
+    let source = temp.path().join("source.txt");
+    fs::write(&source, b"same").unwrap();
+    let options = || WriteOptions { message: Some("m".into()), ..Default::default() };
+    let mut repo = PortableRepository::open(&root).unwrap();
+    let (first, _) = repo.create_file_with(None, "a.txt", &source, &options()).await.unwrap();
+    let (other, _) = repo.create_file_with(None, "b.txt", &source, &options()).await.unwrap();
+
+    let merge = WriteOptions {
+        merged_from: Some(ItemRevision { item_id: other.clone(), item_seq: 1 }),
+        ..options()
+    };
+    let error = repo.save_file_with(&first, &source, None, &merge).await.unwrap_err();
+    assert!(error.to_string().contains("records nothing"), "{error}");
+
+    drop(repo);
+    fs::rename(root.join("a.txt"), root.join("renamed.txt")).unwrap();
+    let mut repo = PortableRepository::open(&root).unwrap();
+    let error = repo
+        .create_file_with(None, "renamed.txt", &source, &options())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("commit or restore"), "{error}");
+}
+
+#[tokio::test]
+async fn an_operation_id_names_one_request_with_its_sources() {
+    use synck_local::portable::{PortableRepository, WriteOptions, init_repository};
+    use synck_vcs::types::ItemRevision;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    init_repository(&root, "tester").await.unwrap();
+    let source = temp.path().join("source.txt");
+    fs::write(&source, b"first").unwrap();
+    let plain = WriteOptions { message: Some("m".into()), ..Default::default() };
+    let mut repo = PortableRepository::open(&root).unwrap();
+    let (file, _) = repo.create_file_with(None, "a.txt", &source, &plain).await.unwrap();
+    let (other, _) = repo.create_file_with(None, "b.txt", &source, &plain).await.unwrap();
+    fs::write(&source, b"second").unwrap();
+    let write = WriteOptions { operation_id: Some(uuid::Uuid::from_u128(9)), ..plain };
+    repo.save_file_with(&file, &source, None, &write).await.unwrap();
+    repo.save_file_with(&file, &source, None, &write).await.unwrap();
+    let merge = WriteOptions {
+        merged_from: Some(ItemRevision { item_id: other, item_seq: 1 }),
+        ..write
+    };
+    let error = repo.save_file_with(&file, &source, None, &merge).await.unwrap_err();
+    assert!(error.to_string().contains("already used"), "{error}");
+}
+
+#[test]
+fn a_missing_projection_row_is_a_finding() {
+    let temp = tempfile::tempdir().unwrap();
+    run(temp.path(), &["init", "--author", "tester"]);
+    let db = rusqlite::Connection::open(temp.path().join(".synck/repository.local.sqlite3")).unwrap();
+    db.execute("DELETE FROM local_projection_state", []).unwrap();
+    drop(db);
+    let output = Command::new(env!("CARGO_BIN_EXE_synck"))
+        .current_dir(temp.path())
+        .args(["repository", "verify"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn a_recovery_journal_never_holds_what_acceptance_would_refuse() {
+    let temp = tempfile::tempdir().unwrap();
+    run(temp.path(), &["init", "--author", "tester"]);
+    fs::write(temp.path().join("file.txt"), b"content").unwrap();
+    run(temp.path(), &["commit", "-m", "add"]);
+    fs::remove_file(temp.path().join("file.txt")).unwrap();
+    run(temp.path(), &["commit", "-m", "remove"]);
+    let oversized = "m".repeat(17 * 1024);
+    let output = Command::new(env!("CARGO_BIN_EXE_synck"))
+        .current_dir(temp.path())
+        .args(["recover", "file.txt", "-m", &oversized])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!temp.path().join(".synck/recover.json").exists());
+    run(temp.path(), &["status"]);
+}
+
+#[tokio::test]
+async fn gc_ignores_foreign_files_and_clears_staging_a_kill_left() {
+    use synck_local::portable::PortableRepository;
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    run(&source, &["init", "--author", "tester"]);
+    fs::write(source.join(".synck/notes.json"), b"not ours").unwrap();
+    run(&source, &["gc"]);
+
+    let follower = temp.path().join("follower");
+    run(&source, &["repository", "import", ".", follower.to_str().unwrap()]);
+    fs::create_dir_all(follower.join(".synck/tmp")).unwrap();
+    fs::write(follower.join(".synck/tmp/object-killed"), b"partial").unwrap();
+    PortableRepository::open(&follower).unwrap().gc().await.unwrap();
+    assert_eq!(fs::read_dir(follower.join(".synck/tmp")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_follower_ignores_checkout_state_until_its_config_names_a_writer() {
+    use synck_local::portable::PortableRepository;
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    run(&source, &["init", "--author", "tester"]);
+    let follower = temp.path().join("follower");
+    run(&source, &["repository", "import", ".", follower.to_str().unwrap()]);
+    // What a kill between publishing checkout.json and config.json leaves.
+    fs::write(
+        follower.join(".synck/checkout.json"),
+        br#"{"paths":["elsewhere"],"pending":{"previous_paths":null}}"#,
+    )
+    .unwrap();
+    fs::write(follower.join(".synck/checkout-source.json"), b"[]").unwrap();
+
+    let copy_of = |name: &str| {
+        let copy = temp.path().join(name);
+        assert!(Command::new("cp").arg("-Rp").arg(&follower).arg(&copy).status().unwrap().success());
+        copy
+    };
+    // Nothing here is a checkout, so nothing here needs recovery.
+    let copy = copy_of("collected");
+    PortableRepository::open(&copy).unwrap().gc().await.unwrap();
+    assert!(!copy.join(".synck/checkout.json").exists());
+    assert!(!copy.join(".synck/checkout-source.json").exists());
+
+    // Activation makes a writer, which would read these files.
+    let copy = copy_of("activated");
+    run(&copy, &["repository", "activate", ".", "--author", "writer", "--source-retired"]);
+    assert!(!copy.join(".synck/checkout.json").exists());
+    assert!(!copy.join(".synck/checkout-source.json").exists());
+    run(&copy, &["repository", "verify", "."]);
+
+    let mut repository = PortableRepository::open(&follower).unwrap();
+    assert!(repository.checkout_paths().is_none());
+    repository.enable_checkout("reader", &[]).await.unwrap();
+    drop(repository);
+    assert!(follower.join(".synckignore").is_file());
+    assert!(!follower.join(".synck/checkout-source.json").exists());
+    run(&follower, &["fsck"]);
+}
+
+#[test]
+fn an_operation_id_makes_an_email_import_safe_to_repeat() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repository");
+    fs::create_dir(&root).unwrap();
+    run(&root, &["init", "--author", "tester"]);
+    let email = temp.path().join("message.eml");
+    fs::write(&email, "From: a@example.com\r\nTo: b@example.com\r\nSubject: Hello\r\n\r\nBody\r\n").unwrap();
+    let source = email.to_str().unwrap();
+    let import = ["repository", "import-email", source, "-m", "mail",
+        "--operation-id", "019a2900-0000-4000-8000-000000000001"];
+    let first = run(&root, &import);
+    assert_eq!(run(&root, &import), first);
+    let listed = json(&root, &["item", "list"]);
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+
+    let mut retitled = import.to_vec();
+    retitled.extend(["--title", "Another"]);
+    let output = Command::new(env!("CARGO_BIN_EXE_synck"))
+        .current_dir(&root)
+        .args(&retitled)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("different write"));
+}
+
+#[test]
+fn a_move_refuses_an_oversized_message_before_it_journals() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    run(root, &["init", "--author", "tester"]);
+    fs::write(root.join("a.txt"), "a\n").unwrap();
+    run(root, &["commit", "-m", "first"]);
+    let message = "m".repeat(synck_file_folder::MAX_MESSAGE_BYTES + 1);
+    let output = Command::new(env!("CARGO_BIN_EXE_synck"))
+        .current_dir(root)
+        .args(["mv", "-m", &message, "a.txt", "b.txt"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(root.join("a.txt").exists());
+    run(root, &["status"]);
+    run(root, &["mv", "-m", "moved", "a.txt", "b.txt"]);
+}
+
 #[test]
 fn verification_rejects_valid_but_incorrect_checkout_projection_values() {
     for assignment in [
@@ -534,7 +732,11 @@ fn verification_rejects_valid_but_incorrect_checkout_projection_values() {
         let db = rusqlite::Connection::open(temp.path().join(".synck/repository.local.sqlite3")).unwrap();
         db.execute(&format!("UPDATE local_file_heads SET {assignment}"), [])
             .unwrap();
-        for command in [vec!["fsck"], vec!["repository", "verify"]] {
+        for command in [
+            vec!["fsck"],
+            vec!["repository", "verify"],
+            vec!["fsck", "--rebuild-state-index"],
+        ] {
             let output = Command::new(env!("CARGO_BIN_EXE_synck"))
                 .current_dir(temp.path())
                 .args(command)

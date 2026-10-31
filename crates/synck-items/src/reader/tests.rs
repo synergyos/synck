@@ -344,6 +344,96 @@ fn errors_poison_only_the_typed_reader_and_do_not_modify_source_events() {
 }
 
 #[test]
+fn an_erased_payload_reads_as_missing_in_a_chat_and_its_subitems() {
+    let erased = || synck_vcs::metadata::MetadataRef::Absent(ObjectId::from_digest([1; 32]));
+    let (mut reader, id) = create("CHAT");
+    apply(
+        &mut reader,
+        &event(&id, "CHAT::MESSAGE::CREATE", json!({}), json_body("first")),
+        "alice",
+    );
+    for (event_type, metadata) in [
+        ("CHAT::SET_PROFILE", json!({})),
+        ("CHAT::ADD_ASSISTANT", json!({})),
+        ("CHAT::UPSERT_USER_PARTICIPANT", json!({})),
+        ("CHAT::MESSAGE::CREATE", json!({})),
+        ("CHAT::MESSAGE::SET_CONTENT", json!({})),
+    ] {
+        let mut erased_event = event(&id, event_type, metadata, None);
+        erased_event.set_metadata = Some(erased());
+        apply(&mut reader, &erased_event, "alice");
+    }
+    // A later event can name what the erased payload created.
+    let erased_message = reader.latest_item_seq() - 1;
+    apply(
+        &mut reader,
+        &event(&id, "CHAT::MESSAGE::SET_CONTENT", json!({"item_seq": erased_message}), json_body("edited")),
+        "alice",
+    );
+    let snapshot = reader.snapshot().unwrap();
+    assert_eq!(snapshot.subitems.len(), 1);
+    assert!(snapshot.chat.unwrap().profile.is_none());
+}
+
+#[test]
+fn only_an_erased_creation_excuses_a_mutation_of_nothing() {
+    let (mut reader, id) = create("CHAT");
+    let mut erased = event(&id, "CHAT::MESSAGE::SET_CONTENT", json!({}), None);
+    erased.set_metadata =
+        Some(synck_vcs::metadata::MetadataRef::Absent(ObjectId::from_digest([1; 32])));
+    apply(&mut reader, &erased, "alice");
+    let result = reader.apply(
+        &event(&id, "CHAT::MESSAGE::SET_CONTENT", json!({"item_seq": 9999}), json_body("x")),
+        ReadContext {
+            item_seq: reader.latest_item_seq() + 1,
+            created_at: now(),
+            occurred_at: None,
+            author: "alice",
+            committer: "alice",
+        },
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn a_restored_reader_still_knows_what_was_erased() {
+    let (mut reader, id) = create("CHAT");
+    let mut erased = event(&id, "CHAT::MESSAGE::CREATE", json!({}), None);
+    erased.set_metadata =
+        Some(synck_vcs::metadata::MetadataRef::Absent(ObjectId::from_digest([1; 32])));
+    apply(&mut reader, &erased, "alice");
+    let target = reader.latest_item_seq();
+    let mut restored = ItemReader::from_cache(id.clone(), &reader.export_cache().unwrap()).unwrap();
+    apply(
+        &mut restored,
+        &event(&id, "CHAT::MESSAGE::SET_CONTENT", json!({"item_seq": target}), json_body("edited")),
+        "alice",
+    );
+}
+
+#[test]
+fn tree_items_have_no_title_or_link_events() {
+    for (kind, event_type) in [
+        ("FILE", "FILE::SET_TITLE"),
+        ("FILE", "FILE::SET_LINK"),
+        ("FOLDER", "FOLDER::SET_TITLE"),
+    ] {
+        let (mut reader, id) = create(kind);
+        let result = reader.apply(
+            &event(&id, event_type, json!({}), None),
+            ReadContext {
+                item_seq: reader.latest_item_seq() + 1,
+                created_at: now(),
+                occurred_at: None,
+                author: "alice",
+                committer: "alice",
+            },
+        );
+        assert!(matches!(result, Err(ReadError::Unsupported { .. })), "{event_type}");
+    }
+}
+
+#[test]
 fn supplemental_links_do_not_hide_primary_content() {
     let (mut reader, id) = create("FILE");
     apply(

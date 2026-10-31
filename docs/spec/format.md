@@ -71,7 +71,7 @@ A repository is a directory containing `.synck/` with:
   [object-store.sql](object-store.sql).
 - `checkout.json`: optional mutable checkout state.
 - `lock`: required empty file for local coordination. A reader must obtain a consistent snapshot, including SQLite WAL contents.
-- `tmp/`: optional; holds the recovery intents of interrupted operations.
+- `tmp/`: staging that a writer clears under the lock; optional without a checkout.
 
 Any other file in `.synck/` is outside the format, and a reader ignores it. Nothing
 outside the format contributes to any hash, and verification neither requires nor
@@ -90,8 +90,9 @@ it is not history.
 identifies the repository. It is an object with `paths` (array of selected
 relative paths; empty means all), `hidden_files` (`ignore`, default, or `track`)
 and optional `pending`, which holds `previous_paths` (null or an array) while
-transitioning its materialized paths. A missing file means the defaults. It is not
-canonical history and copies do not carry it.
+transitioning its materialized paths. A missing file means the repository has no
+working tree, and a `FOLLOWER` has none whatever the file says. It is not canonical
+history and copies do not carry it.
 
 Authority is local operational configuration, not a cryptographic credential.
 `FOLLOWER` is an imported copy, and it refuses writes. `INDEPENDENT_LOCAL` accepts
@@ -108,13 +109,13 @@ domain ID is a nonempty string, opaque to the format.
 
 Sequences are positive signed 64-bit integers in SQLite; ref bases also allow
 zero. In hashed JSON they stop at 2^53 - 1, like every number. Event indexes start
-at zero and event counts are positive; both fit signed 32-bit storage/API integers.
+at zero and event counts are not negative; both fit signed 32-bit storage/API integers.
 There is no smaller policy cap.
 
-Time strings are RFC 3339 UTC. A writer uses one spelling: nine fractional digits
-and `Z`. A reader compares instants, not spellings, and decodes acceptance time to
-seconds and nanoseconds for checkpoint hashing. The commit's `occurred_at` is hashed,
-so there only the writer's spelling is valid.
+Time strings are RFC 3339 UTC, with years 0000 through 9999. A writer uses one
+spelling: nine fractional digits and `Z`. A reader compares instants, not spellings,
+and decodes acceptance time to seconds and nanoseconds for checkpoint hashing. The
+commit's `occurred_at` is hashed, so there only the writer's spelling is valid.
 
 ## Canonical JSON
 
@@ -229,7 +230,9 @@ the creation commit.
 Replay follows fields, not names. The core-event table is what writers emit and
 what families admit; a structural field on any event of the item's family applies
 with the same checks, so an unknown event type replays. The exceptions are the
-content rules below.
+content rules below, and two replay rules: an event that creates an item, and an
+event that changes `set_is_federated` or `set_federation_stream_id`, sets none of
+`set_parent`, `set_name`, `set_link`, `set_tombstoned` and `set_in_trash`.
 
 There are two kinds of rule. A replay rule depends only on structure, so any
 verifier applies it to any history, without metadata or family knowledge. An
@@ -284,7 +287,8 @@ A `CREATE` may carry `set_is_federated: true` and `set_federation_stream_id`, bo
 neither. That is federated bootstrap: the item starts FEDERATED, and one more
 `FEDERATE` with the same stream is allowed in that commit. Outside bootstrap,
 switching to federated is a local append and switching to local is a federated
-ingest. At most one mode change per item per commit is permitted.
+ingest. At most one mode change per item per commit is permitted, and an append
+does not tombstone an item it federates.
 
 ### Tree items and records
 
@@ -330,7 +334,10 @@ items. At the end of a commit:
   in the same commit.
 - No record that is not tombstoned links to a TOMBSTONED folder, including a
   record in the trash. Tombstoning a folder must, in the same commit, clear or
-  tombstone every record still linked to it.
+  tombstone every record still linked to it. The exception is a FEDERATED folder:
+  its tombstone comes from outside this repository and cannot touch local records,
+  so an existing link stays and the record reads as unfiled: the link remains in
+  its state, and listing that folder finds nothing filed there.
 - No FEDERATED item has a link. A federated record's history is shared, so a
   local link cannot live on it. Federating a linked record clears the link in the
   same commit.
@@ -467,9 +474,11 @@ normalization uses the Unicode 18.0.0 data. The name vectors are language-neutra
 JSON in `vectors/names.json`.
 
 A proposed portable spelling normalizes NFC, replaces each forbidden character
-and each unassigned code point with `_`, strips trailing ASCII spaces/dots, substitutes `_` for an empty result,
-prefixes device and reserved names with `_`, and truncates on a UTF-8 boundary to 255 bytes.
-Strip any space or dot exposed by truncation. For sibling collisions append
+and each unassigned code point with `_`, truncates on a UTF-8 boundary to 255
+bytes, strips trailing ASCII spaces/dots, substitutes `_` for an empty result, and
+prefixes device and reserved names with `_`, truncating and stripping again when
+the prefix overflows. The order matters: truncation can expose a reserved name or
+leave nothing. For sibling collisions append
 ` (2)`, ` (3)`, etc., reserving suffix bytes before truncation. Filesystem
 renaming requires explicit `--fix-names`; validation alone never renames files.
 Non-UTF-8 names are errors, never guessed encodings.
@@ -994,9 +1003,15 @@ JSON with exactly these fields (including explicit nulls for absent values):
 `object_type` (`vcs_commit`), `format_version` (6), `author_id`, `committer_id`,
 `occurred_at`, `message`, `event_count`, and `events_digest`.
 The optional origin timestamp is UTC RFC 3339 with exactly nine fractional digits
-and `Z`; leap seconds are rejected. The positive event count is the number of item and attached-reference
+and `Z`; leap seconds are rejected. The event count is the number of item and attached-reference
 events combined. The commit ID is SHA-256 of these canonical UTF-8 bytes,
 represented as `sha256:` followed by 64 lowercase hexadecimal digits.
+
+A writer never adds a commit with no events, which is an admission rule. A reader
+accepts one, because converting history can leave a commit whose position has to
+stay. Such a commit changes no state. With no events to tell it from another, its
+`events_digest` is SHA-256 of its `repo_seq` as eight big-endian bytes, so two of
+them never share a commit ID.
 
 Each event digest is SHA-256 of its canonical envelope bytes. The aggregate
 `events_digest` hashes the concatenation, in commit-event-index order, of one
@@ -1181,6 +1196,10 @@ All records contain `type`. Other fields are:
 | `federation_domain` | `domain_id`, `last_domain_seq`, `created_at`, `updated_at` |
 | `synck_vcs_bundle_end` | `record_count`, `checkpoint`, `digest` |
 
+An `item` record's `created_at` and `created_by` repeat the acceptance time and author of
+the item's first commit, and a reader takes them from that commit. A record is at most
+8 MiB, line feed included. Digest IDs are lowercase.
+
 Optional commit message, author time, operation IDs, parents, names, keys, links, sources
 and stream IDs are JSON null when absent. `ref_head_seq` may be omitted when zero.
 Digest fields use prefixed hexadecimal spelling, except `payload_hex`, which
@@ -1216,7 +1235,7 @@ its bundle is still a valid bundle.
 2. Parse every stored event/ref envelope with the strict shape and JCS rules;
    require exact canonical bytes and recompute its SHA-256. Match its row fields.
 3. For each commit, check contiguous combined indexes, item-before-ref ordering,
-   positive exact event count, tagged aggregate digest and canonical header hash.
+   exact event count, tagged aggregate digest and canonical header hash.
    Reject duplicate commit IDs, operation IDs or publication positions.
 4. Replay structure and item/ref bases, including final namespace uniqueness,
    record classes, key uniqueness, link rules, parent acyclicity and terminal

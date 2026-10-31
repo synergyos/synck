@@ -6,7 +6,8 @@ use sha2::{Digest, Sha256};
 use synck_vcs::types::{
     COMMIT_EVENT_FAMILY_ITEM, COMMIT_EVENT_FAMILY_REF, CommitEventRow, CommitRow, EventProposal,
     RefEventProposal, canonical_event_proposal_bytes, canonical_ref_event_proposal_bytes,
-    canonical_stored_commit_bytes_for_hash, compute_commit_id, sha256_digest_to_digest_bytes,
+    canonical_stored_commit_bytes_for_hash, compute_commit_id, empty_commit_events_digest,
+    sha256_digest_to_digest_bytes,
 };
 
 #[derive(Clone, Default)]
@@ -95,9 +96,11 @@ impl Events {
         Ok(())
     }
     fn finish(&self, commit: &CommitRow) -> Result<(), ProtocolError> {
-        if self.next != commit.event_count as usize
-            || digest_id(self.digest.clone().finalize().into()) != commit.events_digest
-        {
+        let digest = match commit.repo_seq {
+            Some(repo_seq) if self.next == 0 => empty_commit_events_digest(repo_seq),
+            _ => digest_id(self.digest.clone().finalize().into()),
+        };
+        if self.next != commit.event_count as usize || digest != commit.events_digest {
             return Err(invalid("commit event count or digest mismatch"));
         }
         Ok(())
@@ -115,7 +118,7 @@ fn header(header: &PublishedHeader, after: &Cursor) -> Result<(), ProtocolError>
         .filter(|seq| *seq > 0)
         .ok_or_else(|| invalid("published commit requires positive repo_seq"))?
         as u64;
-    if after.repo_seq.checked_add(1) != Some(sequence) || commit.event_count < 1 {
+    if after.repo_seq.checked_add(1) != Some(sequence) || commit.event_count < 0 {
         return Err(invalid("invalid published commit position or count"));
     }
     let bytes = canonical_stored_commit_bytes_for_hash(
@@ -153,7 +156,7 @@ pub fn verify_published_commit(
     if commit.repo_id != repository.repo_id {
         return Err(ProtocolError::Generation);
     }
-    if commit.repo_seq.is_none_or(|n| n < 1) || commit.event_count < 1 {
+    if commit.repo_seq.is_none_or(|n| n < 1) || commit.event_count < 0 {
         return Err(invalid("invalid published commit"));
     }
     let bytes = canonical_stored_commit_bytes_for_hash(
@@ -207,14 +210,14 @@ impl HistoryVerifier {
         if page.after != self.position {
             return Err(ProtocolError::Checkpoint);
         }
-        // Every fragment is nonempty, so this also bounds header count.
+        // Every fragment counts for at least one, so this also bounds header count.
         let mut remaining = MAX_PAGE_RECORDS;
         for fragment in &page.fragments {
-            if fragment.events.is_empty() {
+            if fragment.events.is_empty() && fragment.header.commit.event_count != 0 {
                 return Err(invalid("empty commit fragment"));
             }
             remaining = remaining
-                .checked_sub(fragment.events.len())
+                .checked_sub(fragment.events.len().max(1))
                 .ok_or(ProtocolError::Limit("history page events"))?;
         }
         check_page_size(page)?;
