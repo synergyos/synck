@@ -209,7 +209,7 @@ type, and never on an `ITEM::` event.
 | `TRASH` | All | `set_in_trash: true` |
 | `RESTORE` | All | `set_in_trash: false` |
 | `TOMBSTONE` | All | `set_tombstoned: true` |
-| `FEDERATE` | All | `set_is_federated`, and `set_federation_stream_id` when true |
+| `FEDERATE` | All but FOLDER and LOCAL_COMPANION | `set_is_federated`, and `set_federation_stream_id` when true |
 
 ### Structural replay
 
@@ -284,11 +284,16 @@ accept append and FEDERATED items accept ingest. A transition to federated requi
 no stream field. A `federation_stream_id` is unique among FEDERATED items.
 
 A `CREATE` may carry `set_is_federated: true` and `set_federation_stream_id`, both or
-neither. That is federated bootstrap: the item starts FEDERATED, and one more
-`FEDERATE` with the same stream is allowed in that commit. Outside bootstrap,
+neither. That is federated bootstrap: the item starts FEDERATED. An item FEDERATED
+in the commit that created it may take one more `FEDERATE` with the same stream in
+that commit, however it became FEDERATED. Outside bootstrap,
 switching to federated is a local append and switching to local is a federated
-ingest. At most one mode change per item per commit is permitted, and an append
-does not tombstone an item it federates.
+ingest. At most one mode change per item per commit is permitted. A FOLDER never
+federates: a shared tree replicates as a whole repository through a federation domain.
+A replica following a domain files through the domain, and append refuses to set a
+link, because a local link would refuse a tombstone arriving through the domain. A
+copy that left the domain keeps its cursors as provenance and, once writable, files
+locally.
 
 ### Tree items and records
 
@@ -328,19 +333,17 @@ folders a record type may use is product policy, not format. A link has no name
 and no path, and a checkout ignores it. It is structural and never encrypted, so
 any reader can find what is filed in a folder. `create_item.link` sets it and
 `set_link` changes or clears it. The core rejects `link` and `set_link` on tree
-items. At the end of a commit:
+items. At the end of a commit, for every record that is not tombstoned:
 
 - A link set in that commit targets a LIVE FOLDER. It may target a folder created
   in the same commit.
-- No record that is not tombstoned links to a TOMBSTONED folder, including a
-  record in the trash. Tombstoning a folder must, in the same commit, clear or
-  tombstone every record still linked to it. The exception is a FEDERATED folder:
-  its tombstone comes from outside this repository and cannot touch local records,
-  so an existing link stays and the record reads as unfiled: the link remains in
-  its state, and listing that folder finds nothing filed there.
-- No FEDERATED item has a link. A federated record's history is shared, so a
-  local link cannot live on it. Federating a linked record clears the link in the
-  same commit.
+- Its link does not target a TOMBSTONED folder, even from the trash. Tombstoning a
+  folder must, in the same commit, clear or tombstone every record still linked to
+  it.
+- A FEDERATED record has no link. Its history is shared, so a local link cannot
+  live on it. Federating a linked record clears the link in the same commit.
+
+A tombstone is final and keeps the record's link as it stood.
 
 Trash does not change links: a link may point to a folder in the trash, and
 restoring the folder finds its records in place. Trashing a folder together with
@@ -350,7 +353,8 @@ it grants is product policy.
 A LOCAL_COMPANION record carries filing for a record this repository does not
 own. Its `key` is the target record's item ID, and its `link` is the folder. It is
 always LOCAL, and federation never carries it, so each repository keeps its own
-filing, as Git notes attach local data to objects you do not own.
+filing, as Git notes attach local data to objects you do not own. In a repository
+following a federation domain it has no link.
 
 `vectors/records.json` lists commit sequences with the expected result.
 
@@ -746,6 +750,8 @@ encrypted payload without its key. A writer uses a fresh salt even for identical
 A key's current value is found by walking back from the item's latest payload, among
 the events a family names for it: the first payload holding the key wins. An erased
 payload stops the walk and the key is unavailable, never an older value.
+A subitem edit whose metadata is erased no longer names its target, so a reader cannot
+hide the value it replaced.
 
 SQLite stores available payloads in
 `vcs_metadata_objects(repo_id TEXT, object_id BLOB, payload BLOB)`, with the first

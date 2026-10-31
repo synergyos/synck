@@ -49,6 +49,15 @@ fn creation(id: &ItemId, kind: &str, parent: Option<ItemId>, name: &str) -> Even
 }
 
 async fn fixture() -> Fixture {
+    fixture_with_domain(true).await
+}
+
+/// A repository that follows no federation domain, so it accepts local links.
+async fn local_fixture() -> Fixture {
+    fixture_with_domain(false).await
+}
+
+async fn fixture_with_domain(domain: bool) -> Fixture {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().to_path_buf();
     let source = root.join("source");
@@ -113,7 +122,9 @@ async fn fixture() -> Fixture {
     core.sequence_repo_activity(repo_id.clone(), 100)
         .await
         .unwrap();
-    storage.open_writable().unwrap().execute("INSERT INTO vcs_federation_domains VALUES (?1,'preserved-domain',9,'2026-01-01T00:00:00.000000000Z','2026-01-01T00:00:00.000000000Z')",[repo_id.as_str()]).unwrap();
+    if domain {
+        storage.open_writable().unwrap().execute("INSERT INTO vcs_federation_domains VALUES (?1,'preserved-domain',9,'2026-01-01T00:00:00.000000000Z','2026-01-01T00:00:00.000000000Z')",[repo_id.as_str()]).unwrap();
+    }
     storage.project_imported_history(&repo_id).await.unwrap();
     let transfer = root.join("transfer");
     PortableRepository::open(&source)
@@ -927,7 +938,7 @@ async fn complete_checkout_preserves_file_ids_through_filesystem_moves() {
 #[tokio::test]
 async fn checkout_folder_deletion_leaves_linked_records_in_place() {
     use synck_local::Repository;
-    let fixture = fixture().await;
+    let fixture = local_fixture().await;
     let storage = SqliteStorage::new(fixture.source.join(".synck/repository.sqlite3"));
     let core = Repo::new(
         Storage::new(Arc::new(storage.clone())),
@@ -1758,6 +1769,7 @@ async fn a_chat_reads_after_a_message_body_is_erased() {
     assert!(repository.verify().await.unwrap().missing_objects.contains(&fixture.body.id()));
     let shown = serde_json::to_string(&repository.show_item(&fixture.chat, None).await.unwrap()).unwrap();
     assert!(shown.contains("CHAT::MESSAGE"), "{shown}");
+    assert!(!shown.contains("original body"), "{shown}");
 }
 
 #[tokio::test]
@@ -1814,57 +1826,37 @@ async fn repeating_an_email_import_survives_its_folder_leaving() {
 }
 
 #[tokio::test]
-async fn a_folder_tombstoned_elsewhere_has_nothing_filed_in_it() {
-    let fixture = fixture().await;
-    let folder = ItemId::new();
-    let task = ItemId::new();
+async fn listing_a_folder_finds_only_what_is_filed_there() {
+    let fixture = local_fixture().await;
+    let (filed, other) = (ItemId::new(), ItemId::new());
+    let (task, elsewhere) = (ItemId::new(), ItemId::new());
     let core = Repo::new(
         Storage::new(Arc::new(SqliteStorage::new(fixture.source.join(".synck/repository.sqlite3")))),
         CoreConfig::default(),
     );
-    let filed: EventProposal = EventProposal::from_fields(json!({
-        "item_id": task, "event_type": "TASK::CREATE",
-        "create_item": CreateItem::record("TASK", None, Some(folder.clone())),
-    }))
-    .unwrap();
+    let linked = |id: &ItemId, link: &ItemId| -> EventProposal {
+        EventProposal::from_fields(json!({
+            "item_id": id, "event_type": "TASK::CREATE",
+            "create_item": CreateItem::record("TASK", None, Some(link.clone())),
+        }))
+        .unwrap()
+    };
     core.append(
         fixture.repo_id.clone(),
-        proposal(vec![creation(&folder, "FOLDER", None, "shared"), filed]),
+        proposal(vec![
+            creation(&filed, "FOLDER", None, "filed"),
+            creation(&other, "FOLDER", None, "other"),
+            linked(&task, &filed),
+            linked(&elsewhere, &other),
+        ]),
     )
     .await
     .unwrap();
-    let stream = "shared-folder".to_string();
-    let federate: EventProposal = EventProposal::from_fields(json!({
-        "item_id": folder, "event_type": "FOLDER::FEDERATE", "base_seq": 1,
-        "set_is_federated": true, "set_federation_stream_id": stream,
-    }))
-    .unwrap();
-    core.append(fixture.repo_id.clone(), proposal(vec![federate])).await.unwrap();
     core.sequence_repo_activity(fixture.repo_id.clone(), 100).await.unwrap();
     let repository = PortableRepository::open(&fixture.source).unwrap();
-    let listed = repository.list_records(Some(&folder), None, 10).await.unwrap();
+    let listed = repository.list_records(Some(&filed), None, 10).await.unwrap();
     assert_eq!(listed.len(), 1);
-
-    let tombstone: EventProposal = EventProposal::from_fields(json!({
-        "item_id": folder, "event_type": "FOLDER::TOMBSTONE", "set_tombstoned": true,
-    }))
-    .unwrap();
-    core.ingest(
-        fixture.repo_id.clone(),
-        synck_vcs::types::FederatedProposal {
-            federation_stream_id: stream,
-            item_seq: 3,
-            author_id: "remote".into(),
-            committer_id: "remote".into(),
-            message: None,
-            occurred_at: None,
-            events: vec![tombstone],
-        },
-    )
-    .await
-    .unwrap();
-    core.sequence_repo_activity(fixture.repo_id.clone(), 100).await.unwrap();
-    assert!(repository.list_records(Some(&folder), None, 10).await.unwrap().is_empty());
-    assert!(repository.list_records(None, None, 10).await.unwrap().iter().any(|row| row.item_id == task));
+    assert_eq!(listed[0].item_id, task);
+    let all = repository.list_records(None, None, 10).await.unwrap();
+    assert!(all.iter().any(|row| row.item_id == elsewhere));
 }
-

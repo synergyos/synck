@@ -2705,70 +2705,166 @@ async fn a_link_set_in_a_commit_needs_a_live_folder_whatever_it_was_before() {
     storage.init_schema().await.unwrap();
     let repo_id = RepoId::new();
     let repo = Repo::new(Storage::new(Arc::new(storage)), CoreConfig::default());
-    let stream = "shared-folder";
-    let (shared, trashed, doomed) = (ItemId::new(), ItemId::new(), ItemId::new());
-    let (filed, in_trash, unlucky) = (ItemId::new(), ItemId::new(), ItemId::new());
+    let (trashed, doomed) = (ItemId::new(), ItemId::new());
+    let (in_trash, unfiled) = (ItemId::new(), ItemId::new());
     let folder = |id: &ItemId, name: &str| {
         event_of(serde_json::json!({
             "item_id": id, "event_type": "FOLDER::CREATE",
             "create_item": CreateItem::tree("FOLDER", None, name),
         }))
     };
-    let task = |id: &ItemId, link: &ItemId| {
+    let task = |id: &ItemId, link: Option<&ItemId>| {
         event_of(serde_json::json!({
             "item_id": id, "event_type": "TASK::CREATE",
-            "create_item": CreateItem::record("TASK", None, Some(link.clone())),
+            "create_item": CreateItem::record("TASK", None, link.cloned()),
         }))
     };
     repo.append(repo_id.clone(), commit(vec![
-        folder(&shared, "shared"), folder(&trashed, "trashed"), folder(&doomed, "doomed"),
-        task(&filed, &shared), task(&in_trash, &trashed), task(&unlucky, &doomed),
+        folder(&trashed, "trashed"), folder(&doomed, "doomed"),
+        task(&in_trash, Some(&trashed)), task(&unfiled, None),
     ])).await.unwrap();
-    let federate = |id: &ItemId| {
-        event_of(serde_json::json!({
-            "item_id": id, "event_type": "FOLDER::FEDERATE", "base_seq": 1,
-            "set_is_federated": true, "set_federation_stream_id": stream,
-        }))
-    };
-    repo.append(repo_id.clone(), commit(vec![federate(&shared)])).await.unwrap();
-    let tombstone = event_of(serde_json::json!({
-        "item_id": shared, "event_type": "FOLDER::TOMBSTONE", "set_tombstoned": true,
-    }));
-    repo.ingest(repo_id.clone(), federated(stream, 3, vec![tombstone])).await.unwrap();
     repo.append(repo_id.clone(), commit(vec![event_of(serde_json::json!({
         "item_id": trashed, "event_type": "FOLDER::TRASH", "base_seq": 1, "set_in_trash": true,
     }))])).await.unwrap();
+    repo.append(repo_id.clone(), commit(vec![event_of(serde_json::json!({
+        "item_id": doomed, "event_type": "FOLDER::TOMBSTONE", "base_seq": 1, "set_tombstoned": true,
+    }))])).await.unwrap();
 
-    let touch = |id: &ItemId| {
-        event_of(serde_json::json!({
-            "item_id": id, "event_type": "TASK::SET_METADATA", "base_seq": 1,
-            "set_metadata": {"note": "still here"},
-        }))
-    };
-    let relink = |id: &ItemId, target: &ItemId, base_seq: i64| {
-        event_of(serde_json::json!({
-            "item_id": id, "event_type": "TASK::SET_LINK", "base_seq": base_seq, "set_link": target,
-        }))
-    };
-    // A link that stays may point at a folder no longer LIVE. Setting it again may not.
-    repo.append(repo_id.clone(), commit(vec![touch(&filed), touch(&in_trash)])).await.unwrap();
-    for (record, target) in [(&filed, &shared), (&in_trash, &trashed)] {
+    // A link that stays may point at a folder in the trash. Setting it again may not.
+    repo.append(repo_id.clone(), commit(vec![event_of(serde_json::json!({
+        "item_id": in_trash, "event_type": "TASK::SET_METADATA", "base_seq": 1,
+        "set_metadata": {"note": "still here"},
+    }))])).await.unwrap();
+    for (record, target, base_seq) in [(&in_trash, &trashed, 2), (&unfiled, &doomed, 1)] {
         let error = repo
-            .append(repo_id.clone(), commit(vec![relink(record, target, 2)]))
+            .append(repo_id.clone(), commit(vec![event_of(serde_json::json!({
+                "item_id": record, "event_type": "TASK::SET_LINK", "base_seq": base_seq,
+                "set_link": target,
+            }))]))
             .await
             .unwrap_err();
         assert!(matches!(error, CoreError::InvalidProposal(_)), "{error}");
     }
+}
 
-    // An append cannot pass a local folder off as federated to leave its links behind.
-    let mut tombstone = federate(&doomed);
-    tombstone.set_is_federated = None;
-    tombstone.set_federation_stream_id = None;
-    tombstone.event_type = "FOLDER::TOMBSTONE".to_string();
-    tombstone.set_tombstoned = Some(true);
+#[tokio::test]
+async fn tombstoning_a_folder_clears_or_tombstones_what_is_filed_there() {
+    let (_dir, storage) = backend();
+    storage.init_schema().await.unwrap();
+    let repo_id = RepoId::new();
+    let repo = Repo::new(Storage::new(Arc::new(storage)), CoreConfig::default());
+    let (folder, cleared, gone) = (ItemId::new(), ItemId::new(), ItemId::new());
+    let task = |id: &ItemId| {
+        event_of(serde_json::json!({
+            "item_id": id, "event_type": "TASK::CREATE",
+            "create_item": CreateItem::record("TASK", None, Some(folder.clone())),
+        }))
+    };
+    repo.append(repo_id.clone(), commit(vec![
+        event_of(serde_json::json!({
+            "item_id": folder, "event_type": "FOLDER::CREATE",
+            "create_item": CreateItem::tree("FOLDER", None, "doomed"),
+        })),
+        task(&cleared), task(&gone),
+    ])).await.unwrap();
+    let tombstone = |id: &ItemId, kind: &str| {
+        event_of(serde_json::json!({
+            "item_id": id, "event_type": format!("{kind}::TOMBSTONE"), "base_seq": 1,
+            "set_tombstoned": true,
+        }))
+    };
     let error = repo
-        .append(repo_id.clone(), commit(vec![federate(&doomed), tombstone]))
+        .append(repo_id.clone(), commit(vec![tombstone(&folder, "FOLDER")]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CoreError::InvalidProposal(_)), "{error}");
+    let mut clear = tombstone(&cleared, "TASK");
+    clear.event_type = "TASK::SET_LINK".to_string();
+    clear.set_tombstoned = None;
+    clear.set_link = Some(None);
+    repo.append(repo_id.clone(), commit(vec![
+        clear, tombstone(&gone, "TASK"), tombstone(&folder, "FOLDER"),
+    ])).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_folder_never_federates() {
+    let (_dir, storage) = backend();
+    storage.init_schema().await.unwrap();
+    let repo_id = RepoId::new();
+    let repo = Repo::new(Storage::new(Arc::new(storage)), CoreConfig::default());
+    let id = ItemId::new();
+    repo.append(repo_id.clone(), commit(vec![event_of(serde_json::json!({
+        "item_id": id, "event_type": "FOLDER::CREATE",
+        "create_item": CreateItem::tree("FOLDER", None, "shared"),
+    }))])).await.unwrap();
+    let error = repo
+        .append(repo_id.clone(), commit(vec![event_of(serde_json::json!({
+            "item_id": id, "event_type": "FOLDER::FEDERATE", "base_seq": 1,
+            "set_is_federated": true, "set_federation_stream_id": "shared-folder",
+        }))]))
         .await
         .unwrap_err();
     assert!(matches!(error, CoreError::IllegalFederationTransition), "{error}");
+    let error = repo
+        .ingest(repo_id.clone(), federated("bootstrap", 1, vec![event_of(serde_json::json!({
+            "event_type": "FOLDER::CREATE",
+            "create_item": CreateItem::tree("FOLDER", None, "bootstrap"),
+        }))]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CoreError::IllegalFederationTransition), "{error}");
+}
+
+#[tokio::test]
+async fn filing_in_a_domain_repository_goes_through_the_domain() {
+    let (_dir, storage) = backend();
+    storage.init_schema().await.unwrap();
+    let repo_id = RepoId::new();
+    let repo = Repo::new(Storage::new(Arc::new(storage)), CoreConfig::default());
+    let (folder, shared, chat, companion) =
+        (ItemId::new(), ItemId::new(), ItemId::new(), ItemId::new());
+    let record = |id: &ItemId, kind: &str, key: Option<String>, link: Option<ItemId>| {
+        event_of(serde_json::json!({
+            "item_id": id, "event_type": format!("{kind}::CREATE"),
+            "create_item": CreateItem::record(kind, key, link),
+        }))
+    };
+    repo.ingest_domain(repo_id.clone(), domain(1, vec![
+        event_of(serde_json::json!({
+            "item_id": folder, "event_type": "FOLDER::CREATE",
+            "create_item": CreateItem::tree("FOLDER", None, "Contracts"),
+        })),
+        record(&chat, "CHAT", None, None),
+        record(&shared, "TASK", None, Some(folder.clone())),
+    ], vec![])).await.unwrap();
+
+    let error = repo
+        .append(repo_id.clone(), commit(vec![record(
+            &companion, "LOCAL_COMPANION", Some(chat.to_string()), Some(folder.clone()),
+        )]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CoreError::InvalidProposal(_)), "{error}");
+    let error = repo
+        .append(repo_id.clone(), commit(vec![event_of(serde_json::json!({
+            "item_id": chat, "event_type": "CHAT::SET_LINK", "base_seq": 1, "set_link": folder,
+        }))]))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CoreError::InvalidProposal(_)), "{error}");
+
+    // A companion without a link stays local, and a domain tombstone still applies.
+    repo.append(repo_id.clone(), commit(vec![record(
+        &companion, "LOCAL_COMPANION", Some(chat.to_string()), None,
+    )])).await.unwrap();
+    let tombstone = |id: &ItemId, kind: &str| {
+        event_of(serde_json::json!({
+            "item_id": id, "event_type": format!("{kind}::TOMBSTONE"), "base_seq": 1,
+            "set_tombstoned": true,
+        }))
+    };
+    repo.ingest_domain(repo_id.clone(), domain(2, vec![
+        tombstone(&shared, "TASK"), tombstone(&folder, "FOLDER"),
+    ], vec![])).await.unwrap();
 }

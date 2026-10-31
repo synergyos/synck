@@ -783,9 +783,11 @@ impl PortableRepository {
         let before = self.config.clone();
         self.config.author = Some(author.to_string());
         self.config.authority = Authority::IndependentLocal;
+        let mut written = false;
         let published: Result<()> = (|| {
             if !follower {
                 self.write_config()?;
+                written = true;
             }
             working.write_checkout_source(&[])?;
             working.publish_checkout_config()?;
@@ -795,7 +797,9 @@ impl PortableRepository {
             Ok(())
         })();
         if let Err(error) = published {
-            self.config = before;
+            if !written {
+                self.config = before;
+            }
             return Err(error);
         }
         self.config.checkout = Some(checkout);
@@ -859,6 +863,7 @@ impl PortableRepository {
             Storage::new(Arc::new(self.storage.clone())),
             CoreConfig {
                 encrypted: self.config.encrypted,
+                follows_domains: false,
                 ..CoreConfig::default()
             },
         )
@@ -1025,9 +1030,7 @@ impl PortableRepository {
 
     /// Stable historical namespace page, rebuilding the disposable cache as needed.
     /// Live records in item ID order, after `after`. With `link`, only those
-    /// filed in that folder; a tombstoned folder has none filed in it, even if a
-    /// federated tombstone left their links. Records have no path, so a namespace
-    /// listing omits them.
+    /// filed in that folder. Records have no path, so a namespace listing omits them.
     pub async fn list_records(
         &self,
         link: Option<&ItemId>,
@@ -1040,9 +1043,7 @@ impl PortableRepository {
         let connection = self.storage.open_readonly().map_err(corrupt)?;
         let mut query = connection.prepare(
             "SELECT item_id FROM vcs_items WHERE repo_id=?1 AND name_key IS NULL \
-             AND lifecycle_state='LIVE' AND (?2 IS NULL OR (link_folder_id=?2 AND NOT EXISTS( \
-             SELECT 1 FROM vcs_items folder WHERE folder.repo_id=?1 AND folder.item_id=?2 \
-             AND folder.lifecycle_state='TOMBSTONED'))) \
+             AND lifecycle_state='LIVE' AND (?2 IS NULL OR link_folder_id=?2) \
              AND (?3 IS NULL OR item_id>?3) ORDER BY item_id LIMIT ?4",
         )?;
         let ids = query
@@ -1259,6 +1260,7 @@ impl PortableRepository {
                 )
                 .map_err(corrupt)?;
                 let mut event: EventProposal = row.proposal()?;
+                let mut body_erased = false;
                 if let Some(content_id) = event.set_content.as_ref().and_then(|content| content.get("body")).cloned() {
                     if self.object_held(&content_id)? {
                         let objects = BTreeMap::from([(content_id.clone(), self.read_body(content_id)?)]);
@@ -1268,7 +1270,7 @@ impl PortableRepository {
                         )
                         .map_err(corrupt)?;
                     } else {
-                        event.set_content = None;
+                        body_erased = true;
                     }
                 }
                 let commit = self
@@ -1277,18 +1279,19 @@ impl PortableRepository {
                     .await
                     .map_err(corrupt)?
                     .ok_or_else(|| corrupt("item event has no commit"))?;
-                reader
-                    .apply(
-                        &event,
-                        ReadContext {
-                            item_seq: row.item_seq,
-                            created_at: row.created_at,
-                            occurred_at: commit.occurred_at,
-                            author: &commit.author_id,
-                            committer: &commit.committer_id,
-                        },
-                    )
-                    .map_err(corrupt)?;
+                let context = ReadContext {
+                    item_seq: row.item_seq,
+                    created_at: row.created_at,
+                    occurred_at: commit.occurred_at,
+                    author: &commit.author_id,
+                    committer: &commit.committer_id,
+                };
+                if body_erased {
+                    reader.apply_with_erased_body(&event, context)
+                } else {
+                    reader.apply(&event, context)
+                }
+                .map_err(corrupt)?;
                 from = row
                     .item_seq
                     .checked_add(1)
