@@ -603,8 +603,8 @@ There are three forms:
 
 | Form | Used for | Stored bytes |
 | --- | --- | --- |
-| PLAIN | File bytes, email sources and attachments, in unencrypted repositories | The exact bytes, unframed |
-| SALTED | Metadata and UTF-8 bodies, in unencrypted repositories | The salted frame |
+| PLAIN | File bytes, email sources, attachments and post bodies, in unencrypted repositories | The exact bytes, unframed |
+| SALTED | Metadata and other UTF-8 bodies, in unencrypted repositories | The salted frame |
 | ENCRYPTED | Every metadata and content object, in encrypted repositories | The encrypted frame |
 
 The repository's `encrypted` setting and the role select the form, never the
@@ -615,8 +615,9 @@ first form that applies:
 | Item type | Role | Form |
 | --- | --- | --- |
 | Any | `sealed_key` | Opaque |
-| FILE | `bytes` | PLAIN |
+| FILE, CHAT, POST | `bytes`, including on attachments and assets | PLAIN |
 | EMAIL, CHAT | `source`, including on attachments | PLAIN |
+| POST | `body` | PLAIN |
 | FILE, FOLDER, EMAIL, CHAT, TASK_LIST, TASK, POST, CALENDAR, CALENDAR_EVENT, CALL | Any other | SALTED |
 | Any other | Any | Opaque |
 
