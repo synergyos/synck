@@ -50,6 +50,7 @@ use crate::repository::{
     sync_file, sync_open_directory,
 };
 
+
 pub const FORMAT_VERSION: u32 = 7;
 const MAX_PAYLOAD_BYTES: usize = HEADER_BYTES + synck_items::body_events::MAX_BODY_BYTES;
 pub(crate) fn unsupported_format(version: Option<u64>) -> LocalError {
@@ -254,6 +255,45 @@ fn directory(path: &Path) -> Result<Dir> {
         return Err(corrupt("portable directory is a link or not a directory"));
     }
     Dir::open_ambient_dir(path, ambient_authority()).at("open portable directory", path)
+}
+
+/// Both stores hash the bytes they write and refuse a digest other than `id`.
+fn copy_stored(
+    root: &Path,
+    metadata: &Dir,
+    chunked: Option<&ChunkStore>,
+    id: &ObjectId,
+    mut out: &mut dyn Write,
+) -> Result<u64> {
+    if let Some(store) = chunked {
+        let size = store.blob_size(id)?;
+        store.copy_blob(id, size, &mut out)?;
+        return Ok(size);
+    }
+    let name = id
+        .as_str()
+        .strip_prefix("sha256:")
+        .ok_or_else(|| corrupt("blob ID has no digest"))?;
+    let dir = metadata.open_dir_nofollow("objects").map_err(corrupt)?;
+    let mut file = regular(&dir, name, &root.join(".synck/objects").join(name))?;
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(invalid)?;
+        if count == 0 {
+            break;
+        }
+        out.write_all(&buffer[..count]).map_err(invalid)?;
+        hasher.update(&buffer[..count]);
+        size = size
+            .checked_add(count as u64)
+            .ok_or_else(|| corrupt("blob size overflow"))?;
+    }
+    if hex::encode(hasher.finalize()) != name {
+        return Err(corrupt("blob digest mismatch"));
+    }
+    Ok(size)
 }
 
 fn entries(dir: &Dir) -> Result<BTreeSet<String>> {
@@ -1462,40 +1502,10 @@ impl PortableRepository {
         self.copy_stored_object(id, out)
     }
 
-    /// Both stores hash the bytes they write and refuse a digest other than `id`.
-    pub(crate) fn copy_stored_object(&self, id: &ObjectId, mut out: &mut dyn Write) -> Result<u64> {
-        if self.storage_mode() == StorageMode::Chunked {
-            let size = self.object_store().blob_size(id)?;
-            self.object_store().copy_blob(id, size, &mut out)?;
-            return Ok(size);
-        }
-        let name = id
-            .as_str()
-            .strip_prefix("sha256:")
-            .ok_or_else(|| corrupt("blob ID has no digest"))?;
-        let dir = self
-            .metadata
-            .open_dir_nofollow("objects")
-            .map_err(corrupt)?;
-        let mut file = regular(&dir, name, &self.root.join(".synck/objects").join(name))?;
-        let mut hasher = Sha256::new();
-        let mut size = 0u64;
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            let count = file.read(&mut buffer).map_err(invalid)?;
-            if count == 0 {
-                break;
-            }
-            out.write_all(&buffer[..count]).map_err(invalid)?;
-            hasher.update(&buffer[..count]);
-            size = size
-                .checked_add(count as u64)
-                .ok_or_else(|| corrupt("blob size overflow"))?;
-        }
-        if hex::encode(hasher.finalize()) != name {
-            return Err(corrupt("blob digest mismatch"));
-        }
-        Ok(size)
+    pub(crate) fn copy_stored_object(&self, id: &ObjectId, out: &mut dyn Write) -> Result<u64> {
+        let store = self.object_store();
+        let chunked = (self.storage_mode() == StorageMode::Chunked).then_some(&store);
+        copy_stored(&self.root, &self.metadata, chunked, id, out)
     }
 
     /// Export FILE primary bytes or an imported EMAIL's exact original source.
