@@ -411,6 +411,27 @@ impl WriteOptions {
     }
 }
 
+/// A clone's config names its origin and is refused: history is the origin's.
+fn read_config(metadata: &Dir, root: &Path) -> Result<Config> {
+    let bytes = read_small(
+        metadata,
+        "config.json",
+        64 * 1024,
+        &root.join(".synck/config.json"),
+    )?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if let Some(origin) = value.get("origin").and_then(serde_json::Value::as_str) {
+        return Err(invalid(format!(
+            "this is a clone of {origin}; give repository and item commands the origin's path"
+        )));
+    }
+    let version = value.get("format_version").and_then(serde_json::Value::as_u64);
+    if version != Some(u64::from(FORMAT_VERSION)) {
+        return Err(unsupported_format(version));
+    }
+    Ok(serde_json::from_value(value)?)
+}
+
 /// Caller operation IDs share the namespace of other direct repository writes.
 pub(crate) fn stored_operation_id(id: &Uuid) -> String {
     format!("portable:{id}")
@@ -432,23 +453,7 @@ impl PortableRepository {
             Err(std::fs::TryLockError::WouldBlock) => return Err(LocalError::Busy),
             Err(std::fs::TryLockError::Error(error)) => return Err(invalid(error)),
         };
-        let bytes = read_small(
-            &metadata,
-            "config.json",
-            64 * 1024,
-            &root.join(".synck/config.json"),
-        )?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        if let Some(origin) = value.get("origin").and_then(serde_json::Value::as_str) {
-            return Err(invalid(format!(
-                "this is a clone of {origin}; give repository and item commands the origin's path"
-            )));
-        }
-        let version = value.get("format_version").and_then(serde_json::Value::as_u64);
-        if version != Some(u64::from(FORMAT_VERSION)) {
-            return Err(unsupported_format(version));
-        }
-        let mut config: Config = serde_json::from_value(value)?;
+        let mut config = read_config(&metadata, root)?;
         // A checkout takes effect with the config that names its writer.
         if config.authority != Authority::Follower {
             config.checkout = crate::checkout::read_checkout(&root.join(".synck"))?;
