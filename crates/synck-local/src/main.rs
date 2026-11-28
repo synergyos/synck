@@ -1983,7 +1983,12 @@ async fn run_checkout(
                     }
                 ),
             );
-            if !json && !outcome.unwound.is_empty() {
+            if !json && !outcome.withdrawn.is_empty() && outcome.unwound.is_empty() {
+                println!(
+                    "withdrawn as {} (synck withdrawn lists them) to install imported no-op history. Their changes are back in the working files",
+                    outcome.withdrawn.join(", ")
+                );
+            } else if !json && !outcome.unwound.is_empty() {
                 println!(
                     "held commits changed {}, which the repository changed too; withdrawn as {} (synck withdrawn lists them) and their changes are back in the working files, merged with the repository's: check them, then commit and push",
                     visible(&outcome.unwound.join(", ")),

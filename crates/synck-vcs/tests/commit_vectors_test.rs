@@ -26,7 +26,7 @@ fn commit_headers_and_events_match_independent_vectors() {
             assert_eq!(hex::encode(&bytes), event["envelope_hex"], "{name}");
             digest.push(&bytes);
         }
-        let digest = digest.finish(None);
+        let digest = digest.finish(vector["repo_seq"].as_i64());
         assert_eq!(digest.as_str(), header["events_digest"], "{name}");
         let occurred = header["occurred_at"].as_str().map(|s| s.parse().unwrap());
         let bytes = canonical_commit_bytes_for_hash(

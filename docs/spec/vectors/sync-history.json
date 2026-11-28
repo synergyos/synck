@@ -1643,5 +1643,66 @@
         "pending_event_index": null
       }
     ]
+  },
+  "imported_noops": {
+    "event_counts": [
+      1,
+      0,
+      0,
+      1
+    ],
+    "message": "same header",
+    "pages": [
+      {
+        "fragments": [
+          {
+            "commit_index": 0,
+            "start_event": 0,
+            "end_event": 1
+          },
+          {
+            "commit_index": 1,
+            "start_event": 0,
+            "end_event": 0
+          },
+          {
+            "commit_index": 2,
+            "start_event": 0,
+            "end_event": 0
+          },
+          {
+            "commit_index": 3,
+            "start_event": 0,
+            "end_event": 1
+          }
+        ]
+      }
+    ],
+    "commits": [
+      {
+        "commit_id": "sha256:16adbc9bbeef53a986e8364648bce37397a0cd01f16944d99deef967d9d23233",
+        "events_digest": "sha256:99a488b9f281e3c0520e51a78a5745d0a315f86ccb3745e2c4f5647701d77e5e",
+        "header_hex": "0300056f776e6572000664657669636502000b73616d65206865616465720000000199a488b9f281e3c0520e51a78a5745d0a315f86ccb3745e2c4f5647701d77e5e",
+        "checkpoint": "sha256:4125b6d483568fdb243f62bee8d95a1cd2e82f4ec3621987e46d34e67853b18d"
+      },
+      {
+        "commit_id": "sha256:d296424eae215f7ca3f82223e4dc0cf5ce8f0821e3fb7910615f970db4c913d2",
+        "events_digest": "sha256:cd04a4754498e06db5a13c5f371f1f04ff6d2470f24aa9bd886540e5dce77f70",
+        "header_hex": "0300056f776e6572000664657669636502000b73616d652068656164657200000000cd04a4754498e06db5a13c5f371f1f04ff6d2470f24aa9bd886540e5dce77f70",
+        "checkpoint": "sha256:177a5a4b87e051a6deff33391e80d5ea8ac71abfa05cf17b13995864ceeb7d75"
+      },
+      {
+        "commit_id": "sha256:e00bd460add836be4a6681a40f20dfff90725741dfca423ddb25e165fc0029fd",
+        "events_digest": "sha256:d5688a52d55a02ec4aea5ec1eadfffe1c9e0ee6a4ddbe2377f98326d42dfc975",
+        "header_hex": "0300056f776e6572000664657669636502000b73616d652068656164657200000000d5688a52d55a02ec4aea5ec1eadfffe1c9e0ee6a4ddbe2377f98326d42dfc975",
+        "checkpoint": "sha256:d3a9848dd173eac736e9cbc96a02af1b1ebcc8e2d61e0a485c6a8df9f7c1b756"
+      },
+      {
+        "commit_id": "sha256:42dc5055447930c299287fa9c77817a206bbd78ffb5b3edfb64a222518a2eb5d",
+        "events_digest": "sha256:c4c02464bf9f50a5db884e31997d12f28e1bf15fe5f8a42f04e15e11bd942e3d",
+        "header_hex": "0300056f776e6572000664657669636502000b73616d652068656164657200000001c4c02464bf9f50a5db884e31997d12f28e1bf15fe5f8a42f04e15e11bd942e3d",
+        "checkpoint": "sha256:9ac2b7d3222ab5762cf30806a65a3a0442b62a17203204c5c2f81caa7bdc5e8c"
+      }
+    ]
   }
 }

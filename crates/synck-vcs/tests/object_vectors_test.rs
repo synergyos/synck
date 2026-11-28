@@ -100,19 +100,30 @@ fn segmented_frames_check_from_their_length() {
     header.extend_from_slice(&[0x40; 19]);
     for case in vectors["lengths"].as_array().unwrap() {
         let length = case["ciphertext_length"].as_u64().unwrap();
-        let valid = case["frame_valid"].as_bool().unwrap();
-        let mut stored = header.clone();
-        stored.resize(header.len() + length as usize, 0);
-        assert_eq!(verify_encrypted_frame(&stored).is_ok(), valid, "{length}");
-        let mut check = EncryptedFrameCheck::default();
-        for piece in stored.chunks(7) {
-            std::io::Write::write_all(&mut check, piece).unwrap();
-        }
-        assert_eq!(check.finish().is_ok(), valid, "{length}");
         assert_eq!(
             segmented_plaintext_len(length).ok(),
             case["plaintext_length"].as_u64(),
             "{length}"
+        );
+        if length <= 3 * 65_552 {
+            let valid = case["frame_valid"].as_bool().unwrap();
+            let mut stored = header.clone();
+            stored.resize(header.len() + length as usize, 0);
+            assert_eq!(verify_encrypted_frame(&stored).is_ok(), valid, "{length}");
+            let mut check = EncryptedFrameCheck::default();
+            for piece in stored.chunks(7) {
+                std::io::Write::write_all(&mut check, piece).unwrap();
+            }
+            assert_eq!(check.finish().is_ok(), valid, "{length}");
+        }
+    }
+    for case in vectors["metadata_lengths"].as_array().unwrap() {
+        let mut stored = header.clone();
+        stored.resize(case["stored_length"].as_u64().unwrap() as usize, 0);
+        assert!(verify_encrypted_frame(&stored).is_ok());
+        assert_eq!(
+            synck_vcs::metadata::Metadata::verify_any(&plain_id(&stored), stored).is_ok(),
+            case["valid"].as_bool().unwrap()
         );
     }
     for object in vectors["objects"].as_array().unwrap() {

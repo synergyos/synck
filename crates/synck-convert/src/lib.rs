@@ -205,6 +205,7 @@ pub struct Converter {
     checkpoint: [u8; 32],
     next_repo_seq: i64,
     items: HashMap<ItemId, Item>,
+    declared_sizes: HashMap<ObjectId, u64>,
     /// EMAIL events after CREATE whose payload held `mailcal`. Format 8 keeps
     /// only CREATE's, so these values are not carried over.
     pub dropped_mailcal: u64,
@@ -221,6 +222,7 @@ impl Converter {
             checkpoint: checkpoint::genesis(repo_id, generation, false)?,
             next_repo_seq: 1,
             items: HashMap::new(),
+            declared_sizes: HashMap::new(),
             dropped_mailcal: 0,
             upload_intents: Vec::new(),
         })
@@ -252,7 +254,12 @@ impl Converter {
                     (commit.repo_seq, index),
                     &mut metadata,
                 )?,
-                Kind::Ref => ref_event(event, &mut metadata)?,
+                Kind::Ref => {
+                    let event = ref_event(event, &mut metadata)?;
+                    let payload = canonical_ref_event_proposal_bytes(&event)?;
+                    self.check_declared_sizes(event.set_content.as_ref())?;
+                    payload
+                }
             };
             digest.push(&payload);
             payloads.push(payload);
@@ -282,6 +289,24 @@ impl Converter {
             payloads,
             metadata,
         })
+    }
+
+    fn check_declared_sizes(&mut self, content: Option<&EventContent>) -> Result<(), ConvertError> {
+        if let Some(content) = content {
+            for entry in content.roles().values() {
+                let size = self
+                    .declared_sizes
+                    .entry(entry.id.clone())
+                    .or_insert(entry.size);
+                if *size != entry.size {
+                    return Err(fail(format!(
+                        "object {} has conflicting declared sizes: {size} and {}",
+                        entry.id, entry.size
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn item_event(
@@ -339,7 +364,9 @@ impl Converter {
             }
             (Payload::Map(_), None) => unreachable!("a map comes from a readable payload"),
         }
-        Ok(canonical_event_proposal_bytes(&event)?)
+        let payload = canonical_event_proposal_bytes(&event)?;
+        self.check_declared_sizes(event.set_content.as_ref())?;
+        Ok(payload)
     }
 }
 
@@ -609,6 +636,8 @@ fn translate(
     let item = items
         .get_mut(&item_id)
         .ok_or_else(|| fail(format!("item {item_id} has an event before its CREATE")))?;
+    synck_vcs::transition::check_item_content(&item.item_type, event)
+        .map_err(|error| fail(format!("{} on item {item_id}: {error}", event.event_type)))?;
     // A longer event type carries a subitem's metadata, a whole replacement
     // already; it stays as it is.
     let Some(verb) = event
@@ -1011,7 +1040,10 @@ fn post_body(
     Ok(())
 }
 
-fn ref_event(source: &SourceEvent, written: &mut Vec<Metadata>) -> Result<Vec<u8>, ConvertError> {
+fn ref_event(
+    source: &SourceEvent,
+    written: &mut Vec<Metadata>,
+) -> Result<RefEventProposal, ConvertError> {
     let mut event: RefEventProposal = serde_json::from_value(sized(
         serde_json::from_slice(&source.payload)
             .map_err(|error| fail(format!("format 7 event: {error}")))?,
@@ -1026,7 +1058,7 @@ fn ref_event(source: &SourceEvent, written: &mut Vec<Metadata>) -> Result<Vec<u8
         slim_label(&mut map);
         event.set_metadata = Some(rewrite(&source_metadata, map, written)?);
     }
-    Ok(canonical_ref_event_proposal_bytes(&event)?)
+    Ok(event)
 }
 
 /// A label drops what its owner, commit and revision already hold (O11).

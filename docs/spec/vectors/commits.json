@@ -106,5 +106,35 @@
     },
     "header_hex": "030005616c6963650005616c69636503000000006ae1ebf000000000001352656e616d65207468652072c3a973756dc3a9000000014edba4354d1aced3ef9f747c414c16bc5ac9ceb2f10b0ae1b4dc96bd550d2c26",
     "commit_id": "sha256:f6a0e5ec862b58790e441101f34ee2598c245eab81c1ba3340203256878a53c0"
+  },
+  {
+    "name": "imported no-op at position 2",
+    "repo_seq": 2,
+    "events": [],
+    "header": {
+      "author_id": "owner",
+      "committer_id": "device",
+      "occurred_at": null,
+      "message": "same header",
+      "event_count": 0,
+      "events_digest": "sha256:cd04a4754498e06db5a13c5f371f1f04ff6d2470f24aa9bd886540e5dce77f70"
+    },
+    "header_hex": "0300056f776e6572000664657669636502000b73616d652068656164657200000000cd04a4754498e06db5a13c5f371f1f04ff6d2470f24aa9bd886540e5dce77f70",
+    "commit_id": "sha256:d296424eae215f7ca3f82223e4dc0cf5ce8f0821e3fb7910615f970db4c913d2"
+  },
+  {
+    "name": "imported no-op at position 3",
+    "repo_seq": 3,
+    "events": [],
+    "header": {
+      "author_id": "owner",
+      "committer_id": "device",
+      "occurred_at": null,
+      "message": "same header",
+      "event_count": 0,
+      "events_digest": "sha256:d5688a52d55a02ec4aea5ec1eadfffe1c9e0ee6a4ddbe2377f98326d42dfc975"
+    },
+    "header_hex": "0300056f776e6572000664657669636502000b73616d652068656164657200000000d5688a52d55a02ec4aea5ec1eadfffe1c9e0ee6a4ddbe2377f98326d42dfc975",
+    "commit_id": "sha256:e00bd460add836be4a6681a40f20dfff90725741dfca423ddb25e165fc0029fd"
   }
 ]
