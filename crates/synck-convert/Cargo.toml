@@ -9,6 +9,7 @@ rust-version.workspace = true
 description = "One-way conversion of Synck format 7 history into format 8"
 
 [dependencies]
+serde.workspace = true
 synck-vcs = { path = "../synck-vcs" }
 serde_json.workspace = true
 sha2.workspace = true
