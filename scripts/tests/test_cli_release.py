@@ -210,11 +210,17 @@ class ReleaseTests(unittest.TestCase):
     def test_release_notes_use_the_version_changelog_section(self):
         changelog = (
             "# Changelog\n\nIntro.\n\n## 1.3.0\n\nFormat 9.\n\n### CLI\n\n- New.\n\n"
+            "See [rules](docs/rules.md) and [site](https://example.org).\n\n"
             "## 1.2.3\n\nOld.\n"
         )
         notes = release.release_notes(changelog, "1.3.0", "abc123", signed=False)
-        self.assertTrue(notes.startswith("Format 9.\n\n## CLI\n\n- New.\n\n## Install\n"))
+        self.assertTrue(notes.startswith("Format 9.\n\n## CLI\n\n- New.\n\nSee "))
+        self.assertIn("\n\n## Install\n", notes)
         self.assertNotIn("Old.", notes)
+        self.assertIn(
+            "[rules](https://github.com/synergyos/synck/blob/abc123/docs/rules.md)", notes,
+        )
+        self.assertIn("[site](https://example.org)", notes)
         self.assertNotIn("signed", notes)
         self.assertTrue(notes.endswith("Built from abc123.\n"))
         self.assertIn("notarized", release.release_notes(changelog, "1.3.0", "abc123", signed=True))
