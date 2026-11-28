@@ -98,6 +98,12 @@ def release_notes(changelog, version, commit, signed):
         raise ValueError(f"CHANGELOG.md section '{heading}' is empty")
     # Subsections become top-level headings in the release body.
     body = re.sub(r"^### ", "## ", body, flags=re.MULTILINE)
+    # Repository-relative links do not resolve in a release body.
+    body = re.sub(
+        r"\]\((?![a-z]+:|#)([^)]+)\)",
+        rf"](https://github.com/{REPOSITORY}/blob/{commit}/\1)",
+        body,
+    )
     notes = f"{body}\n\n{INSTALL_NOTES}"
     if signed:
         notes += SIGNING_NOTES
