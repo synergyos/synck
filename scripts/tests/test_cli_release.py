@@ -72,7 +72,9 @@ class ReleaseTests(unittest.TestCase):
         manifest = self.root / "Cargo.toml"
         manifest.write_text('[workspace.package]\nversion = "1.2.3"\n')
         (self.root / "CHANGELOG.md").write_text("# Changelog\n\n## 1.2.3\n\nFirst.\n")
-        self.git("add", "Cargo.toml", "CHANGELOG.md")
+        (self.root / "docs" / "releases").mkdir(parents=True)
+        (self.root / "docs" / "releases" / "1.2.3.md").write_text("What 1.2.3 is.\n")
+        self.git("add", "Cargo.toml", "CHANGELOG.md", "docs")
         self.git("commit", "-qm", "Initial")
         main = self.git("rev-parse", "HEAD")
         self.git("tag", "v1.2.3")
@@ -207,15 +209,15 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             release.package(directory, self.root / "out", "1.2.3", target)
 
-    def test_release_notes_use_the_version_changelog_section(self):
+    def test_release_notes_open_with_the_summary_then_the_changelog(self):
         changelog = (
             "# Changelog\n\nIntro.\n\n## 1.3.0\n\nFormat 9.\n\n### CLI\n\n- New.\n\n"
-            "See [rules](docs/rules.md) and [site](https://example.org).\n\n"
             "## 1.2.3\n\nOld.\n"
         )
-        notes = release.release_notes(changelog, "1.3.0", "abc123", signed=False)
-        self.assertTrue(notes.startswith("Format 9.\n\n## CLI\n\n- New.\n\nSee "))
-        self.assertIn("\n\n## Install\n", notes)
+        summary = "What 1.3.0 is. See [rules](docs/rules.md) and [site](https://example.org).\n"
+        notes = release.release_notes(summary, changelog, "1.3.0", "abc123", signed=False)
+        self.assertTrue(notes.startswith("What 1.3.0 is."))
+        self.assertIn("\n\n## Changes\n\nFormat 9.\n\n### CLI\n\n- New.\n\n## Install\n", notes)
         self.assertNotIn("Old.", notes)
         self.assertIn(
             "[rules](https://github.com/synergyos/synck/blob/abc123/docs/rules.md)", notes,
@@ -223,11 +225,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("[site](https://example.org)", notes)
         self.assertNotIn("signed", notes)
         self.assertTrue(notes.endswith("Built from abc123.\n"))
-        self.assertIn("notarized", release.release_notes(changelog, "1.3.0", "abc123", signed=True))
+        self.assertIn(
+            "notarized", release.release_notes(summary, changelog, "1.3.0", "abc", signed=True),
+        )
+        for bad, message in (("", "empty"), ("# Synck 1.3.0\n", "title")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, message):
+                release.release_notes(bad, changelog, "1.3.0", "abc", signed=False)
         with self.assertRaisesRegex(ValueError, "no '## 1.4.0' section"):
-            release.release_notes(changelog, "1.4.0", "abc123", signed=False)
-        with self.assertRaisesRegex(ValueError, "empty"):
-            release.release_notes("## 1.4.0\n\n## 1.3.0\nx\n", "1.4.0", "abc", signed=False)
+            release.release_notes(summary, changelog, "1.4.0", "abc", signed=False)
+        with self.assertRaisesRegex(ValueError, "section '## 1.4.0' is empty"):
+            release.release_notes(summary, "## 1.4.0\n\n## 1.3.0\nx\n", "1.4.0", "abc", signed=False)
 
     def test_size_limit_rejects_empty_and_exactly_two_gib(self):
         asset = self.root / "asset.zip"
