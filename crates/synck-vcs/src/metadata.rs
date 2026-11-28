@@ -1,11 +1,12 @@
 //! Small erasable event metadata, stored as canonical JSON in salted objects.
 use crate::errors::CoreError;
-use crate::object::{ENCRYPTED_PREFIX, Form, Object, ObjectError, verify_stored};
+use crate::object::{
+    ENCRYPTED_PREFIX, Object, ObjectError, encrypted_plaintext_len, encrypted_stored_len, plain_id,
+};
 use crate::types::{ObjectId, canonical_json_bytes};
 
 pub const MAX_METADATA_BYTES: usize = 1024 * 1024;
-/// Prefix, scheme, epoch and nonce, then ciphertext with its 16-byte tag.
-const MAX_ENCRYPTED_METADATA_BYTES: usize = 50 + MAX_METADATA_BYTES + 16;
+const MAX_ENCRYPTED_METADATA_BYTES: usize = encrypted_stored_len(MAX_METADATA_BYTES);
 
 #[derive(Debug, thiserror::Error)]
 pub enum MetadataError {
@@ -130,7 +131,12 @@ impl Metadata {
         if payload.len() > MAX_ENCRYPTED_METADATA_BYTES {
             return Err(MetadataError::Invalid);
         }
-        verify_stored(id, Form::Encrypted, &payload)?;
+        if plain_id(&payload) != *id {
+            return Err(ObjectError::Digest.into());
+        }
+        if encrypted_plaintext_len(&payload)? > MAX_METADATA_BYTES as u64 {
+            return Err(MetadataError::Invalid);
+        }
         Ok(None)
     }
 

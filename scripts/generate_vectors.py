@@ -578,7 +578,7 @@ def segmented_seal(key, prefix, plaintext, aad):
 
 def segmented_frame_valid(n):
     r = n % (SEGMENT + 16)
-    return n >= 16 and (r == 0 or r >= 17 or n == 16)
+    return 16 <= n <= (SEGMENT + 16) * 2**32 and (r == 0 or r >= 17 or n == 16)
 
 
 # --- Unicode 18.0.0 --------------------------------------------------------
@@ -707,7 +707,7 @@ def history_case(case, history):
             ordinal += 1
         commit = header(
             meta["author_id"], meta["committer_id"], meta["occurred_at"],
-            f"commit-{index}", envelopes, index + 1,
+            case.get("message", f"commit-{index}"), envelopes, index + 1,
         )
         data = checked_header(commit)
         commit_id = sha_id(data)
@@ -921,8 +921,11 @@ def new_encrypted_segments():
             "stored_length": len(payload), "id": sha_id(payload),
         })
     lengths = []
+    largest = (SEGMENT + 16) * 2**32
     for n in [0, 15, 16, 17, 32, SEGMENT + 16, SEGMENT + 17, SEGMENT + 31, SEGMENT + 32,
-              SEGMENT + 33, 2 * (SEGMENT + 16), 2 * (SEGMENT + 16) + 1, 2 * (SEGMENT + 16) + 17]:
+              SEGMENT + 33, 2 * (SEGMENT + 16), 2 * (SEGMENT + 16) + 1, 2 * (SEGMENT + 16) + 17,
+              largest - SEGMENT, largest - SEGMENT + 1, largest - 1, largest,
+              largest + 16, largest + 17, largest + SEGMENT + 16, 2**64 - 1]:
         valid = segmented_frame_valid(n)
         lengths.append({
             "ciphertext_length": n, "frame_valid": valid,
@@ -933,6 +936,10 @@ def new_encrypted_segments():
         "role": "bytes", "key_epoch": 1,
         "plaintext": "byte i is i mod 251",
         "objects": objects, "lengths": lengths,
+        "metadata_lengths": [
+            {"stored_length": 45 + 16 * (SEGMENT + 16), "valid": True},
+            {"stored_length": 45 + 16 * (SEGMENT + 16) + 17, "valid": False},
+        ],
     })
 
 
@@ -1136,7 +1143,14 @@ def new_events():
 
 
 def new_commits():
-    vectors = load("commits.json")
+    vectors = [v for v in load("commits.json") if "repo_seq" not in v]
+    for position in (2, 3):
+        vectors.append({
+            "name": f"imported no-op at position {position}",
+            "repo_seq": position,
+            "events": [],
+            "header": header("owner", "device", None, "same header", [], position),
+        })
     for vector in vectors:
         envelopes = []
         for event in vector["events"]:
@@ -1147,6 +1161,7 @@ def new_commits():
         old = vector["header"]
         vector["header"] = header(
             old["author_id"], old["committer_id"], old["occurred_at"], old["message"], envelopes,
+            vector.get("repo_seq"),
         )
         data = checked_header(vector["header"])
         vector["header_hex"] = data.hex()
@@ -1156,7 +1171,16 @@ def new_commits():
 
 def new_sync():
     history = load("sync-history.json")
-    for name in ("many_small_commits", "starts_and_ends_mid_commit"):
+    noops = [1, 0, 0, 1]
+    history["imported_noops"] = {
+        "event_counts": noops,
+        "message": "same header",
+        "pages": [{"fragments": [
+            {"commit_index": i, "start_event": 0, "end_event": count}
+            for i, count in enumerate(noops)
+        ]}],
+    }
+    for name in ("many_small_commits", "starts_and_ends_mid_commit", "imported_noops"):
         history[name]["commits"] = history_case(history[name], history)
     save("sync-history.json", history)
     for name in ("sync.json", "sync-large.json"):
@@ -2028,7 +2052,7 @@ def check_event_type(event_type, kind):
 
 
 def state_digest(items):
-    data = b"synck-state-v1\n"
+    data = b"synck-state-v2\n"
     for item_id in sorted(items, key=uuid_bytes):
         item = items[item_id]
         data += jcs_bytes({
@@ -2039,16 +2063,17 @@ def state_digest(items):
             "name_key": fold(item["name"]) if item["tree"] else None,
             "record_key": item["key"],
             "link_folder_id": item["link"],
-            "content": item["content"],
-            "head_seq": item["seq"],
-            "ref_head_seq": item["ref"],
+            "content": {role: {"id": entry["id"], "size": str(entry["size"])}
+                        for role, entry in item["content"].items()},
+            "head_seq": str(item["seq"]),
+            "ref_head_seq": str(item["ref"]),
             "lifecycle_state": item["life"],
             "federation_stream_id": item["stream"],
         }) + b"\n"
     return sha_id(data)
 
 
-def replay_commit(items, commit):
+def replay_commit(items, commit, encrypted=False):
     if commit.get("message") == "":
         raise Invalid("empty message")
     items = copy.deepcopy(items)
@@ -2060,6 +2085,13 @@ def replay_commit(items, commit):
     for event in commit["events"]:
         item_id = event["item_id"]
         create = event.get("create_item")
+        name = (create or {}).get("name", event.get("set_name"))
+        if name is not None:
+            if encrypted:
+                if not re.fullmatch(r"tag:[0-9a-f]{64}", name) or "metadata_id" not in event:
+                    raise Invalid("encrypted tree name needs a tag and metadata")
+            elif not name_valid(name):
+                raise Invalid("invalid name")
         source = event.get("merged_from") or (create or {}).get("derived_from")
         if create is not None and "merged_from" in event:
             raise Invalid("merged_from on a created item")
@@ -2085,12 +2117,11 @@ def replay_commit(items, commit):
             tree = "name" in create
             if not tree and kind in TREE_TYPES:
                 raise Invalid("tree type in record form")
-            if kind == "FILE" and "bytes" not in event.get("set_content", {}):
-                raise Invalid("FILE created without bytes")
+            if kind == "FILE" and (event["event_type"].count("::") != 1
+                                   or set(event.get("set_content", {})) != {"bytes"}):
+                raise Invalid("a FILE is created by an item event with exactly the bytes role")
             if "key" in create and not create["key"]:
                 raise Invalid("empty key")
-            if tree and not name_valid(create["name"]):
-                raise Invalid("invalid name")
             items[item_id] = {
                 "type": kind, "tree": tree, "name": create.get("name"),
                 "parent": create.get("parent_folder_id"), "key": create.get("key"),
@@ -2118,8 +2149,6 @@ def replay_commit(items, commit):
         if not item["tree"] and ("set_name" in event or "set_parent" in event):
             raise Invalid("set_name or set_parent on a record")
         if "set_name" in event:
-            if not name_valid(event["set_name"]):
-                raise Invalid("invalid name")
             item["name"] = event["set_name"]
         if "set_parent" in event:
             item["parent"] = event["set_parent"]
@@ -2133,12 +2162,13 @@ def replay_commit(items, commit):
                 item["life"] = "TRASH"
             if not event["set_in_trash"] and item["life"] == "TRASH":
                 item["life"] = "LIVE"
-        if "set_content" in event and event["event_type"].count("::") == 1:
-            if item["type"] == "FILE" and set(event["set_content"]) != {"bytes"}:
-                raise Invalid("a FILE's content is exactly its bytes")
+        if "set_content" in event:
             if item["type"] == "FOLDER":
                 raise Invalid("a FOLDER has no content")
-            item["content"] = event["set_content"]
+            if event["event_type"].count("::") == 1:
+                if item["type"] == "FILE" and set(event["set_content"]) != {"bytes"}:
+                    raise Invalid("a FILE's content is exactly its bytes")
+                item["content"] = event["set_content"]
         if event.get("set_is_federated") is True:
             if item["type"] in ("FOLDER", "LOCAL_COMPANION"):
                 raise Invalid("this item type is never federated")
@@ -2552,6 +2582,16 @@ def new_records():
                 {"owner_item_id": ids["r1"], "base_ref_seq": 0, "event_type": "FILE_VERSION::SET_KIND"},
             ]}, True),
         ]),
+        ("a FILE create can use an extension verb and the largest content length", [
+            ([dict(file_item, event_type="FILE::IMPORT",
+                   set_content={"bytes": dict(content, size=2**63 - 1)})], True),
+        ]),
+        ("a FILE create cannot be a subitem event", [
+            ([dict(file_item, event_type="FILE::ATTACHMENT::CREATE")], False),
+        ]),
+        ("a FILE create cannot include other roles", [
+            ([dict(file_item, set_content={"bytes": content, "body": other})], False),
+        ]),
         ("a FILE always has bytes", [
             ([file_item], True),
             ([update("r1", 1, "FILE::SET_CONTENT", set_content={})], False),
@@ -2563,6 +2603,10 @@ def new_records():
         ("a FOLDER has no content", [
             ([folder("F")], True),
             ([update("f1", 1, "ITEM::NOTE", set_content={"body": other})], False),
+        ]),
+        ("a FOLDER subitem has no content", [
+            ([folder("F")], True),
+            ([update("f1", 1, "ITEM::NOTE::CREATE", set_content={"body": other})], False),
         ]),
         ("a subitem does not replace the content", [
             ([{**record("r1"), "set_content": {"source": content}}], True),
@@ -2709,6 +2753,21 @@ def new_records():
     save("records.json", output)
 
 
+def refresh_name_tag_state_digests():
+    vectors = load("name-tags.json")
+    for history in vectors["histories"]:
+        items = {}
+        for commit in history["commits"]:
+            try:
+                items = replay_commit(items, commit, encrypted=history["encrypted"])
+            except Invalid:
+                assert not commit["valid"], history["name"]
+            else:
+                assert commit["valid"], history["name"]
+                commit["state_digest"] = state_digest(items)
+    save("name-tags.json", vectors)
+
+
 def main():
     xchacha_self_test()
     new_names()
@@ -2722,6 +2781,7 @@ def main():
     new_sync_wire()
     new_file_version()
     new_records()
+    refresh_name_tag_state_digests()
     new_repository()
     new_checkpoints()
     if stale:

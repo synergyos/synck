@@ -120,3 +120,27 @@ async fn accepted_event_keeps_only_metadata_id_and_reads_without_payload() {
     assert!(event.set_metadata.as_ref().unwrap().value().is_none());
     assert_eq!(canonical_event_proposal_bytes(&event).unwrap(), expected);
 }
+
+#[tokio::test]
+async fn scheme_two_metadata_at_the_plaintext_limit_fits_sqlite() {
+    use synck_vcs::object::{ENCRYPTED_PREFIX, plain_id};
+
+    let directory = tempfile::tempdir().unwrap();
+    let storage = SqliteStorage::new(directory.path().join("store.sqlite")).with_encrypted(true);
+    storage.init_schema().await.unwrap();
+    let repo = RepoId::new();
+    let mut payload = ENCRYPTED_PREFIX.to_vec();
+    payload.extend_from_slice(&2u16.to_be_bytes());
+    payload.extend_from_slice(&1u64.to_be_bytes());
+    payload.resize(1_048_877, 0);
+    // This fixture exercises validation and storage without a decryption key.
+    let id = plain_id(&payload);
+    storage
+        .put_metadata_objects(&repo, &[(id.clone(), payload.clone())])
+        .unwrap();
+    assert_eq!(
+        storage.metadata_objects(&repo, &[id]).unwrap(),
+        vec![Some(payload)]
+    );
+    assert_eq!(storage.verify_metadata_objects(&repo).unwrap(), 1);
+}

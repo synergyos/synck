@@ -1879,7 +1879,7 @@ impl PortableRepository {
         let mut expected_heads = HashMap::new();
         let mut verifier = SemanticVerifier::new(self.config.encrypted);
         let mut forms = BTreeMap::new();
-        let mut sizes: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        let mut sizes = BTreeMap::new();
         let mut from = 1;
         let mut count = 0;
         let mut terminal = 0;
@@ -1928,11 +1928,15 @@ impl PortableRepository {
                     };
                     for (role, entry) in content.roles() {
                         let name = entry.id.as_str()[7..].to_string();
-                        sizes.entry(name.clone()).or_default().insert(entry.size);
-                        if matches!(row, CommitEventRow::Item(_)) {
-                            let form = content_form(self.config.encrypted, role);
-                            forms.entry(name).or_insert_with(BTreeSet::new).insert(form);
+                        let size = sizes.entry(name.clone()).or_insert(entry.size);
+                        if *size != entry.size {
+                            return Err(corrupt(format!(
+                                "object {} has conflicting declared sizes: {size} and {}",
+                                entry.id, entry.size
+                            )));
                         }
+                        let form = content_form(self.config.encrypted, role);
+                        forms.entry(name).or_insert_with(BTreeSet::new).insert(form);
                     }
                 }
                 let parents = rows
@@ -2035,6 +2039,16 @@ impl PortableRepository {
         let inventory = if self.storage_mode() == StorageMode::Chunked {
             Some(self.object_store().verify_all()?)
         } else {
+            let directory = self
+                .metadata
+                .open_dir_nofollow("objects")
+                .map_err(corrupt)?;
+            for name in entries(&directory)? {
+                if digest_name(&name).is_ok() && !objects.contains(&name) {
+                    let id = ObjectId::parse(format!("sha256:{name}")).map_err(corrupt)?;
+                    self.verify_object(&id, Form::Opaque, true)?;
+                }
+            }
             None
         };
         let mut missing_objects = Vec::new();
@@ -2052,10 +2066,7 @@ impl PortableRepository {
                 missing_objects.push(id);
                 continue;
             };
-            if sizes
-                .get(name)
-                .is_some_and(|sizes| sizes.iter().any(|size| *size != stored))
-            {
+            if sizes.get(name).is_some_and(|size| *size != stored) {
                 return Err(corrupt(format!(
                     "object {id} is {stored} bytes, not its declared size"
                 )));

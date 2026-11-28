@@ -323,13 +323,16 @@ fn check_item_event(event: &EventProposal) -> Result<(), CoreError> {
             )));
         }
         if create.item_type == "FILE"
-            && event
-                .set_content
-                .as_ref()
-                .and_then(|content| content.get("bytes"))
-                .is_none()
+            && (!event.replaces_content()
+                || event
+                    .set_content
+                    .as_ref()
+                    .and_then(|content| content.only("bytes"))
+                    .is_none())
         {
-            return Err(invalid("a FILE is created with its first bytes"));
+            return Err(invalid(
+                "a FILE is created by an item event with exactly the bytes role",
+            ));
         }
     }
     for name in event

@@ -94,6 +94,56 @@
       "ciphertext_length": 131121,
       "frame_valid": true,
       "plaintext_length": 131073
+    },
+    {
+      "ciphertext_length": 281543696121856,
+      "frame_valid": false,
+      "plaintext_length": null
+    },
+    {
+      "ciphertext_length": 281543696121857,
+      "frame_valid": true,
+      "plaintext_length": 281474976645121
+    },
+    {
+      "ciphertext_length": 281543696187391,
+      "frame_valid": true,
+      "plaintext_length": 281474976710655
+    },
+    {
+      "ciphertext_length": 281543696187392,
+      "frame_valid": true,
+      "plaintext_length": 281474976710656
+    },
+    {
+      "ciphertext_length": 281543696187408,
+      "frame_valid": false,
+      "plaintext_length": null
+    },
+    {
+      "ciphertext_length": 281543696187409,
+      "frame_valid": false,
+      "plaintext_length": null
+    },
+    {
+      "ciphertext_length": 281543696252944,
+      "frame_valid": false,
+      "plaintext_length": null
+    },
+    {
+      "ciphertext_length": 18446744073709551615,
+      "frame_valid": false,
+      "plaintext_length": null
+    }
+  ],
+  "metadata_lengths": [
+    {
+      "stored_length": 1048877,
+      "valid": true
+    },
+    {
+      "stored_length": 1048894,
+      "valid": false
     }
   ]
 }

@@ -117,6 +117,25 @@ pub struct AppliedTransition {
     pub parent_folder_id_after: Option<ItemId>,
 }
 
+/// Validate the item's content map against its replay class.
+pub fn check_item_content(
+    item_type: &str,
+    proposal: &EventProposal,
+) -> Result<(), TransitionError> {
+    if let Some(content) = &proposal.set_content {
+        match item_type {
+            "FILE" if proposal.replaces_content() && content.only("bytes").is_none() => {
+                return Err(TransitionError::Invalid(
+                    "a FILE's content is exactly its bytes",
+                ));
+            }
+            "FOLDER" => return Err(TransitionError::Invalid("a FOLDER has no content")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn apply_event(
     state: &mut ItemState,
     proposal: &EventProposal,
@@ -134,21 +153,7 @@ pub fn apply_event(
             "set_name or set_parent on a record",
         ));
     }
-    if proposal.replaces_content() {
-        let content = proposal
-            .set_content
-            .as_ref()
-            .expect("event replaces content");
-        match state.item_type.as_str() {
-            "FILE" if content.only("bytes").is_none() => {
-                return Err(TransitionError::Invalid(
-                    "a FILE's content is exactly its bytes",
-                ));
-            }
-            "FOLDER" => return Err(TransitionError::Invalid("a FOLDER has no content")),
-            _ => {}
-        }
-    }
+    check_item_content(&state.item_type, proposal)?;
     if proposal.set_tombstoned == Some(false) {
         return Err(TransitionError::Invalid("a tombstone is permanent"));
     }
