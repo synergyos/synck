@@ -8,6 +8,7 @@
 //! `docs/format-7-conversion.md`.
 use std::collections::{BTreeMap, HashMap};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use synck_vcs::checkpoint;
@@ -178,6 +179,7 @@ pub struct Commit {
     pub metadata: Vec<Metadata>,
 }
 
+#[derive(Deserialize, Serialize)]
 struct Item {
     item_type: String,
     /// Created in record form; format 7 checked the form against its type.
@@ -202,10 +204,7 @@ pub struct UploadIntent {
 
 pub struct Converter {
     policy: Policy,
-    checkpoint: [u8; 32],
-    next_repo_seq: i64,
-    items: HashMap<ItemId, Item>,
-    declared_sizes: HashMap<ObjectId, u64>,
+    state: State,
     /// EMAIL events after CREATE whose payload held `mailcal`. Format 8 keeps
     /// only CREATE's, so these values are not carried over.
     pub dropped_mailcal: u64,
@@ -213,26 +212,77 @@ pub struct Converter {
     pub upload_intents: Vec<UploadIntent>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct State {
+    checkpoint: [u8; 32],
+    next_repo_seq: i64,
+    items: HashMap<ItemId, Item>,
+    declared_sizes: HashMap<ObjectId, u64>,
+}
+
+// Bump when saved state or the rules that produced it become incompatible.
+const SNAPSHOT_VERSION: u8 = 1;
+
 impl Converter {
     /// Start a repository. The history generation stays; the genesis changes
     /// with the format.
     pub fn new(repo_id: &RepoId, generation: &str, policy: Policy) -> Result<Self, ConvertError> {
         Ok(Self {
             policy,
-            checkpoint: checkpoint::genesis(repo_id, generation, false)?,
-            next_repo_seq: 1,
-            items: HashMap::new(),
-            declared_sizes: HashMap::new(),
+            state: State {
+                checkpoint: checkpoint::genesis(repo_id, generation, false)?,
+                next_repo_seq: 1,
+                items: HashMap::new(),
+                declared_sizes: HashMap::new(),
+            },
             dropped_mailcal: 0,
             upload_intents: Vec::new(),
         })
     }
 
+    /// The last converted position and its checkpoint (genesis at position 0).
+    pub fn position(&self) -> (i64, &[u8; 32]) {
+        (self.state.next_repo_seq - 1, &self.state.checkpoint)
+    }
+
+    /// Save the state after a successful conversion. The driver stores each
+    /// commit and drains its upload intents before saving this state.
+    pub fn snapshot(&self) -> Result<Vec<u8>, ConvertError> {
+        if !self.upload_intents.is_empty() {
+            return Err(fail(
+                "cannot save converter state with pending upload intents",
+            ));
+        }
+        let mut bytes = vec![SNAPSHOT_VERSION];
+        serde_json::to_writer(&mut bytes, &(&self.state, self.dropped_mailcal))
+            .map_err(|error| fail(format!("encode converter state: {error}")))?;
+        Ok(bytes)
+    }
+
+    /// Restore state saved with the same policy. Before using it, the driver
+    /// checks its position against the repository's stored head.
+    pub fn from_snapshot(bytes: &[u8], policy: Policy) -> Result<Self, ConvertError> {
+        let Some((&SNAPSHOT_VERSION, bytes)) = bytes.split_first() else {
+            return Err(fail("unsupported converter state version"));
+        };
+        let (state, dropped_mailcal): (State, u64) = serde_json::from_slice(bytes)
+            .map_err(|error| fail(format!("decode converter state: {error}")))?;
+        if state.next_repo_seq < 1 {
+            return Err(fail("invalid converter state"));
+        }
+        Ok(Self {
+            policy,
+            state,
+            dropped_mailcal,
+            upload_intents: Vec::new(),
+        })
+    }
+
     pub fn convert(&mut self, commit: SourceCommit) -> Result<Commit, ConvertError> {
-        if commit.repo_seq != self.next_repo_seq {
+        if commit.repo_seq != self.state.next_repo_seq {
             return Err(fail(format!(
                 "commit {} arrived at position {}, expected {}",
-                commit.commit_id, commit.repo_seq, self.next_repo_seq
+                commit.commit_id, commit.repo_seq, self.state.next_repo_seq
             )));
         }
         if format7_commit_id(&commit)? != commit.commit_id {
@@ -280,12 +330,16 @@ impl Converter {
         )?;
         let commit_id = compute_commit_id(&header);
         let repo_seq = u64::try_from(commit.repo_seq).map_err(|_| fail("negative repo_seq"))?;
-        self.checkpoint =
-            checkpoint::digest(&self.checkpoint, repo_seq, &commit_id, commit.created_at)?;
-        self.next_repo_seq += 1;
+        self.state.checkpoint = checkpoint::digest(
+            &self.state.checkpoint,
+            repo_seq,
+            &commit_id,
+            commit.created_at,
+        )?;
+        self.state.next_repo_seq += 1;
         Ok(Commit {
             commit_id,
-            checkpoint: self.checkpoint,
+            checkpoint: self.state.checkpoint,
             payloads,
             metadata,
         })
@@ -295,6 +349,7 @@ impl Converter {
         if let Some(content) = content {
             for entry in content.roles().values() {
                 let size = self
+                    .state
                     .declared_sizes
                     .entry(entry.id.clone())
                     .or_insert(entry.size);
@@ -326,7 +381,7 @@ impl Converter {
         let mut source_metadata = None;
         let translated = translate(
             &self.policy,
-            &mut self.items,
+            &mut self.state.items,
             &mut event,
             author,
             &source.sizes,
@@ -1242,6 +1297,93 @@ mod tests {
     }
 
     const FILE: &str = "019a2900-0000-7000-8000-000000000a01";
+
+    #[test]
+    fn a_saved_prefix_converts_the_same_history() {
+        let email = "019a2900-0000-7000-8000-000000000a02";
+        let original = ObjectId::from_digest([3; 32]);
+        let create = metadata(json!({
+            "color": "red", "nested": {"number": 9_007_199_254_740_991_i64}, "content": {"size": 1},
+            "upload_intent_id": "first",
+        }));
+        let email_create =
+            metadata(json!({"mailcal": {"subject": "a", "source": {"blob_id": original}}}));
+        let email_repair = metadata(json!({"mailcal": {"subject": "b"}}));
+        let email_repair_again = metadata(json!({"mailcal": {"subject": "c"}}));
+        let content = metadata(json!({"content": {"size": 2}, "upload_intent_id": "second"}));
+        let mut revision = event(FILE, "FILE::SET_CONTENT", Some(1), &content);
+        revision["set_content"] = json!({"bytes": ObjectId::from_digest([2; 32])});
+        let edit = metadata(json!({"color": null, "tag": "x"}));
+        let history = [
+            vec![
+                (event(FILE, "FILE::CREATE", None, &create), Some(&create)),
+                (
+                    event(email, "EMAIL::CREATE", None, &email_create),
+                    Some(&email_create),
+                ),
+            ],
+            vec![(
+                event(email, "EMAIL::SET_METADATA", Some(1), &email_repair),
+                Some(&email_repair),
+            )],
+            vec![(revision, Some(&content))],
+            vec![
+                (
+                    event(FILE, "FILE::SET_METADATA", Some(2), &edit),
+                    Some(&edit),
+                ),
+                (
+                    event(email, "EMAIL::SET_METADATA", Some(2), &email_repair_again),
+                    Some(&email_repair_again),
+                ),
+            ],
+        ];
+
+        let mut scratch = converter();
+        let mut resumed = converter();
+        let mut intents = Vec::new();
+        for (idx, events) in history.into_iter().enumerate() {
+            let repo_seq = idx as i64 + 1;
+            let expected = scratch.convert(source(repo_seq, events.clone())).unwrap();
+            let actual = resumed.convert(source(repo_seq, events)).unwrap();
+            assert_eq!(actual.commit_id, expected.commit_id);
+            assert_eq!(actual.checkpoint, expected.checkpoint);
+            assert_eq!(actual.payloads, expected.payloads);
+            assert_eq!(
+                actual
+                    .metadata
+                    .iter()
+                    .map(Metadata::payload)
+                    .collect::<Vec<_>>(),
+                expected
+                    .metadata
+                    .iter()
+                    .map(Metadata::payload)
+                    .collect::<Vec<_>>(),
+            );
+            intents.append(&mut resumed.upload_intents);
+            if repo_seq == 2 {
+                assert_eq!(resumed.dropped_mailcal, 1);
+                resumed = Converter::from_snapshot(&resumed.snapshot().unwrap(), POLICY).unwrap();
+                assert_eq!(resumed.position(), (repo_seq, &actual.checkpoint));
+            }
+        }
+        assert_eq!(intents, scratch.upload_intents);
+        assert_eq!(intents.len(), 2);
+        assert_eq!(resumed.dropped_mailcal, scratch.dropped_mailcal);
+        assert_eq!(resumed.dropped_mailcal, 2);
+
+        // A size declared before the saved position still constrains new events.
+        let mut repeated = event(FILE, "FILE::SET_CONTENT", Some(3), &content);
+        let object = ObjectId::from_digest([1; 32]);
+        repeated["set_content"] = json!({"bytes": object});
+        let mut conflicting = source(5, vec![(repeated, Some(&content))]);
+        conflicting.events[0].sizes.insert(object, 2);
+        let Err(error) = resumed.convert(conflicting) else {
+            panic!("accepted a different size for an existing object");
+        };
+        assert!(error.0.contains("conflicting declared sizes"), "{error}");
+    }
 
     #[test]
     fn patches_become_complete_maps_and_a_rerun_gives_the_same_ids() {

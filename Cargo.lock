@@ -1850,6 +1850,7 @@ version = "0.4.0"
 dependencies = [
  "hex",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
  "synck-vcs",
