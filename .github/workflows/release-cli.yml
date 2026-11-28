@@ -248,19 +248,7 @@ jobs:
           RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
         run: |
           set -euo pipefail
-          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
-          Synck CLI $RELEASE_TAG, built from $RELEASE_COMMIT.
-
-          macOS executables are Developer ID signed and notarized. Windows executables
-          are Authenticode signed and timestamped using Azure Artifact Signing.
-          Linux archives include an unsigned executable. Verify SHA256SUMS.txt before use.
-
-          Extract the archive for your platform and place synck (synck.exe on Windows)
-          on PATH. Linux x86_64 requires glibc 2.39 or newer; macOS requires 12 or newer.
-          Standalone macOS executables require an online Gatekeeper notarization check.
-
-          This draft requires manual installation QA before a maintainer publishes it.
-          EOF
+          python3 scripts/cli_release.py notes "$RELEASE_TAG" --signed > "$RUNNER_TEMP/release-notes.md"
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" = "$RELEASE_COMMIT"
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --draft --title "Synck $RELEASE_TAG" \
