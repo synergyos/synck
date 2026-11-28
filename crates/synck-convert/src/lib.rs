@@ -662,7 +662,7 @@ fn translate(
         && let Some(patch) = &mut patch
     {
         file_size(&item_id, patch)?;
-        upload_intent = file_revision(event, &verb, patch, &mut revision)?;
+        upload_intent = file_revision(&verb, patch, &mut revision)?;
     }
     let title = verb == "SET_TITLE" && item.record;
     let fold = if title {
@@ -835,33 +835,28 @@ fn file_size(item_id: &ItemId, patch: &mut Map<String, Value>) -> Result<(), Con
 /// Format 7 kept a FILE revision's facts in its map, so a CREATE's became item
 /// state and every later map repeated them. They move to the event's own
 /// `revision`, and the Hub's upload intent leaves history; it is returned for
-/// the driver. Only content events describe a revision.
+/// the driver. Only content events describe a revision: a metadata event that
+/// rewrote the whole map repeated an earlier revision's facts, sometimes stale
+/// ones, so they are dropped there like its size.
 fn file_revision(
-    event: &EventProposal,
     verb: &str,
     patch: &mut Map<String, Value>,
     revision: &mut Map<String, Value>,
 ) -> Result<Option<String>, ConvertError> {
+    let content = matches!(verb, "CREATE" | "SET_CONTENT");
     for (from, to) in [("revision_origin", "origin"), ("provenance", "provenance")] {
         match patch.remove(from) {
-            None | Some(Value::Null) => {}
-            Some(value) => {
+            Some(value) if content && !value.is_null() => {
                 revision.insert(to.into(), value);
             }
+            _ => {}
         }
     }
-    let intent = match patch.remove("upload_intent_id") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(intent)) => Some(intent),
-        Some(_) => return Err(fail("upload_intent_id is not a string")),
-    };
-    if (!revision.is_empty() || intent.is_some()) && !matches!(verb, "CREATE" | "SET_CONTENT") {
-        return Err(fail(format!(
-            "{} holds revision facts outside a content event",
-            event.event_type
-        )));
+    match patch.remove("upload_intent_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(intent)) => Ok(content.then_some(intent)),
+        Some(_) => Err(fail("upload_intent_id is not a string")),
     }
-    Ok(intent)
 }
 
 /// The Hub's generic item create (2026-07 to 2026-10) wrote an email's
@@ -1328,21 +1323,33 @@ mod tests {
                 json!({"color": "red", "tag": "x"}),
             ]
         );
-        let stray = metadata(json!({"revision_origin": "LOCAL"}));
-        let error = converter()
+        // A Hub metadata write (2026-11) copied the whole map, revision
+        // facts and upload intent included; they leave the metadata event.
+        let rewrite = metadata(json!({
+            "color": "red", "content": {"size": 1}, "provenance": provenance,
+            "revision_origin": "LOCAL", "tag": "y", "upload_intent_id": "intent",
+        }));
+        let mut converter = converter();
+        let commit = converter
             .convert(source(
                 1,
                 vec![
                     (event(FILE, "FILE::CREATE", None, &create), Some(&create)),
                     (
-                        event(FILE, "FILE::SET_METADATA", Some(1), &stray),
-                        Some(&stray),
+                        event(FILE, "FILE::SET_METADATA", Some(1), &rewrite),
+                        Some(&rewrite),
                     ),
                 ],
             ))
-            .err()
             .unwrap();
-        assert!(error.0.contains("outside a content event"), "{error}");
+        assert_eq!(
+            maps(&commit, &[&create, &rewrite]),
+            [
+                json!({"color": "red", "revision": {"provenance": provenance}}),
+                json!({"color": "red", "tag": "y"}),
+            ]
+        );
+        assert!(converter.upload_intents.is_empty());
     }
 
     /// The same history read as a stream: metadata inline, no metadata ID.
