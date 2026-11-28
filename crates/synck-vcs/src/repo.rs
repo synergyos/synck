@@ -20,6 +20,7 @@ use crate::invariants::{
     check_parent_existence_and_type,
 };
 use crate::limits::validate_commit_metadata;
+use crate::metadata::{Metadata, MetadataRef};
 use crate::naming::{NameError, NameErrorKind};
 use crate::sequencer::Sequencer;
 use crate::storage::{SealedCommitInsert, Storage, StorageTxn};
@@ -712,16 +713,17 @@ impl Repo {
         .map(|applied| applied.accepted)
     }
 
-    /// Ingest authenticated attached-ref events for an existing federated FILE.
+    /// Ingest authenticated refs for an existing federated FILE, optionally
+    /// with one checked FILE content update in the same commit.
     ///
-    /// The authority stream cursor is owned by the caller. Core owns only the
-    /// FILE ref ledger CAS and the local idempotent commit identified by
-    /// `proposal.operation_id`.
+    /// The caller verifies the authority receipt, including the item sequence,
+    /// and owns the stream cursor. Core checks the supplied item and ref bases
+    /// and makes the local commit idempotent under `proposal.operation_id`.
     pub async fn ingest_federated_item_refs(
         &self,
         repo_id: RepoId,
         federation_stream_id: &str,
-        proposal: CommitProposal,
+        mut proposal: CommitProposal,
         ref_events: Vec<RefEventProposal>,
     ) -> Result<AcceptedCommit, CoreError> {
         if federation_stream_id.trim().is_empty() {
@@ -729,9 +731,9 @@ impl Repo {
                 "federation_stream_id is required".to_string(),
             ));
         }
-        if !proposal.events.is_empty() || ref_events.is_empty() {
+        if ref_events.is_empty() {
             return Err(CoreError::InvalidProposal(
-                "federated item ref ingest requires ref events only".to_string(),
+                "federated item ref ingest requires ref events".to_string(),
             ));
         }
         let owner = self
@@ -749,6 +751,28 @@ impl Repo {
             return Err(CoreError::InvalidProposal(
                 "federated item refs must target the stream's FILE owner".to_string(),
             ));
+        }
+        match proposal.events.as_mut_slice() {
+            [] => {}
+            [event]
+                if event.event_type == "FILE::SET_CONTENT"
+                    && !event.changes_structure()
+                    && event.merged_from.is_none()
+                    && event
+                        .set_content
+                        .as_ref()
+                        .is_some_and(|content| content.get("bytes").is_some())
+                    && event.base_seq.is_some()
+                    && event.item_id.as_ref().is_none_or(|id| *id == owner.item_id) =>
+            {
+                event.item_id = Some(owner.item_id);
+            }
+            _ => {
+                return Err(CoreError::InvalidProposal(
+                    "federated item ref ingest allows one checked update of the owner's FILE content"
+                        .to_string(),
+                ));
+            }
         }
         let operation_id = proposal
             .operation_id
@@ -802,45 +826,55 @@ impl Repo {
         else {
             return Ok(None);
         };
+        let event_count = proposal.events.len() + ref_events.len();
         let rows = self
-            .list_commit_events(
-                repo_id.clone(),
-                commit.commit_id.clone(),
-                ref_events.len() + 1,
-            )
+            .list_commit_events(repo_id.clone(), commit.commit_id.clone(), event_count + 1)
             .await?;
+        let mut event_item_seqs = Vec::with_capacity(proposal.events.len());
+        let mut ref_event_seqs = Vec::with_capacity(ref_events.len());
         let exact = commit.author_id == proposal.author_id
             && commit.committer_id == proposal.committer_id
             && commit.message == proposal.message
             && commit.occurred_at == proposal.occurred_at
-            && rows.len() == ref_events.len()
-            && rows
+            && rows.len() == event_count
+            && rows[..proposal.events.len()]
+                .iter()
+                .zip(&proposal.events)
+                .all(|(row, expected)| {
+                    let CommitEventRow::Item(row) = row else {
+                        return false;
+                    };
+                    let mut expected = expected.clone();
+                    align_replayed_metadata(&mut expected.set_metadata, row.metadata.as_ref());
+                    event_item_seqs.push(row.item_seq);
+                    canonical_event_proposal_bytes(&expected)
+                        .is_ok_and(|payload| payload == row.payload)
+                })
+            && rows[proposal.events.len()..]
                 .iter()
                 .zip(ref_events)
-                .all(|(row, expected)| match row {
-                    CommitEventRow::Ref(row) => canonical_ref_event_proposal_bytes(expected)
-                        .is_ok_and(|payload| payload == row.payload),
-                    CommitEventRow::Item(_) => false,
+                .all(|(row, expected)| {
+                    let CommitEventRow::Ref(row) = row else {
+                        return false;
+                    };
+                    let mut expected = expected.clone();
+                    align_replayed_metadata(&mut expected.set_metadata, row.metadata.as_ref());
+                    ref_event_seqs.push(row.ref_seq);
+                    canonical_ref_event_proposal_bytes(&expected)
+                        .is_ok_and(|payload| payload == row.payload)
                 });
         if !exact {
             return Err(CoreError::InvalidProposal(
                 "operation_id already used with different federated ref payload".to_string(),
             ));
         }
-        let ref_event_seqs = rows
-            .into_iter()
-            .filter_map(|row| match row {
-                CommitEventRow::Ref(row) => Some(row.ref_seq),
-                CommitEventRow::Item(_) => None,
-            })
-            .collect();
         Ok(Some(AcceptedCommit {
             commit_id: commit.commit_id,
             repo_seq: commit.repo_seq,
             created_at: commit.created_at,
             occurred_at: commit.occurred_at,
             created_items: Vec::new(),
-            event_item_seqs: Vec::new(),
+            event_item_seqs,
             ref_event_seqs,
         }))
     }
@@ -2955,6 +2989,15 @@ async fn map_item_unique_violation<T: StorageTxn + ?Sized>(
         detail,
         constraint,
     }))
+}
+
+// Federation readers can reconstruct the same inline metadata with a fresh salt.
+fn align_replayed_metadata(expected: &mut Option<MetadataRef>, stored: Option<&Metadata>) {
+    if let Some(stored) = stored
+        && expected.as_ref().and_then(MetadataRef::value) == Some(stored.value())
+    {
+        *expected = Some(MetadataRef::Absent(stored.id()));
+    }
 }
 
 fn prepare_existing_federated_ingest_events(
