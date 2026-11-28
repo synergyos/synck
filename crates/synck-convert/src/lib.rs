@@ -221,7 +221,9 @@ struct State {
 }
 
 // Bump when saved state or the rules that produced it become incompatible.
-const SNAPSHOT_VERSION: u8 = 1;
+// Version 2 is zstd-compressed JSON: a repository with millions of items
+// otherwise exceeds PostgreSQL's 1 GB value limit.
+const SNAPSHOT_VERSION: u8 = 2;
 
 impl Converter {
     /// Start a repository. The history generation stays; the genesis changes
@@ -253,10 +255,12 @@ impl Converter {
                 "cannot save converter state with pending upload intents",
             ));
         }
-        let mut bytes = vec![SNAPSHOT_VERSION];
-        serde_json::to_writer(&mut bytes, &(&self.state, self.dropped_mailcal))
-            .map_err(|error| fail(format!("encode converter state: {error}")))?;
-        Ok(bytes)
+        let encode = |error: &dyn std::fmt::Display| fail(format!("encode converter state: {error}"));
+        let mut encoder =
+            zstd::Encoder::new(vec![SNAPSHOT_VERSION], 3).map_err(|error| encode(&error))?;
+        serde_json::to_writer(&mut encoder, &(&self.state, self.dropped_mailcal))
+            .map_err(|error| encode(&error))?;
+        encoder.finish().map_err(|error| encode(&error))
     }
 
     /// Restore state saved with the same policy. Before using it, the driver
@@ -265,8 +269,10 @@ impl Converter {
         let Some((&SNAPSHOT_VERSION, bytes)) = bytes.split_first() else {
             return Err(fail("unsupported converter state version"));
         };
-        let (state, dropped_mailcal): (State, u64) = serde_json::from_slice(bytes)
-            .map_err(|error| fail(format!("decode converter state: {error}")))?;
+        let decode = |error: &dyn std::fmt::Display| fail(format!("decode converter state: {error}"));
+        let decoder = zstd::Decoder::new(bytes).map_err(|error| decode(&error))?;
+        let (state, dropped_mailcal): (State, u64) =
+            serde_json::from_reader(decoder).map_err(|error| decode(&error))?;
         if state.next_repo_seq < 1 {
             return Err(fail("invalid converter state"));
         }
