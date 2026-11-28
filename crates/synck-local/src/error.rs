@@ -74,11 +74,11 @@ pub enum LocalError {
     /// Changes on both sides that pull cannot merge: anything but content.
     #[error("changed here and in the repository in ways pull cannot merge (moved, renamed, deleted, or a file against a folder): {}; make the repository's change here too, or synck restore them, then pull", .paths.join(", "))]
     CannotMerge { paths: Vec<String> },
-    /// A held commit changes items the repository changed too.
-    #[error("held commits change items the repository changed too: {}; synck pull puts their changes back in the working files and merges them", .paths.join(", "))]
+    /// Held commits block incoming history.
+    #[error("held commits block incoming history{}; synck pull puts their changes back in the working files and merges them", held_paths(.paths))]
     HeldConflict { paths: Vec<String> },
-    /// A pull withdrew conflicting held commits into the working files.
-    #[error("held commits change items the repository changed too: {}; withdrawn as {} (synck withdrawn lists them) and their changes are back in the working files, merged with the repository's. Check them, synck resolve any conflicts, then commit and push", .paths.join(", "), .withdrawn.join(", "))]
+    /// A pull withdrew held commits into the working files.
+    #[error("held commits block incoming history{}; withdrawn as {} (synck withdrawn lists them) and their changes are back in the working files, merged with the repository's. Check them, synck resolve any conflicts, then commit and push", held_paths(.paths), .withdrawn.join(", "))]
     HeldMerged {
         paths: Vec<String>,
         withdrawn: Vec<String>,
@@ -130,5 +130,13 @@ impl<T> IoContext<T> for std::io::Result<T> {
             path,
             source,
         })
+    }
+}
+
+fn held_paths(paths: &[String]) -> String {
+    if paths.is_empty() {
+        String::new()
+    } else {
+        format!(" for {}", paths.join(", "))
     }
 }

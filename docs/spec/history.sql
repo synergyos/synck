@@ -3,7 +3,7 @@
 CREATE TABLE vcs_metadata_objects (
     repo_id TEXT NOT NULL,
     object_id BLOB NOT NULL CHECK (length(object_id) = 32),
-    payload BLOB NOT NULL CHECK (length(payload) BETWEEN 49 AND 1048642),
+    payload BLOB NOT NULL CHECK (length(payload) BETWEEN 49 AND 1048877),
     PRIMARY KEY (repo_id, object_id)
 ) STRICT;
 

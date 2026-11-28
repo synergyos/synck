@@ -332,14 +332,21 @@ impl SemanticVerifier {
     pub fn state_digest(&self) -> Result<String, crate::errors::CoreError> {
         let mut item_ids: Vec<&ItemId> = self.replayed_items.keys().collect();
         item_ids.sort_by_key(|item_id| item_id.as_str());
-        let mut data = b"synck-state-v1\n".to_vec();
+        let mut data = b"synck-state-v2\n".to_vec();
         for item_id in item_ids {
             let item = &self.replayed_items[item_id];
             let state = &item.state;
-            let content = item.content.as_ref().map_or_else(
-                || json!({}),
-                |content| serde_json::to_value(content.roles()).expect("role map is JSON"),
-            );
+            let content: serde_json::Map<String, Value> = item
+                .content
+                .iter()
+                .flat_map(|content| content.roles())
+                .map(|(role, entry)| {
+                    (
+                        role.clone(),
+                        json!({"id": entry.id, "size": entry.size.to_string()}),
+                    )
+                })
+                .collect();
             let value: Value = json!({
                 "item_id": item_id.as_str(),
                 "item_type": state.item_type,
@@ -349,8 +356,8 @@ impl SemanticVerifier {
                 "record_key": state.record_key,
                 "link_folder_id": state.link_folder_id.as_ref().map(ItemId::as_str),
                 "content": content,
-                "head_seq": item.head_seq,
-                "ref_head_seq": self.last_ref_seq.get(item_id).copied().unwrap_or(0),
+                "head_seq": item.head_seq.to_string(),
+                "ref_head_seq": self.last_ref_seq.get(item_id).copied().unwrap_or(0).to_string(),
                 "lifecycle_state": state.lifecycle_state,
                 "federation_stream_id": state.federation_stream_id,
             });

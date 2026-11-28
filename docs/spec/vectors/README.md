@@ -11,10 +11,10 @@ synthetic, and an example ID never means the object exists.
 | `json.json` | Hashed JSON | List: `text`, `valid` |
 | `objects.json` | PLAIN and SALTED objects | List: `form`, `bytes_hex`, `payload_hex`, `id`, `valid` |
 | `encrypted.json` | The encrypted frame (scheme 2) and associated data, and rejected frames such as scheme 1 | List: `frame_valid` needs no key; `opens` needs `key_hex` |
-| `encrypted-segments.json` | Scheme 2 objects too large for hex, and its length rule | `objects`: `plaintext_length`, `stored_length`, `id` of the plaintext described by `plaintext`; `lengths`: `ciphertext_length`, `frame_valid`, `plaintext_length` |
+| `encrypted-segments.json` | Scheme 2 objects too large for hex, and its length rule | `objects`: `plaintext_length`, `stored_length`, `id` of the plaintext described by `plaintext`; `lengths`: `ciphertext_length`, `frame_valid`, `plaintext_length`; `metadata_lengths`: key-free checks of the metadata ceiling |
 | `metadata.json` | One metadata payload | `value`, `canonical_json`, `payload_hex`, `id` |
 | `events.json` | Envelope bytes, event digests and commit IDs, and rejected encodings | `valid`: `event`, `envelope_hex`, `event_digest`, `commit`, `header_hex`, `commit_id`; `invalid`: `name`, `envelope_hex` |
-| `commits.json` | Commit identity | List: `header`, `events` (`event`, `envelope_hex`, `digest`), `header_hex`, `commit_id` |
+| `commits.json` | Commit identity | List: `header`, `events` (`event`, `envelope_hex`, `digest`), `header_hex`, `commit_id`; an imported no-op also supplies its `repo_seq` |
 | `checkpoints.json` | The genesis value and checkpoint chain | `genesis` and `steps`, including an invalid sequence gap |
 | `records.json` | Replay | List of commit sequences; see below |
 | `file-version.json` | FILE revision labels | `metadata`, `metadata_payload_hex`, `event`, `envelope_hex`, `event_digest`; `with_description` repeats them for a later revision with a description |

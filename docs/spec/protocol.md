@@ -293,8 +293,9 @@ An incomplete final fragment requires `has_more` true. Later publication never
 changes a published prefix.
 
 `HistoryVerifier` checks exact positions, unchanged continuation headers,
-strict envelopes, item and ref sequences, format limits, each checkpoint as its
-header arrives, and each commit ID once the commit's last event has. A failed page leaves all verifier state unchanged, even
+strict envelopes, positive row sequences, format limits, each checkpoint as its
+header arrives, and each commit ID once the commit is complete. Semantic replay
+checks that item and ref sequences equal the sequences derived from history. A failed page leaves all verifier state unchanged, even
 when an earlier fragment in it was valid. `push` returns the **last completed
 cursor in the page**, or none if no commit completed; the pending index stays
 private. A commit has no transfer-size limit.
@@ -305,7 +306,8 @@ before resuming at the next index. Semantic replay, namespace checks,
 projections, history and the new complete cursor install atomically. Never
 expose a partial commit, promote a pending index to a cursor, or trust an
 unverified persisted hash state. Failure leaves accepted state and unsent local
-work intact.
+work intact. An imported no-op installs at its original position with its
+published header. It advances the cursor with no item or ref changes.
 
 History rows name metadata by ID only. A client fetches each metadata object it
 lacks through `POST /objects` and installs it through Core's metadata API before
@@ -356,10 +358,12 @@ departures.
 
 A client keeps, per item, the highest `head_seq` it has accepted and treats an
 entry with a lower one as an integrity failure, not a retryable error. The
-authority cannot forge objects: their frames bind repository, item, role and
-epoch. It can withhold, as with history. A client that also replays history can
-compare the state digest of its state map at `through` with the digest of
-replayed history; a mismatch is an integrity failure.
+encrypted object frames bind repository, item, role and epoch. Any valid
+earlier object in the same context still passes frame authentication. A
+trusted checkpoint authenticates the publication history through its position. A
+state-only client trusts the authority's projection at `through`. A client
+that verifies and replays history can compare the state map at `through`
+against that replay's state digest.
 
 In an encrypted repository `name` is the name's tag; the display name is in the
 object `name_metadata_id` names. Every metadata-bearing item event holds the

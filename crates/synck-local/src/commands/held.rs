@@ -18,7 +18,8 @@ use super::*;
 use synck_vcs::config::CoreConfig;
 use synck_vcs::errors::CoreError;
 use synck_vcs::repo::Repo;
-use synck_vcs::storage::{Storage, StorageBackend as _};
+use synck_vcs::storage::{SealedCommitInsert, Storage, StorageBackend as _};
+use synck_vcs::types::CommitPk;
 use synck_vcs_sqlite::SqliteStorage;
 
 pub(crate) const HELD_FILE: &str = "held.json";
@@ -261,6 +262,35 @@ pub(crate) async fn stale_items(
     Ok(stale)
 }
 
+/// Install a verified no-op from the server at its original position.
+pub(crate) async fn install_remote_noop(
+    storage: &SqliteStorage,
+    repo_id: &RepoId,
+    commit: &CommitRow,
+) -> Result<()> {
+    storage
+        .install_sealed_history_commit(
+            repo_id,
+            &SealedCommitInsert {
+                commit_pk: CommitPk::new(),
+                repo_seq: commit.repo_seq,
+                operation_id: Some(commit.commit_id.to_string()),
+                author_id: commit.author_id.clone(),
+                committer_id: commit.committer_id.clone(),
+                message: commit.message.clone(),
+                occurred_at: commit.occurred_at,
+                created_at: commit.created_at,
+                commit_id: commit.commit_id.clone(),
+                event_count: commit.event_count,
+            },
+            &[],
+            &[],
+        )
+        .await
+        .map_err(|error| LocalError::Integrity(error.to_string()))?;
+    Ok(())
+}
+
 /// Append and sequence `commit` in `target` with its ID, or return the items
 /// `target` has moved past.
 pub(crate) async fn apply(
@@ -461,6 +491,10 @@ impl Repository {
                         baseline = Some(crate::repository::head_repo_seq(&storage, repo_id)?);
                     }
                     if skip.contains(commit.commit_id.as_str()) {
+                        continue;
+                    }
+                    if commit.event_count == 0 && self.remote().is_some() {
+                        install_remote_noop(&storage, repo_id, &commit).await?;
                         continue;
                     }
                     let (mut proposal, ref_events) =

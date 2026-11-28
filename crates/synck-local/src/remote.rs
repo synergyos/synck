@@ -35,8 +35,8 @@ use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::chunk_store::{ChunkStore, OBJECT_STORE_FILE, StorageMode};
 use crate::commands::{
-    Held, PushOutcome, apply, empty_history, proposal_from_rows, read_held, stored_proposal,
-    write_held,
+    Held, PushOutcome, apply, empty_history, install_remote_noop, proposal_from_rows, read_held,
+    stored_proposal, write_held,
 };
 use crate::error::{IoContext, LocalError, Result};
 use crate::portable::VerifyOwned;
@@ -595,12 +595,33 @@ impl Store<'_> {
         commit: &CommitRow,
         mut events: Vec<CommitEventRow>,
     ) -> Result<std::result::Result<(), Vec<ItemId>>> {
-        if self
+        if let Some(existing) = self
             .core
             .get_commit(self.repo_id.clone(), commit.commit_id.clone())
             .await?
-            .is_some()
         {
+            if events.is_empty()
+                && (existing.repo_seq != commit.repo_seq
+                    || existing.event_count != 0
+                    || existing.created_at != commit.created_at)
+            {
+                return Err(integrity(
+                    "imported no-op has a different local publication",
+                ));
+            }
+            return Ok(Ok(()));
+        }
+        if events.is_empty() {
+            let position = commit
+                .repo_seq
+                .ok_or_else(|| integrity("unsequenced no-op"))?;
+            let head = crate::repository::head_repo_seq(&self.storage, self.repo_id)?;
+            if head >= position {
+                // A held suffix occupies the publication position. Withdraw it
+                // through the ordinary conflict path before retrying the no-op.
+                return Ok(Err(Vec::new()));
+            }
+            install_remote_noop(&self.storage, self.repo_id, commit).await?;
             return Ok(Ok(()));
         }
         let references = self.take_content(remote, &events)?;
@@ -1157,7 +1178,7 @@ impl Repository {
     /// its newer ones. Each keeps its commit ID.
     pub(crate) async fn push_remote(&self) -> Result<PushOutcome> {
         let pulled = self.pull().await?;
-        if !pulled.unwound.is_empty() {
+        if !pulled.withdrawn.is_empty() {
             return Err(LocalError::HeldMerged {
                 paths: pulled.unwound,
                 withdrawn: pulled.withdrawn,
