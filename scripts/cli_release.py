@@ -81,8 +81,22 @@ Authenticode signed and timestamped. Linux executables are unsigned.
 """
 
 
-def release_notes(changelog, version, commit, signed):
-    """The tagged CHANGELOG section for `version`, then install notes."""
+def absolute_links(text, commit):
+    """Repository-relative links do not resolve in a release body."""
+    return re.sub(
+        r"\]\((?![a-z]+:|#)([^)]+)\)",
+        rf"](https://github.com/{REPOSITORY}/blob/{commit}/\1)",
+        text,
+    )
+
+
+def release_notes(summary, changelog, version, commit, signed):
+    """The written summary, the version's CHANGELOG section, then install notes."""
+    summary = summary.strip()
+    if not summary:
+        raise ValueError(f"docs/releases/{version}.md is empty")
+    if summary.startswith("# "):
+        raise ValueError(f"docs/releases/{version}.md must not have a '#' title")
     heading = f"## {version}"
     lines = changelog.splitlines()
     try:
@@ -93,18 +107,11 @@ def release_notes(changelog, version, commit, signed):
         (i for i in range(start, len(lines)) if lines[i].startswith("## ")),
         len(lines),
     )
-    body = "\n".join(lines[start:end]).strip()
-    if not body:
+    changes = "\n".join(lines[start:end]).strip()
+    if not changes:
         raise ValueError(f"CHANGELOG.md section '{heading}' is empty")
-    # Subsections become top-level headings in the release body.
-    body = re.sub(r"^### ", "## ", body, flags=re.MULTILINE)
-    # Repository-relative links do not resolve in a release body.
-    body = re.sub(
-        r"\]\((?![a-z]+:|#)([^)]+)\)",
-        rf"](https://github.com/{REPOSITORY}/blob/{commit}/\1)",
-        body,
-    )
-    notes = f"{body}\n\n{INSTALL_NOTES}"
+    notes = absolute_links(f"{summary}\n\n## Changes\n\n{changes}", commit)
+    notes += f"\n\n{INSTALL_NOTES}"
     if signed:
         notes += SIGNING_NOTES
     return f"{notes}\nBuilt from {commit}.\n"
@@ -112,8 +119,13 @@ def release_notes(changelog, version, commit, signed):
 
 def tagged_release_notes(tag, signed):
     commit = command("git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
+    version = tag.removeprefix("v")
+    try:
+        summary = command("git", "show", f"{commit}:docs/releases/{version}.md")
+    except subprocess.CalledProcessError:
+        raise ValueError(f"The tag has no docs/releases/{version}.md summary") from None
     changelog = command("git", "show", f"{commit}:CHANGELOG.md")
-    return release_notes(changelog, tag.removeprefix("v"), commit, signed)
+    return release_notes(summary, changelog, version, commit, signed)
 
 
 def write_release_output(tag, commit, version):

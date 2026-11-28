@@ -9,10 +9,11 @@ Dispatch the workflow from `main`, with a tag whose commit is already contained
 in that workflow's `main` revision. The tagged workspace version must match the
 tag. The workflow refuses any existing release, including drafts, and checks the
 tag again before upload. It never creates or moves a tag or replaces a release.
-The release notes are the tagged `CHANGELOG.md` section for that version
-(`## X.Y.Z`), followed by install notes; a tag without that section is refused
-before anything is built. Before tagging, rename `## Unreleased` to the version
-and bump the workspace version to match.
+The release notes open with the written summary in
+[`docs/releases/X.Y.Z.md`](releases/README.md), then the tagged `CHANGELOG.md`
+section for that version under **Changes**, then install notes. A tag missing
+either is refused before anything is built. Before tagging, write the summary,
+rename `## Unreleased` to the version and bump the workspace version to match.
 To retry after a partial draft upload, first inspect the failure and explicitly
 remove that unpublished draft; do not modify a published release in place.
 
