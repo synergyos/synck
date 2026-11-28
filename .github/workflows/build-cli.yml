@@ -139,15 +139,7 @@ jobs:
           RELEASE_COMMIT: ${{ needs.metadata.outputs.commit }}
         run: |
           set -euo pipefail
-          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
-          Synck CLI $RELEASE_TAG, built from $RELEASE_COMMIT.
-
-          Download the executable for your platform and verify SHA256SUMS.txt,
-          or use install.sh / install.ps1 to download and verify it automatically.
-          Linux x86_64 requires glibc 2.39 or newer; macOS requires 12 or newer.
-
-          This draft requires manual installation QA before publication.
-          EOF
+          python3 scripts/cli_release.py notes "$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --draft --title "Synck $RELEASE_TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md" release/*

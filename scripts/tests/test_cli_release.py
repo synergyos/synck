@@ -71,7 +71,8 @@ class ReleaseTests(unittest.TestCase):
         self.git("config", "user.email", "test@example.invalid")
         manifest = self.root / "Cargo.toml"
         manifest.write_text('[workspace.package]\nversion = "1.2.3"\n')
-        self.git("add", "Cargo.toml")
+        (self.root / "CHANGELOG.md").write_text("# Changelog\n\n## 1.2.3\n\nFirst.\n")
+        self.git("add", "Cargo.toml", "CHANGELOG.md")
         self.git("commit", "-qm", "Initial")
         main = self.git("rev-parse", "HEAD")
         self.git("tag", "v1.2.3")
@@ -123,6 +124,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_build_validation_does_not_access_an_environment(self):
         with patch.object(release, "validate_source_tag", return_value=("abc123", "1.2.3")), \
+             patch.object(release, "tagged_release_notes"), \
              patch.object(release, "check_release_absent") as absent, \
              patch.object(release, "write_release_output") as output, \
              patch.object(release, "check_environment") as environment:
@@ -204,6 +206,22 @@ class ReleaseTests(unittest.TestCase):
         release.package(directory, self.root / "out", "1.2.3", target)
         with self.assertRaises(FileExistsError):
             release.package(directory, self.root / "out", "1.2.3", target)
+
+    def test_release_notes_use_the_version_changelog_section(self):
+        changelog = (
+            "# Changelog\n\nIntro.\n\n## 1.3.0\n\nFormat 9.\n\n### CLI\n\n- New.\n\n"
+            "## 1.2.3\n\nOld.\n"
+        )
+        notes = release.release_notes(changelog, "1.3.0", "abc123", signed=False)
+        self.assertTrue(notes.startswith("Format 9.\n\n## CLI\n\n- New.\n\n## Install\n"))
+        self.assertNotIn("Old.", notes)
+        self.assertNotIn("signed", notes)
+        self.assertTrue(notes.endswith("Built from abc123.\n"))
+        self.assertIn("notarized", release.release_notes(changelog, "1.3.0", "abc123", signed=True))
+        with self.assertRaisesRegex(ValueError, "no '## 1.4.0' section"):
+            release.release_notes(changelog, "1.4.0", "abc123", signed=False)
+        with self.assertRaisesRegex(ValueError, "empty"):
+            release.release_notes("## 1.4.0\n\n## 1.3.0\nx\n", "1.4.0", "abc", signed=False)
 
     def test_size_limit_rejects_empty_and_exactly_two_gib(self):
         asset = self.root / "asset.zip"

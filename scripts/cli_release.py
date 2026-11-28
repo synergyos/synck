@@ -66,6 +66,50 @@ def validate_source_tag(tag):
     return commit, version
 
 
+INSTALL_NOTES = """\
+## Install
+
+Run `install.sh` (macOS, Linux) or `install.ps1` (Windows): it downloads the
+executable for your platform and checks it against `SHA256SUMS.txt`. To install
+by hand, download the executable, verify it against `SHA256SUMS.txt` and put it
+on `PATH`. Linux x86_64 requires glibc 2.39 or newer; macOS requires 12 or newer.
+"""
+
+SIGNING_NOTES = """
+macOS executables are Developer ID signed and notarized; Windows executables are
+Authenticode signed and timestamped. Linux executables are unsigned.
+"""
+
+
+def release_notes(changelog, version, commit, signed):
+    """The tagged CHANGELOG section for `version`, then install notes."""
+    heading = f"## {version}"
+    lines = changelog.splitlines()
+    try:
+        start = lines.index(heading) + 1
+    except ValueError:
+        raise ValueError(f"CHANGELOG.md has no '{heading}' section") from None
+    end = next(
+        (i for i in range(start, len(lines)) if lines[i].startswith("## ")),
+        len(lines),
+    )
+    body = "\n".join(lines[start:end]).strip()
+    if not body:
+        raise ValueError(f"CHANGELOG.md section '{heading}' is empty")
+    # Subsections become top-level headings in the release body.
+    body = re.sub(r"^### ", "## ", body, flags=re.MULTILINE)
+    notes = f"{body}\n\n{INSTALL_NOTES}"
+    if signed:
+        notes += SIGNING_NOTES
+    return f"{notes}\nBuilt from {commit}.\n"
+
+
+def tagged_release_notes(tag, signed):
+    commit = command("git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
+    changelog = command("git", "show", f"{commit}:CHANGELOG.md")
+    return release_notes(changelog, tag.removeprefix("v"), commit, signed)
+
+
 def write_release_output(tag, commit, version):
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"commit={commit}\nversion={version}\n")
@@ -75,6 +119,7 @@ def write_release_output(tag, commit, version):
 
 def validate_build(tag):
     commit, version = validate_source_tag(tag)
+    tagged_release_notes(tag, signed=False)
     check_release_absent(tag)
     write_release_output(tag, commit, version)
 
@@ -85,6 +130,7 @@ def validate_tag(tag):
     environment = json.loads(command("gh", "api", base))
     policies = json.loads(command("gh", "api", f"{base}/deployment-branch-policies"))
     check_environment(environment, policies["branch_policies"])
+    tagged_release_notes(tag, signed=True)
     check_release_absent(tag)
     write_release_output(tag, commit, version)
 
@@ -191,6 +237,9 @@ def main():
     assemble.add_argument("directory", type=Path)
     assemble.add_argument("output", type=Path)
     assemble.add_argument("version")
+    notes = commands.add_parser("notes")
+    notes.add_argument("tag")
+    notes.add_argument("--signed", action="store_true")
     args = parser.parse_args()
     if args.command == "validate":
         validate_tag(args.tag)
@@ -200,6 +249,8 @@ def main():
         package(args.directory, args.output, args.version, args.target)
     elif args.command == "checksums":
         checksums(args.directory, args.version)
+    elif args.command == "notes":
+        print(tagged_release_notes(args.tag, args.signed), end="")
     else:
         assemble_build(args.directory, args.output, args.version)
 
