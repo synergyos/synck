@@ -328,3 +328,82 @@ async fn an_offline_commit_the_server_overtook_is_withdrawn_and_kept() {
     );
     ok(&laptop, &token, &["fsck"]);
 }
+
+#[tokio::test]
+async fn editable_clone_and_pull_preserve_imported_noop_positions() {
+    use synck_vcs::storage::{SealedCommitInsert, StorageBackend};
+    use synck_vcs::types::{
+        CommitPk, EventsDigest, RepoId, canonical_commit_bytes_for_hash, compute_commit_id,
+    };
+    use synck_vcs_sqlite::SqliteStorage;
+
+    let fixture = fixture().await;
+    let repo = RepoId::parse(fixture.url.rsplit('/').next().unwrap()).unwrap();
+    let origin = SqliteStorage::new(fixture.origin.join(".synck/repository.sqlite3"));
+    let accepted_at = "2026-10-28T00:00:00.123456789Z".parse().unwrap();
+    let noop = |position| {
+        let author = "owner".to_string();
+        let message = "Imported no-op";
+        let digest = EventsDigest::default().finish(Some(position));
+        let header =
+            canonical_commit_bytes_for_hash(&author, &author, None, Some(message), 0, &digest)
+                .unwrap();
+        SealedCommitInsert {
+            commit_pk: CommitPk::new(),
+            repo_seq: Some(position),
+            operation_id: None,
+            author_id: author.clone(),
+            committer_id: author,
+            message: Some(message.into()),
+            occurred_at: None,
+            created_at: accepted_at,
+            commit_id: compute_commit_id(&header),
+            event_count: 0,
+        }
+    };
+
+    let mut clone = None;
+    for (index, filename) in ["second.txt", "third.txt"].into_iter().enumerate() {
+        let position: i64 = origin
+            .open_readonly()
+            .unwrap()
+            .query_row(
+                "SELECT max(repo_seq) + 1 FROM vcs_commits WHERE repo_id = ?1",
+                [repo.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let commit = noop(position);
+        origin
+            .install_sealed_history_commit(&repo, &commit, &[], &[])
+            .await
+            .unwrap();
+        std::fs::write(fixture.origin.join(filename), filename).unwrap();
+        ok(&fixture.origin, "", &["commit", "-m", "Add a file"]);
+        let path = clone.get_or_insert_with(|| fixture.clone("laptop", true));
+        let pulled = json(path, &fixture.writer, &["pull"]);
+        assert_eq!(pulled["withdrawn"].as_array().unwrap().len(), index);
+        assert_eq!(
+            std::fs::read_to_string(path.join(filename)).unwrap(),
+            filename
+        );
+        let storage = SqliteStorage::new(path.join(".synck/repository.sqlite3"));
+        let imported = storage
+            .get_commit_readonly(&repo, &commit.commit_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (imported.repo_seq, imported.event_count, imported.created_at),
+            (Some(position), 0, accepted_at)
+        );
+        if index == 0 {
+            std::fs::write(path.join("held.txt"), "held change").unwrap();
+            ok(path, &fixture.writer, &["commit", "-m", "Held change"]);
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(clone.unwrap().join("held.txt")).unwrap(),
+        "held change"
+    );
+}

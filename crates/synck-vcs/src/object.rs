@@ -19,6 +19,17 @@ pub const SEGMENT_BYTES: usize = 65_536;
 const SEGMENT_NONCE_BYTES: usize = 19;
 const POLY1305_TAG_BYTES: usize = 16;
 const FRAME_HEADER_BYTES: usize = ENCRYPTED_PREFIX.len() + 2 + 8;
+const ENCRYPTED_HEADER_BYTES: usize = FRAME_HEADER_BYTES + SEGMENT_NONCE_BYTES;
+const MAX_SEGMENTS: u64 = 1 << 32;
+
+pub(crate) const fn encrypted_stored_len(plaintext: usize) -> usize {
+    let segments = if plaintext == 0 {
+        1
+    } else {
+        plaintext.div_ceil(SEGMENT_BYTES)
+    };
+    ENCRYPTED_HEADER_BYTES + plaintext + segments * POLY1305_TAG_BYTES
+}
 /// The role of an event's metadata object; no `set_content` map may use it.
 pub const METADATA_ROLE: &str = "metadata";
 /// A one-item key sealed to the repository's ingest key. Opaque, and unframed.
@@ -81,17 +92,21 @@ pub fn verify_stored(id: &ObjectId, form: Form, stored: &[u8]) -> Result<(), Obj
 
 /// Check an encrypted frame without any key.
 pub fn verify_encrypted_frame(stored: &[u8]) -> Result<(), ObjectError> {
+    encrypted_plaintext_len(stored).map(|_| ())
+}
+
+pub(crate) fn encrypted_plaintext_len(stored: &[u8]) -> Result<u64, ObjectError> {
     frame_check(stored, stored.len() as u64)
 }
 
 /// The key-free check from an object's first bytes and its total length,
 /// which is all the frame rule reads.
-fn frame_check(start: &[u8], length: u64) -> Result<(), ObjectError> {
+fn frame_check(start: &[u8], length: u64) -> Result<u64, ObjectError> {
     frame_scheme(start)?;
     let ciphertext = length
-        .checked_sub((FRAME_HEADER_BYTES + SEGMENT_NONCE_BYTES) as u64)
+        .checked_sub(ENCRYPTED_HEADER_BYTES as u64)
         .ok_or(ObjectError::Framing)?;
-    segmented_plaintext_len(ciphertext).map(|_| ())
+    segmented_plaintext_len(ciphertext)
 }
 
 /// The scheme in a frame's header, which must be scheme 2.
@@ -113,10 +128,14 @@ pub fn segmented_plaintext_len(length: u64) -> Result<u64, ObjectError> {
     let sealed = (SEGMENT_BYTES + POLY1305_TAG_BYTES) as u64;
     let tag = POLY1305_TAG_BYTES as u64;
     let remainder = length % sealed;
-    if length < tag || (remainder != 0 && remainder <= tag && length != tag) {
+    let segments = length.div_ceil(sealed);
+    if length < tag
+        || segments > MAX_SEGMENTS
+        || (remainder != 0 && remainder <= tag && length != tag)
+    {
         return Err(ObjectError::Framing);
     }
-    Ok(length - tag * length.div_ceil(sealed))
+    Ok(length - tag * segments)
 }
 
 /// Checks an encrypted frame in constant memory as its stored bytes pass,
@@ -129,7 +148,7 @@ pub struct EncryptedFrameCheck {
 
 impl EncryptedFrameCheck {
     pub fn finish(self) -> Result<(), ObjectError> {
-        frame_check(&self.start, self.length)
+        frame_check(&self.start, self.length).map(|_| ())
     }
 }
 
@@ -138,7 +157,10 @@ impl std::io::Write for EncryptedFrameCheck {
         let room = FRAME_HEADER_BYTES.saturating_sub(self.start.len());
         self.start
             .extend_from_slice(&bytes[..bytes.len().min(room)]);
-        self.length += bytes.len() as u64;
+        self.length = self
+            .length
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| std::io::Error::other(ObjectError::Framing))?;
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {

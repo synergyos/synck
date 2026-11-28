@@ -1947,3 +1947,73 @@ async fn listing_a_folder_finds_only_what_is_filed_there() {
     let all = repository.list_records(None, None, 10).await.unwrap();
     assert!(all.iter().any(|row| row.item_id == elsewhere));
 }
+
+#[tokio::test]
+async fn verification_checks_all_declared_sizes_and_ref_object_forms() {
+    use synck_vcs::types::RefEventProposal;
+
+    let fixture = local_fixture().await;
+    let metadata = fixture.source.join(".synck");
+    let core = Repo::new(
+        Storage::new(Arc::new(SqliteStorage::new(
+            metadata.join("repository.sqlite3"),
+        ))),
+        CoreConfig::default(),
+    );
+    let repository = PortableRepository::open(&fixture.source).unwrap();
+    let bytes = b"not a salted frame";
+    let id = plain_id(bytes);
+    let path = metadata.join("objects").join(hex::encode(id.as_bytes()));
+
+    // Even an unreferenced stored object must hash to its name.
+    fs::write(&path, b"unreferenced bytes with the wrong hash").unwrap();
+    assert!(repository.verify().await.is_err());
+    fs::remove_file(&path).unwrap();
+
+    let reference = |base, size| RefEventProposal {
+        owner_item_id: fixture.file.clone(),
+        base_ref_seq: base,
+        event_type: "FILE_VERSION::TEST".into(),
+        set_metadata: None,
+        set_content: Some(EventContent::body(id.clone(), size)),
+    };
+    core.append_with_refs(
+        fixture.repo_id.clone(),
+        proposal(vec![]),
+        vec![reference(0, bytes.len() as u64)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repository.verify().await.unwrap().missing_objects,
+        vec![id.clone()]
+    );
+
+    // A correct ID and size do not make plain bytes a valid ref body.
+    fs::write(&path, bytes).unwrap();
+    assert!(
+        repository
+            .verify()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("framing")
+    );
+    fs::remove_file(&path).unwrap();
+
+    core.append_with_refs(
+        fixture.repo_id.clone(),
+        proposal(vec![]),
+        vec![reference(1, bytes.len() as u64 + 1)],
+    )
+    .await
+    .unwrap();
+    assert!(
+        repository
+            .verify()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting declared sizes")
+    );
+}

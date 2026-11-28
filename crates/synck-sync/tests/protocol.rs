@@ -576,7 +576,11 @@ fn history_vector(name: &str) -> (serde_json::Value, Vec<Published>) {
         .map(|(index, count)| {
             let mut initial = request();
             initial.metadata = serde_json::from_value(vector["metadata"].clone()).unwrap();
-            initial.metadata.message = Some(format!("commit-{index}"));
+            initial.metadata.message = Some(
+                case["message"]
+                    .as_str()
+                    .map_or_else(|| format!("commit-{index}"), str::to_owned),
+            );
             let records: Vec<_> = (0..count.as_u64().unwrap())
                 .map(|_| {
                     let event = serde_json::from_value(serde_json::json!({
@@ -589,12 +593,44 @@ fn history_vector(name: &str) -> (serde_json::Value, Vec<Published>) {
                     ProposalRecord::Item(event)
                 })
                 .collect();
-            let request = upload(&initial, &records, MAX_PAGE_RECORDS)
-                .request(initial.metadata)
-                .unwrap();
-            let events_digest = validate_submit(&request).unwrap().events_digest;
-            let mut commit = published(&request, &records);
             let sequence = index as i64 + 1;
+            let (mut commit, events_digest) = if records.is_empty() {
+                let metadata = initial.metadata;
+                let events_digest = EventsDigest::default().finish(Some(sequence));
+                let header = canonical_commit_bytes_for_hash(
+                    &metadata.author_id,
+                    &metadata.committer_id,
+                    metadata.occurred_at,
+                    metadata.message.as_deref(),
+                    0,
+                    &events_digest,
+                )
+                .unwrap();
+                (
+                    Published {
+                        commit: CommitRow {
+                            repo_id: repository().repo_id,
+                            commit_id: compute_commit_id(&header),
+                            repo_seq: Some(sequence),
+                            author_id: metadata.author_id,
+                            committer_id: metadata.committer_id,
+                            message: metadata.message,
+                            occurred_at: metadata.occurred_at,
+                            created_at: now(),
+                            event_count: 0,
+                        },
+                        events: Vec::new(),
+                        checkpoint: digest(previous),
+                    },
+                    events_digest,
+                )
+            } else {
+                let request = upload(&initial, &records, MAX_PAGE_RECORDS)
+                    .request(initial.metadata)
+                    .unwrap();
+                let events_digest = validate_submit(&request).unwrap().events_digest;
+                (published(&request, &records), events_digest)
+            };
             commit.commit.repo_seq = Some(sequence);
             for event in &mut commit.events {
                 match event {
@@ -647,6 +683,24 @@ fn vector_history_page(
             .collect(),
         has_more,
     }
+}
+
+#[test]
+fn same_header_imported_noops_have_distinct_ids_and_checkpoints() {
+    let (vector, commits) = history_vector("imported_noops");
+    assert_eq!(commits[1].commit.message, commits[2].commit.message);
+    assert_ne!(commits[1].commit.commit_id, commits[2].commit.commit_id);
+    assert_ne!(commits[1].checkpoint, commits[2].checkpoint);
+    let mut state = HistoryVerifier::new(Cursor::genesis(repository(), false).unwrap()).unwrap();
+    let page = vector_history_page(
+        &vector["pages"][0],
+        &commits,
+        state.position().clone(),
+        false,
+    );
+    let end = state.push(&page).unwrap().unwrap();
+    assert_eq!(end.repo_seq, 4);
+    assert_eq!(end.checkpoint, commits[3].checkpoint);
 }
 
 #[test]

@@ -279,8 +279,10 @@ labels are admission rules.
 `set_content` on an event with exactly two segments replaces the item's content
 snapshot. On a longer event type, such as `EMAIL::ATTACHMENT::CREATE`, it adds its
 objects to closure and leaves the snapshot unchanged, because a subitem is not the
-item. A `FILE::CREATE`, and any two-segment event with `set_content` on a FILE, must
-hold exactly `bytes`; an empty map is invalid there. A FOLDER has no content.
+item. A FILE is created by a two-segment item event with exactly the `bytes`
+role, including when it uses an extension verb. Every later item event that
+replaces a FILE's content also holds exactly `bytes`. An item event on a FOLDER
+omits `set_content` at every event-type depth.
 
 #### Lifecycle
 
@@ -614,10 +616,14 @@ configuration whose `encrypted` value was changed.
 Sequences start at 1 and are consecutive: 1, 2, 3, and so on. Gaps are invalid.
 Leap-second timestamps are not representable by this framing. Author time is
 distinct from acceptance time.
-Vectors in `vectors/checkpoints.json` fix the genesis value and include an invalid
-sequence gap and valid fractional time. The chain binds publication order relative to a trusted checkpoint. It does not
-by itself authenticate authority or detect the removal of an unknown suffix.
-A checkpoint is not a regulatory retention seal.
+A trusted checkpoint verifies a candidate published prefix from genesis or
+from an earlier trusted checkpoint. It commits to the repository and generation,
+the ordered commit IDs, their positions and acceptance times. A self-consistent
+extension of a trusted prefix establishes continuity. Authority, freshness and
+detection of a withheld suffix or a fork require independent evidence. Object
+availability is checked separately. To verify structural state, verify and replay
+the corresponding history. Vectors in `vectors/checkpoints.json` fix the genesis
+value and include an invalid sequence gap and valid fractional time.
 
 Publication order must be causal: a commit is never published before a commit
 whose result it depends on. Publishing at acceptance gives that order. With a
@@ -669,7 +675,7 @@ There are three forms:
 The repository's `encrypted` setting and the role select the form, never the
 bytes: a PLAIN file can begin with any byte sequence, including a frame's magic.
 In an unencrypted repository, metadata is SALTED and a `set_content` role's name
-alone gives its form, whatever the item type:
+alone gives its form on both item and attached-ref events:
 
 | Role | Form |
 | --- | --- |
@@ -767,7 +773,8 @@ The plaintext is cut into segments of 65,536 bytes, except the last, which holds
 to 65,536; an empty plaintext is one empty last segment. Each segment is sealed
 with a 24-byte nonce made of the stored 19 bytes, the segment's index from zero as
 a `u32`, and one byte that is 1 for the last segment and 0 otherwise, and adds a
-16-byte tag. Every segment's associated data is the concatenation of:
+16-byte tag. This permits at most 2^32 segments. Every segment's associated
+data is the concatenation of:
 
 1. The 18 ASCII bytes `synck-encrypted-v1`.
 2. The scheme, as in the frame.
@@ -784,9 +791,10 @@ after the last segment verifies; the index and the last flag refuse reordered,
 dropped, truncated or extended segments.
 
 A verifier checks a frame from its header and total length alone. Let `n` be the
-ciphertext's length and `r` its remainder modulo 65,552. The frame is valid when
-`n` is at least 16, `r` is 0 or at least 17, and `r` is 16 only when `n` is 16. The
-plaintext is `n - 16 * ceil(n / 65,552)` bytes.
+ciphertext length. For `n = 16` the plaintext is empty. Otherwise, `n` must be
+greater than 16 and its remainder modulo 65,552 must be zero or at least 17.
+In both cases the segment count is `ceil(n / 65,552)` and must be at most 2^32.
+Subtract 16 bytes per segment from `n` to get the plaintext length.
 
 Key epoch 1 is the first repository key. Key epoch 0 means the object does not use
 a repository key: its item has a `sealed_key` role, whose bytes are a sealed key
@@ -818,8 +826,11 @@ stored bytes and their IDs.
 A metadata payload is a SALTED or, in an encrypted repository, ENCRYPTED object
 containing exactly one canonical JSON object, at most 1,048,576 application bytes.
 Scalars and arrays at the root, noncanonical JSON, duplicate keys and numbers
-outside the hashed JSON rule are rejected. A verifier cannot check the JSON of an
-encrypted payload without its key. A writer uses a fresh salt even for identical JSON.
+outside the hashed JSON rule are rejected. A verifier checks an encrypted
+payload's plaintext length from its frame and needs the key to check its JSON.
+At the limit, scheme 2 stores 1,048,877 bytes: 45 header bytes, 1,048,576
+plaintext bytes and sixteen 16-byte tags. A writer uses a fresh salt even for
+identical JSON.
 `vectors/metadata.json` fixes the JSON, stored bytes and digest independently.
 
 An event with exactly two segments carries item metadata; a longer event type,
@@ -865,8 +876,8 @@ whole frame for a SALTED or ENCRYPTED object, at most 2^63 - 1. The map
 contains at most 32 distinct roles. Each role matches `[a-z][a-z0-9_]{0,31}`. An
 absent field leaves the previous content snapshot unchanged, and an empty map
 clears it, under the [content rules](#content) of replay. Inline text is not event
-content. In JSON, as in the state digest, a role's entry is
-`{"id": "sha256:…", "size": n}` with exactly those keys.
+content. In JSON a role's entry is `{"id": "sha256:…", "size": n}` with
+exactly those keys. The [state digest](#state-digest) uses a decimal string for size.
 
 FILE content uses exactly `bytes`; CHAT message content uses `body`. EMAIL uses
 `source` and optionally `provider`; EMAIL attachments use `source`. Their metadata contains descriptors, never object references. Unknown
@@ -877,10 +888,10 @@ items and superseded revisions. It collects each `metadata_id` and every value
 in `set_content`. Neither current heads nor fields inside metadata establish
 closure. Resolving content into a read view cannot change the serialized event.
 
-A present object, stored or supplied with a proposal, has exactly the size every
-entry naming it declares. A mismatch is corruption, or an invalid proposal, as a
-digest mismatch is. A missing object is valid thin history: its entry still gives
-its size.
+All content entries naming the same object ID must declare the same size.
+Verify agreement before checking availability. A present object, stored or
+supplied with a proposal, must have that size. Report an absent object with
+consistent sizes as missing in thin history.
 
 Verification checks canonical history independently of the disposable checkout
 cache. It reports `objects`, `metadata`, `missing_objects`, and
@@ -1060,25 +1071,30 @@ A commit header is:
 The commit ID is SHA-256 of the header. `occurred_at` is the author's time, when
 the writer has one.
 
-Each event digest is SHA-256 of its envelope. `events_digest` is SHA-256 of the
-event digests concatenated in commit-event-index order. Item events precede
-attached-ref events, and indexes are contiguous from zero across both; an
-envelope's kind byte tells them apart.
+Each event digest is SHA-256 of its envelope. For a commit with events,
+`events_digest` is SHA-256 of the event digests concatenated in
+commit-event-index order. Item events precede attached-ref events, and indexes
+are contiguous from zero across both. An envelope's kind byte tells them apart.
 
-A writer never adds a commit with no events, which is an admission rule. A reader
-accepts one, because converting history can leave a commit whose position has to
-stay. Such a commit changes no state. With no events to tell it from another, its
-`events_digest` is SHA-256 of its `repo_seq` as a `u64`, so two of them never share
-a commit ID; eight bytes are never a run of 32-byte digests.
+The only empty commits are imported no-op positions in published history.
+They change no state. Their `events_digest` is SHA-256 of the original
+`repo_seq` as a big-endian `u64`. This distinguishes otherwise identical
+headers at different positions in one repository, subject to SHA-256 collision
+resistance. A history copy preserves the position. Ordinary writes and submits
+require at least one event.
 
-Repository ID, repository sequence, acceptance timestamp, operation ID, and the
-physical commit-row surrogate do not participate in commit identity. There is
-no parent-commit field. The publication checkpoint authenticates sequence and
-acceptance time separately. Changing author, committer, origin timestamp,
-message, or events changes the commit ID. Provenance of an import, when
-needed, goes in the message or in event metadata, never in the header. The independently
-calculated vectors in `vectors/commits.json` include item-only, reference-only,
-and mixed commits, distinct committer identity and nanosecond timestamps.
+A trusted commit ID verifies a candidate header and the exact ordered envelopes,
+including the author and committer strings the writer claimed. The ID itself
+does not prove authorship. A reader also needs the publication position to
+verify an empty commit from its header and events. For commits with events,
+identity is independent of repository and position. All commit IDs exclude
+acceptance time, the operation ID and the physical row key. Acceptance can
+therefore assign commit IDs before causal publication, which binds repository,
+order and acceptance time through [checkpoints](#publication-checkpoints).
+Replay against preceding state establishes validity, and closure checks establish
+object availability. Vectors in `vectors/commits.json` and
+`vectors/sync-history.json` include otherwise identical no-ops at distinct
+positions.
 
 ## SQLite schema version policy
 
@@ -1109,10 +1125,12 @@ part of any commit or checkpoint, and a reader does not need it.
 For each item created through that position, in ascending order of raw item ID
 bytes, form canonical JSON with exactly these fields, using null where a value is
 absent: `item_id`, `item_type`, `parent_folder_id`, `name`, `name_key`, `record_key`,
-`link_folder_id`, `content` (the current role map in its JSON form, `{}` when there is none),
-`head_seq`, `ref_head_seq`, `lifecycle_state` and `federation_stream_id`, which
-is present exactly for a FEDERATED item. The digest is SHA-256 over the 14 ASCII bytes
-`synck-state-v1` and a line feed, followed by each item's JSON and a line feed.
+`link_folder_id`, `content` (the current role map, `{}` when there is none),
+`head_seq`, `ref_head_seq`, `lifecycle_state` and `federation_stream_id`
+(null for a nonfederated item). Encode `head_seq`, `ref_head_seq` and every
+entry's `size` as decimal strings with no leading zeroes. The ref head is
+`"0"` before the first ref event. The digest is SHA-256 over the ASCII
+`synck-state-v2` and a line feed, followed by each item's JSON and a line feed.
 `vectors/records.json` gives the digest after every accepted commit.
 
 ## Ref sequence origin
