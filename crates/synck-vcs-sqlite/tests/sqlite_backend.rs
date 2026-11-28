@@ -2656,6 +2656,104 @@ async fn content_only_federated_commits_follow_the_item_rules() {
 }
 
 #[tokio::test]
+async fn federated_file_content_and_ref_share_one_commit() {
+    let (_dir, storage) = backend();
+    storage.init_schema().await.unwrap();
+    let repo_id = RepoId::new();
+    let repo = Repo::new(Storage::new(Arc::new(storage)), CoreConfig::default());
+    let stream = "version-delete";
+    let mut bind = content_event("FILE::FEDERATE", None);
+    bind.set_is_federated = Some(true);
+    bind.set_federation_stream_id = Some(stream.to_string());
+    repo.ingest(
+        repo_id.clone(),
+        federated(stream, 1, vec![create_event("file.txt"), bind]),
+    )
+    .await
+    .unwrap();
+    let file = repo
+        .get_item_by_federation_stream_id(repo_id.clone(), stream.into())
+        .await
+        .unwrap()
+        .unwrap()
+        .item_id;
+    let version = ItemId::new();
+    let metadata = |value| Some(synck_vcs::metadata::MetadataRef::new(value).unwrap());
+    let reference = |base_ref_seq, event_type: &str| RefEventProposal {
+        owner_item_id: file.clone(),
+        event_type: event_type.to_string(),
+        set_metadata: metadata(serde_json::json!({"version_id": version})),
+        set_content: None,
+        base_ref_seq,
+    };
+    repo.ingest_federated_item_refs(
+        repo_id.clone(),
+        stream,
+        commit(Vec::new()),
+        vec![reference(0, "FILE_VERSION::CREATE")],
+    )
+    .await
+    .unwrap();
+
+    let proposal = |base_seq| {
+        let mut event = content_event(
+            "FILE::SET_CONTENT",
+            Some(synck_vcs::content::EventContent::bytes(
+                synck_vcs::types::ObjectId::from_digest([8; 32]),
+                7,
+            )),
+        );
+        event.base_seq = Some(base_seq);
+        event.set_metadata = metadata(serde_json::json!({"retained": true}));
+        CommitProposal {
+            operation_id: Some("accepted-version-delete".into()),
+            ..commit(vec![event])
+        }
+    };
+    let apply = async |base_seq, base_ref_seq| {
+        repo.ingest_federated_item_refs(
+            repo_id.clone(),
+            stream,
+            proposal(base_seq),
+            vec![reference(base_ref_seq, "FILE_VERSION::TOMBSTONE")],
+        )
+        .await
+    };
+
+    assert!(matches!(
+        apply(1, 1).await,
+        Err(CoreError::BaseSeqMismatch { .. })
+    ));
+    assert!(matches!(
+        apply(2, 0).await,
+        Err(CoreError::RefBaseSeqMismatch { .. })
+    ));
+    let item = repo
+        .get_item(repo_id.clone(), file.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((item.head_seq, item.ref_head_seq), (2, 1));
+
+    let accepted = apply(2, 1).await.unwrap();
+    let replay = apply(2, 1).await.unwrap();
+    assert_eq!(replay.commit_id, accepted.commit_id);
+    assert_eq!(replay.event_item_seqs, vec![3]);
+    assert_eq!(replay.ref_event_seqs, vec![2]);
+    let rows = repo
+        .list_commit_events(repo_id, accepted.commit_id, 3)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rows.as_slice(),
+        [CommitEventRow::Item(item), CommitEventRow::Ref(reference)]
+            if item.item_id == file && reference.owner_item_id == file
+                && item.item_seq == 3 && reference.ref_seq == 2
+                && item.commit_event_idx == 0 && reference.commit_event_idx == 1
+    ));
+}
+
+#[tokio::test]
 async fn domain_commit_may_ref_an_item_it_creates() {
     let (_dir, storage) = backend();
     storage.init_schema().await.unwrap();
