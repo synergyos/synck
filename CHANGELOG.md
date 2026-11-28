@@ -3,6 +3,32 @@
 Format numbers are listed with each release that changes one. Before 1.0 a release
 reads only its own repository format; see [Format and compatibility](docs/formats.md).
 
+## Unreleased
+
+Repository format 8, Core SQLite schema 8, object scheme 2 and sync protocol 2.
+This release refuses 0.4.0 (format 7) repositories, and 0.4.0 refuses its
+repositories. The CLI has no conversion command; the `synck-convert` library
+converts an unencrypted format 7 history for a storage driver
+([rules](docs/format-7-conversion.md)). The history bundle format is gone:
+SQLite is the only container and protocol 2 the only transfer.
+
+### CLI
+
+- `synck repository import` also copies from a sync server:
+  `https://HOST/v2/repositories/REPO_ID`, with a read token in `SYNCK_TOKEN`.
+  The copy is verified against the server's history before it is published; an
+  encrypted repository is copied as stored, without keys.
+- Outlook `.msg` import reads identity and thread from MAPI properties and decodes
+  RTF bodies with each font's charset.
+
+### Sync protocol 2
+
+- A state read: a changes feed of every item's current state, so a client can
+  follow a repository without replaying its history, plus batched item
+  histories and a commit log.
+- Paged proposals with head and exact subtree guards; a stale base is a
+  conflict listing the items, never a merge.
+
 ## 0.4.0
 
 Repository format 7, commit format 6, object frame V1, history bundle format 5,

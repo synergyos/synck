@@ -144,8 +144,8 @@ operating guide that also works well for AI agents.
 
 ## Open a repository someone gave you
 
-A repository in the matching release format can be checked and read directly.
-SynckHub currently remains pinned to 0.1; its format-6 exports require that reader:
+A repository in the release's own format can be checked and read directly
+([format boundaries](docs/formats.md)):
 
 ```sh
 synck repository verify ./exported-repository
