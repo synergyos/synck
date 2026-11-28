@@ -1855,6 +1855,7 @@ dependencies = [
  "sha2",
  "synck-vcs",
  "thiserror",
+ "zstd",
 ]
 
 [[package]]
