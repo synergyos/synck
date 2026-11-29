@@ -4,7 +4,7 @@ mod agent_locks;
 mod archive;
 pub use agent_locks::{AgentLease, AgentLock};
 pub use clone::clone_repository;
-pub use remote::clone_remote;
+pub use remote::{clone_remote, clone_remote_on_demand};
 mod checkout;
 mod chunk_store;
 mod clone;

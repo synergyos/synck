@@ -92,7 +92,7 @@ impl Repository {
                 continue;
             }
             let old_bytes = old
-                .map(|(_, node)| self.read_object_bytes(&objects, node))
+                .map(|(path, node)| self.read_object_bytes(&objects, path, node))
                 .transpose()?;
             let new_bytes = new
                 .map(|node| self.read_working_bytes(&change.path, node))
@@ -124,10 +124,10 @@ impl Repository {
                 continue;
             }
             let old_bytes = old
-                .map(|(_, node)| self.read_object_bytes(&objects, node))
+                .map(|(path, node)| self.read_object_bytes(&objects, path, node))
                 .transpose()?;
             let new_bytes = new
-                .map(|node| self.read_object_bytes(&objects, node))
+                .map(|node| self.read_object_bytes(&objects, &change.path, node))
                 .transpose()?;
             if let Some(entry) = text_diff_entry(
                 old.map(|(path, _)| path.to_string()),
@@ -144,6 +144,7 @@ impl Repository {
     pub(crate) fn read_object_bytes(
         &self,
         objects: &BlobReader,
+        path: &str,
         node: &CommittedNode,
     ) -> Result<FileBytes> {
         let size = u64::try_from(node.size.ok_or_else(|| {
@@ -154,6 +155,7 @@ impl Repository {
             .blob_id
             .as_ref()
             .ok_or_else(|| LocalError::Integrity("historical FILE has no object".to_string()))?;
+        self.ensure_content([(blob_id, path)])?;
         if size > TEXT_DIFF_MAX_BYTES {
             objects.copy_blob(blob_id, size, &mut std::io::sink())?;
             return Ok(FileBytes::TooLarge);

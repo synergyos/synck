@@ -15,6 +15,7 @@ pub struct FsckReport {
     pub findings: Vec<String>,
     pub findings_omitted: usize,
     pub notices: Vec<String>,
+    pub remote_backed_objects: Vec<synck_vcs::types::ObjectId>,
 }
 
 impl FsckReport {
@@ -72,7 +73,10 @@ impl Findings {
 impl Repository {
     pub async fn fsck(&self) -> Result<FsckReport> {
         match self.verify_complete().await {
-            Ok(_) => Ok(FsckReport::default()),
+            Ok(report) => Ok(FsckReport {
+                remote_backed_objects: report.remote_backed_objects,
+                ..FsckReport::default()
+            }),
             Err(error) => Ok(FsckReport {
                 findings: vec![error.to_string()],
                 ..FsckReport::default()

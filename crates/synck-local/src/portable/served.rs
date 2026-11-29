@@ -88,7 +88,7 @@ impl ServedRepository {
         let metadata = root_dir
             .open_dir_nofollow(".synck")
             .at("open portable metadata", root.join(".synck"))?;
-        let config = read_config(&metadata, root)?;
+        let config = read_config(&metadata, root, false)?;
         if config.authority == Authority::Follower {
             return Err(invalid(
                 "a follower does not order its history; serve the repository it follows",
