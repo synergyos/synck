@@ -9,11 +9,13 @@
 //! `.synck/remote-token`; it never appears in a URL.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{Read, Write as _};
+use std::io::{ErrorKind, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use cap_fs_ext::DirExt as _;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
+use serde::{Deserialize, Serialize};
 use synck_sync::{
     Capabilities, CommitMetadata, Cursor, HistoryFragment, HistoryPage, HistoryPosition,
     HistoryRequest, HistoryVerifier, Lease, LeasePaths, LeaseRenewal, LeaseRequest, LeaseToken,
@@ -37,6 +39,8 @@ use crate::{AgentLease, AgentLock};
 
 /// In an HTTPS clone's `.synck`: the bearer token, mode 0600.
 pub(crate) const TOKEN_FILE: &str = "remote-token";
+/// Stays in place until the first working tree is materialized.
+pub(crate) const CLONE_INTENT_FILE: &str = "clone.json";
 const LOCK_TOKEN: &str = "synck-lock-token";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Acceptance waits for the served repository's lock.
@@ -926,14 +930,18 @@ impl RemoteHistory {
 }
 
 fn write_token(metadata: &Path, token: &str) -> Result<()> {
-    let path = metadata.join(TOKEN_FILE);
+    let path = metadata.join("tmp").join(TOKEN_FILE);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&path).at("create", &path)?;
     file.write_all(token.trim().as_bytes()).at("write", &path)?;
-    file.sync_all().at("sync", &path)
+    file.sync_all().at("sync", &path)?;
+    drop(file);
+    crate::repository::replace_file(&path, &metadata.join(TOKEN_FILE))
+        .at("publish server token", &path)?;
+    crate::repository::sync_directory(metadata)
 }
 
 /// The repository at `url` on its sync server, and what the server says of it.
@@ -1001,6 +1009,16 @@ pub async fn clone_remote_on_demand(
     clone_from_remote(url, token, destination, author, include, hold, true).await
 }
 
+#[derive(Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CloneOptions {
+    url: String,
+    author: String,
+    include: Vec<String>,
+    hold: bool,
+    on_demand: bool,
+}
+
 async fn clone_from_remote(
     url: &str,
     token: &str,
@@ -1010,92 +1028,137 @@ async fn clone_from_remote(
     hold: bool,
     on_demand: bool,
 ) -> Result<Repository> {
-    parse_url(url)?;
+    let (url, _) = parse_url(url)?;
     if author.trim().is_empty() {
         return Err(LocalError::Invalid("an HTTPS clone needs --author".into()));
     }
-    let include = crate::checkout::normalize_paths(include)?;
-    let (url, remote, capabilities) = connect(url, token)?;
+    let options = CloneOptions {
+        url,
+        author: author.into(),
+        include: crate::checkout::normalize_paths(include)?,
+        hold,
+        on_demand,
+    };
+    let nonempty = || {
+        LocalError::Invalid(format!(
+            "clone destination is not empty: {}",
+            destination.display()
+        ))
+    };
+    let metadata = destination.join(".synck");
+    let intent = metadata.join(CLONE_INTENT_FILE);
+    let resume = match std::fs::symlink_metadata(&metadata) {
+        Ok(entry) => {
+            if !entry.is_dir()
+                || crate::repository::is_link_or_reparse(&entry)
+                || !intent.try_exists().at("inspect clone intent", &intent)?
+            {
+                return Err(nonempty());
+            }
+            let lock = crate::repository::acquire_lock(&metadata, false)?;
+            let file = crate::repository::open_regular_file_nofollow(&intent)?;
+            let existing: CloneOptions = serde_json::from_reader(file)?;
+            if existing != options {
+                return Err(LocalError::Invalid(format!(
+                    "{} holds an unfinished clone with a different server URL or clone options",
+                    destination.display()
+                )));
+            }
+            let path = metadata.join("config.json");
+            let published = path.try_exists().at("inspect clone config", &path)?;
+            if !published {
+                for entry in std::fs::read_dir(destination).at("read", destination)? {
+                    if entry.at("read", destination)?.file_name() != ".synck" {
+                        return Err(nonempty());
+                    }
+                }
+            }
+            Some((lock, read_held(&metadata)?, published))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error).at("inspect clone metadata", &metadata),
+    };
+
+    let (_, remote, capabilities) = connect(&options.url, token)?;
     if capabilities.encrypted {
         return Err(LocalError::Invalid(
             "an encrypted repository has no working tree here, since this client holds no key; copy it with synck repository import".into(),
         ));
     }
-    crate::clone::create_empty_directory(destination)?;
+    if resume.is_none() {
+        crate::clone::create_empty_directory(destination)?;
+    }
     let destination = destination
         .canonicalize()
         .at("resolve clone destination", destination)?;
     let metadata = destination.join(".synck");
-    let result = make_clone(
-        &remote,
-        capabilities,
-        &url,
-        token,
-        &destination,
-        &metadata,
-        author,
-        include,
-        hold,
-        on_demand,
-    )
-    .await;
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&metadata);
-    }
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn make_clone(
-    remote: &Remote,
-    capabilities: Capabilities,
-    url: &str,
-    token: &str,
-    destination: &Path,
-    metadata: &Path,
-    author: &str,
-    include: Vec<String>,
-    hold: bool,
-    on_demand: bool,
-) -> Result<Repository> {
-    let repo_id = capabilities.latest.repository.repo_id.clone();
+    let identity = capabilities.latest.repository;
     let storage_mode = StorageMode::default();
-    std::fs::create_dir(metadata).at("create clone metadata", metadata)?;
-    for name in ["objects", "tmp"] {
-        std::fs::create_dir(metadata.join(name)).at("create clone metadata", metadata)?;
-    }
-    for name in ["lock", crate::repository::MONITOR_LOCK_FILE] {
-        let path = metadata.join(name);
-        std::fs::write(&path, b"").at("create", &path)?;
-    }
-    write_token(metadata, token)?;
-    let storage = empty_history(metadata.join("repository.sqlite3"), &repo_id).await?;
-    let chunks = (storage_mode == StorageMode::Chunked).then(|| {
-        ChunkStore::create(&metadata.join(OBJECT_STORE_FILE), &repo_id)
-            .map(|()| ChunkStore::new(metadata.join(OBJECT_STORE_FILE), &repo_id))
-    });
-    let store = Store {
-        root: destination,
-        storage: storage.clone(),
-        repo_id: &repo_id,
-        chunks: chunks.transpose()?,
+    let (lock, mut held, storage) = if let Some((lock, held, published)) = resume {
+        if held.remote.as_ref().map(|cursor| &cursor.repository) != Some(&identity) {
+            return Err(LocalError::Invalid(format!(
+                "{} holds an unfinished clone of a different server repository generation",
+                destination.display()
+            )));
+        }
+        crate::repository::validate_store_layout(&metadata)?;
+        crate::repository::cleanup_tmp(&metadata.join("tmp"))?;
+        write_token(&metadata, token)?;
+        if published {
+            return Repository::open_clone_checkout(destination, lock).await;
+        }
+        (
+            lock,
+            held,
+            SqliteStorage::new(metadata.join("repository.sqlite3")),
+        )
+    } else {
+        std::fs::create_dir(&metadata).at("create clone metadata", &metadata)?;
+        for name in ["lock", crate::repository::MONITOR_LOCK_FILE] {
+            let path = metadata.join(name);
+            std::fs::write(&path, b"").at("create", &path)?;
+        }
+        let lock = crate::repository::acquire_lock(&metadata, false)?;
+        for name in ["objects", "tmp"] {
+            let path = metadata.join(name);
+            std::fs::create_dir(&path).at("create", &path)?;
+        }
+        write_token(&metadata, token)?;
+        let storage = empty_history(metadata.join("repository.sqlite3"), &identity.repo_id).await?;
+        if storage_mode == StorageMode::Chunked {
+            ChunkStore::create(&metadata.join(OBJECT_STORE_FILE), &identity.repo_id)?;
+        }
+        let held = Held {
+            origin_seq: 0,
+            pushed_seq: 0,
+            on_demand,
+            remote: Some(Cursor::genesis(identity.clone(), false).map_err(integrity)?),
+        };
+        write_held(&metadata, &held)?;
+        // Publish the request before fetching any history or objects.
+        let path = metadata.join("tmp").join(CLONE_INTENT_FILE);
+        std::fs::write(&path, serde_json::to_vec(&options)?).at("write clone intent", &path)?;
+        crate::repository::sync_file(&path)?;
+        crate::repository::rename_noreplace(&path, &metadata.join(CLONE_INTENT_FILE))
+            .at("publish clone intent", &path)?;
+        crate::repository::sync_directory(&metadata)?;
+        crate::repository::sync_directory(&destination)?;
+        (lock, held, storage)
     };
-    let mut held = Held {
-        origin_seq: 0,
-        pushed_seq: 0,
-        on_demand,
-        remote: Some(
-            Cursor::genesis(capabilities.latest.repository.clone(), false).map_err(integrity)?,
-        ),
-    };
-    if store.fetch(remote, &mut held).await?.is_err() {
+    let store = Store::new(
+        &destination,
+        storage.clone(),
+        &identity.repo_id,
+        storage_mode,
+    );
+    if store.fetch(&remote, &mut held).await?.is_err() {
         return Err(integrity("the server's history does not replay"));
     }
-    let head = crate::repository::head_repo_seq(&storage, &repo_id)?;
+    let head = crate::repository::head_repo_seq(&storage, &identity.repo_id)?;
     held.pushed_seq = head;
-    write_held(metadata, &held)?;
+    write_held(&metadata, &held)?;
     let checkout = crate::checkout::Checkout {
-        paths: include,
+        paths: options.include,
         hidden_files: Default::default(),
         pending: Some(crate::checkout::Transition {
             previous_paths: None,
@@ -1105,12 +1168,12 @@ async fn make_clone(
     };
     let source = metadata.join(crate::checkout::CHECKOUT_SOURCE_FILE);
     std::fs::write(&source, b"[]").at("write", &source)?;
-    crate::checkout::write_checkout(metadata, &checkout)?;
+    crate::checkout::write_checkout(&metadata, &checkout)?;
     // The config goes last: before it, the directory opens as nothing.
     let config = Config::remote_clone(
-        url.to_string(),
-        repo_id,
-        author.to_string(),
+        options.url,
+        identity.repo_id,
+        options.author,
         checkout,
         storage_mode,
         hold,
@@ -1119,9 +1182,66 @@ async fn make_clone(
     std::fs::write(&path, serde_json::to_vec_pretty(&config)?).at("write", &path)?;
     crate::repository::sync_file(&path)?;
     crate::repository::replace_file(&path, &metadata.join("config.json"))
-        .at("publish clone config", metadata)?;
-    crate::repository::sync_directory(metadata)?;
-    Repository::discover(destination).await
+        .at("publish clone config", &metadata)?;
+    crate::repository::sync_directory(&metadata)?;
+    Repository::open_clone_checkout(destination, lock).await
+}
+
+/// A retry after publication can find files from the initial checkout.
+pub(crate) async fn validate_clone_worktree(repository: &Repository) -> Result<()> {
+    use crate::worktree::NodeKind;
+
+    let root = repository.root();
+    let mut pending = Vec::new();
+    for entry in root
+        .entries()
+        .at("read clone destination", repository.root_path())?
+    {
+        let name = entry
+            .at("read clone destination", repository.root_path())?
+            .file_name();
+        if name != ".synck" {
+            pending.push(PathBuf::from(name));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let expected: BTreeMap<_, _> = repository
+        .build_committed_tree(true)
+        .await?
+        .into_iter()
+        .map(|(path, node)| (crate::commands::display_to_path(&path), node.kind))
+        .collect();
+    while let Some(path) = pending.pop() {
+        let metadata = root
+            .symlink_metadata(&path)
+            .at("inspect clone checkout", &path)?;
+        let temporary = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(".synck-tmp-"))
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+        if !crate::repository::is_cap_link_or_reparse(&metadata) {
+            if metadata.is_dir() && expected.get(&path) == Some(&NodeKind::Folder) {
+                let directory = root
+                    .open_dir_nofollow(&path)
+                    .at("open clone checkout", &path)?;
+                for entry in directory.entries().at("read clone checkout", &path)? {
+                    pending.push(path.join(entry.at("read clone checkout", &path)?.file_name()));
+                }
+                continue;
+            }
+            if metadata.is_file() && (temporary || expected.get(&path) == Some(&NodeKind::File)) {
+                continue;
+            }
+        }
+        return Err(LocalError::Invalid(format!(
+            "clone destination contains an unrelated entry: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// A held commit as one proposal: pages of at most `MAX_PAGE_RECORDS`

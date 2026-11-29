@@ -437,6 +437,25 @@ fn object_file(repository: &Path, id: &synck_vcs::types::ObjectId) -> PathBuf {
 }
 
 #[tokio::test]
+async fn repository_verify_accepts_a_full_server_clone() {
+    let mut fixture = fixture().await;
+    let clone = fixture.clone("laptop", false);
+    fixture.stop();
+
+    let path = clone.to_str().unwrap();
+    let report = json(fixture.parent.path(), "", &["repository", "verify", path]);
+    assert_eq!(report, json(&clone, "", &["fsck"]));
+    assert_eq!(report["commits"], 2);
+    assert_eq!(report["missing_objects"], serde_json::json!([]));
+    assert_eq!(report["missing_metadata"], serde_json::json!([]));
+    assert!(report.get("remote_backed_objects").is_none());
+
+    let write = synck(fixture.parent.path(), "", &["repository", "finalize", path]);
+    assert!(!write.status.success());
+    assert!(String::from_utf8_lossy(&write.stderr).contains("use working-tree commands"));
+}
+
+#[tokio::test]
 async fn on_demand_clone_materializes_only_selected_content() {
     let fixture = fixture().await;
     let token = &fixture.writer;

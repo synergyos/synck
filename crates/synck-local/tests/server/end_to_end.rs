@@ -373,3 +373,101 @@ async fn a_pull_resumes_a_staged_commit_after_interruption() {
     assert!(!stage.exists());
     ok(&clone, &fixture.writer, &["fsck"]);
 }
+
+#[tokio::test]
+async fn https_clone_resumes_staged_history_and_objects() {
+    let mut fixture = fixture().await;
+    let address = fixture.address();
+    let proxy = Proxy::start(address);
+    let direct_url = fixture.url.clone();
+    fixture.url = direct_url.replace(&address.to_string(), &proxy.address.to_string());
+    let count = 2 * synck_sync::MAX_PAGE_RECORDS + 1;
+    super::copies::append_folder_chain(&fixture.origin, count).await;
+    let root = fixture.parent.path();
+    let destination = root.join("laptop");
+    let arguments = [
+        "clone",
+        &fixture.url,
+        destination.to_str().unwrap(),
+        "--author",
+        "laptop",
+        "--include",
+        "brief.txt",
+    ];
+
+    proxy.arm(b"/history HTTP/1.1", 1);
+    let clone = spawn(root, &fixture.writer, &arguments);
+    proxy.wait_swallowed();
+    kill(clone);
+
+    let metadata = destination.join(".synck");
+    let stage = metadata.join("remote-history.sqlite3");
+    let intent = metadata.join("clone.json");
+    let request = std::fs::read(&intent).unwrap();
+    let fragments: i64 = rusqlite::Connection::open(&stage)
+        .unwrap()
+        .query_row("SELECT count(*) FROM fragments", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(fragments, 1);
+    assert!(!metadata.join("config.json").exists());
+    let brief = synck_vcs::object::plain_id(b"first draft\n");
+    let object = metadata.join("objects").join(&brief.as_str()[7..]);
+    assert_eq!(read(&object), "first draft\n");
+
+    // An interrupted object response can leave its unpublished file here.
+    let partial = metadata.join("tmp/download-interrupted.tmp");
+    std::fs::write(&partial, b"partial object").unwrap();
+    let mut wrong_url = arguments;
+    wrong_url[1] = &direct_url;
+    let mut wrong_include = arguments;
+    wrong_include[6] = "excluded.txt";
+    let mut wrong_mode = arguments.to_vec();
+    wrong_mode.push("--on-demand");
+    for wrong in [wrong_url.as_slice(), &wrong_include, &wrong_mode] {
+        let refused = synck(root, &fixture.writer, wrong);
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr)
+                .contains("different server URL or clone options")
+        );
+    }
+    let unrelated = destination.join("notes.txt");
+    std::fs::write(&unrelated, b"keep this").unwrap();
+    let refused = synck(root, &fixture.writer, &arguments);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("destination is not empty"));
+    assert_eq!(read(&unrelated), "keep this");
+    std::fs::remove_file(&unrelated).unwrap();
+    assert!(partial.exists());
+
+    let requests = proxy.history_requests.load(Ordering::SeqCst);
+    ok(root, &fixture.writer, &arguments);
+    assert_eq!(proxy.history_requests.load(Ordering::SeqCst) - requests, 2);
+    assert_eq!(read(destination.join("brief.txt")), "first draft\n");
+    assert!(!partial.exists());
+    assert!(!stage.exists());
+    assert!(!intent.exists());
+    ok(&destination, &fixture.writer, &["fsck"]);
+
+    // Simulate a kill after the first files were published and before the
+    // checkout transition and clone intent were cleared.
+    let checkout = metadata.join("checkout.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&checkout).unwrap()).unwrap();
+    state["pending"] = serde_json::json!({"previous_paths": null});
+    std::fs::write(&checkout, serde_json::to_vec(&state).unwrap()).unwrap();
+    std::fs::write(metadata.join("checkout-source.json"), b"[]").unwrap();
+    std::fs::write(&intent, request).unwrap();
+    std::fs::write(&unrelated, b"keep this").unwrap();
+
+    let refused = synck(root, &fixture.writer, &arguments);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("unrelated entry: notes.txt"));
+    assert_eq!(read(&unrelated), "keep this");
+    std::fs::remove_file(unrelated).unwrap();
+    ok(root, &fixture.writer, &arguments);
+    assert!(!intent.exists());
+
+    let refused = synck(root, &fixture.writer, &arguments);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("destination is not empty"));
+}

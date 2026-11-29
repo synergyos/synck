@@ -280,6 +280,11 @@ synck commit -m "Revise the brief"   # sent to the server at once
 synck pull                           # take in everyone else's commits
 ```
 
+If the transfer is interrupted, repeat the same clone command in the same
+destination. The clone keeps verified history pages and complete objects.
+The object that was downloading starts again from the beginning.
+The server URL, repository generation, author and checkout options must match.
+
 Add `--on-demand` to verify and retain the same history and metadata while
 fetching file content for the checkout. Combine it with `--include PATH` to
 materialize only selected files or subtrees. Pulls fetch content as needed
@@ -287,8 +292,9 @@ for the working tree. Commands such as `restore`, `diff` and `export-tree`
 fetch older content when they need it and cache the verified bytes in
 `.synck`. If the server is unavailable, operations that need uncached content
 fail with the affected path or revision. Cached content can be read offline.
-`repository verify` and `fsck` report uncached content from the origin in
-`remote_backed_objects`. An archive requires every referenced object locally.
+`repository verify DIR` and `fsck` work with full and on-demand clones.
+For an on-demand clone they report uncached content in `remote_backed_objects`.
+An archive requires every referenced object locally.
 To obtain a complete copy directly from the server, use
 [`synck repository import URL DIRECTORY`](portable-repository.md#copies-from-a-sync-server).
 
