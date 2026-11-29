@@ -133,6 +133,10 @@ pub(crate) async fn install(
         Err(synck_vcs::errors::CoreError::CycleDetected { item_id, .. }) if editable => {
             return Ok(Err(vec![item_id]));
         }
+        // A held commit trashed the folder an incoming commit places an item in.
+        Err(synck_vcs::errors::CoreError::ParentNotLive { parent_item_id, .. }) if editable => {
+            return Ok(Err(vec![parent_item_id]));
+        }
         result => result?,
     }
 

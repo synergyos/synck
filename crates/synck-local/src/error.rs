@@ -78,7 +78,7 @@ pub enum LocalError {
     #[error("changed here and in the repository since this working tree was last updated: {}; run synck pull to merge them", .paths.join(", "))]
     ChangedOnBothSides { paths: Vec<String> },
     /// Changes on both sides that pull cannot merge: anything but content.
-    #[error("changed here and in the repository in ways pull cannot merge (moved, renamed, deleted, or a file against a folder): {}; make the repository's change here too, or synck restore them, then pull", .paths.join(", "))]
+    #[error("changed here and in the repository in ways pull cannot merge (moved, renamed, deleted, or a file against a folder): {}; make the repository's change here too (recreate a folder deleted here), or synck restore them, then pull", .paths.join(", "))]
     CannotMerge { paths: Vec<String> },
     /// Held commits block incoming history.
     #[error("held commits block incoming history{}; synck pull puts their changes back in the working files and merges them", held_paths(.paths))]

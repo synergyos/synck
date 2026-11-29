@@ -761,6 +761,40 @@ async fn pull_withdraws_the_held_move_that_would_create_a_cycle() {
     assert!(!clone.join("b").exists());
 }
 
+#[tokio::test]
+async fn pull_withdraws_the_held_folder_trash_an_incoming_file_needs() {
+    let fixture = fixture().await;
+    std::fs::create_dir(fixture.origin.join("projects")).unwrap();
+    std::fs::write(fixture.origin.join("projects/plan.txt"), "plan\n").unwrap();
+    ok(&fixture.origin, "", &["commit", "-m", "Add projects"]);
+    let clone = fixture.clone("laptop", true);
+    std::fs::remove_dir_all(clone.join("projects")).unwrap();
+    let held = json(&clone, &fixture.writer, &["commit", "-m", "Delete projects"])["commit_id"]
+        .clone();
+    std::fs::write(fixture.origin.join("projects/new.txt"), "new\n").unwrap();
+    ok(&fixture.origin, "", &["commit", "-m", "Add new.txt"]);
+
+    // Replaying the incoming file under the held trash must withdraw the
+    // trash, not stop every pull with a core error.
+    let pull = synck(&clone, &fixture.writer, &["--json", "pull"]);
+    assert!(!pull.status.success());
+    let error: Value = serde_json::from_slice(&pull.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "CONFLICT", "{error}");
+    assert_eq!(
+        json(&clone, &fixture.writer, &["withdrawn"])["withdrawn"][0]["commit_id"],
+        held
+    );
+    // Recreating the folder lets the file in; the local deletion of plan.txt stays.
+    std::fs::create_dir(clone.join("projects")).unwrap();
+    ok(&clone, &fixture.writer, &["pull"]);
+    assert_eq!(
+        std::fs::read_to_string(clone.join("projects/new.txt")).unwrap(),
+        "new\n"
+    );
+    assert!(!clone.join("projects/plan.txt").exists());
+    ok(&clone, &fixture.writer, &["log"]);
+}
+
 /// Intercept the write side of a push after cloning and holding a change.
 async fn push_fixture(layer: impl FnOnce(axum::Router) -> axum::Router) -> Fixture {
     let mut fixture = fixture().await;
