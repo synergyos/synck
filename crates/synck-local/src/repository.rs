@@ -282,6 +282,7 @@ pub struct Repository {
     store_path: PathBuf,
     root: Dir,
     config: Config,
+    pub(crate) on_demand: bool,
     _lock: Arc<RepositoryLock>,
     /// A clone holds its origin's lock for the whole command, as the origin's
     /// own commands do, so history has one writer at a time.
@@ -378,6 +379,8 @@ impl Repository {
         } else {
             &store_path
         };
+        let on_demand =
+            config.remote.is_some() && crate::commands::read_held(&metadata_path)?.on_demand;
         let storage = SqliteStorage::new(history_path.join("repository.sqlite3"));
         let local = crate::local_database::LocalDatabase::new(
             storage.clone(),
@@ -416,6 +419,7 @@ impl Repository {
             store_path,
             root,
             config,
+            on_demand,
             _lock: lock,
             origin_lock,
             storage,
@@ -490,6 +494,7 @@ impl Repository {
             Arc::clone(self.origin_lock.as_ref().unwrap_or(&self._lock)),
             &self.config,
             &self.agent_lock_tokens,
+            self.on_demand,
         )
     }
 
@@ -519,6 +524,7 @@ impl Repository {
             metadata_path,
             root,
             config,
+            on_demand: false,
             _lock: lock,
             origin_lock: None,
             storage,

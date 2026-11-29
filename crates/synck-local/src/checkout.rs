@@ -302,6 +302,10 @@ impl Repository {
                 )));
             }
         }
+        // Keep a failed download from publishing a selection that cannot finish offline.
+        self.ensure_content(desired.iter().filter_map(|(path, node)| {
+            (!source.contains_key(path)).then_some((node.blob_id.as_ref()?, path.as_str()))
+        }))?;
         source.retain(|p, _| selected(&previous, p) || selected(&paths, p));
         let source = worktree_restore_manifest(&source, &HashMap::new())?;
         let old_config = self.config().clone();
