@@ -169,6 +169,11 @@ pub(crate) fn named_version_entry(value: &NamedVersionEntry) -> Value {
 
 pub(crate) fn error(value: &LocalError) -> Value {
     let kind = match value {
+        LocalError::OnDemandContent { source, .. } => {
+            let mut error = error(source);
+            error["error"]["message"] = json!(value.to_string());
+            return error;
+        }
         LocalError::Busy => "BUSY",
         LocalError::Unreachable(_) => "UNREACHABLE",
         LocalError::Server { .. } => "SERVER",

@@ -280,6 +280,18 @@ synck commit -m "Revise the brief"   # sent to the server at once
 synck pull                           # take in everyone else's commits
 ```
 
+Add `--on-demand` to verify and retain the same history and metadata while
+fetching file content for the checkout. Combine it with `--include PATH` to
+materialize only selected files or subtrees. Pulls fetch content as needed
+for the working tree. Commands such as `restore`, `diff` and `export-tree`
+fetch older content when they need it and cache the verified bytes in
+`.synck`. If the server is unavailable, operations that need uncached content
+fail with the affected path or revision. Cached content can be read offline.
+`repository verify` and `fsck` report uncached content from the origin in
+`remote_backed_objects`. An archive requires every referenced object locally.
+To obtain a complete copy directly from the server, use
+[`synck repository import URL DIRECTORY`](portable-repository.md#copies-from-a-sync-server).
+
 - `commit`, `revert`, `mv`, `recover`, `duplicate`, `adopt` and `version` take
   in the server's newer commits first, then send theirs. When the server cannot
   be reached the commit stays here, held, and the command says so; `status`

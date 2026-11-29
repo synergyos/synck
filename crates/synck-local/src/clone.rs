@@ -95,6 +95,7 @@ pub async fn clone_repository(
                 origin_seq: head,
                 pushed_seq: head,
                 remote: None,
+                on_demand: false,
             },
         )?;
     }

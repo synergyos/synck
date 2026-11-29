@@ -407,3 +407,265 @@ async fn editable_clone_and_pull_preserve_imported_noop_positions() {
         "held change"
     );
 }
+
+fn on_demand_clone(fixture: &Fixture, name: &str, selection: &str) -> PathBuf {
+    let destination = fixture.parent.path().join(name);
+    ok(
+        fixture.parent.path(),
+        &fixture.writer,
+        &[
+            "clone",
+            &fixture.url,
+            destination.to_str().unwrap(),
+            "--author",
+            name,
+            "--on-demand",
+            "--include",
+            selection,
+            "--hold",
+        ],
+    );
+    destination
+}
+
+fn object_id(bytes: &str) -> synck_vcs::types::ObjectId {
+    synck_vcs::object::plain_id(bytes.as_bytes())
+}
+
+fn object_file(repository: &Path, id: &synck_vcs::types::ObjectId) -> PathBuf {
+    repository.join(".synck/objects").join(&id.as_str()[7..])
+}
+
+#[tokio::test]
+async fn on_demand_clone_materializes_only_selected_content() {
+    let fixture = fixture().await;
+    let token = &fixture.writer;
+    std::fs::create_dir(fixture.origin.join("empty")).unwrap();
+    std::fs::write(fixture.origin.join("brief.txt"), "second draft\n").unwrap();
+    std::fs::write(fixture.origin.join("excluded.txt"), "outside selection\n").unwrap();
+    ok(&fixture.origin, "", &["commit", "-m", "Revise checkout"]);
+
+    let empty = on_demand_clone(&fixture, "empty-checkout", "empty");
+    assert!(empty.join("empty").is_dir());
+    assert_eq!(
+        std::fs::read_dir(empty.join(".synck/objects"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let brief = on_demand_clone(&fixture, "brief-checkout", "brief.txt");
+    assert_eq!(
+        std::fs::read_to_string(brief.join("brief.txt")).unwrap(),
+        "second draft\n"
+    );
+    assert!(!brief.join("excluded.txt").exists());
+    assert_eq!(
+        std::fs::read_dir(brief.join(".synck/objects"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert!(object_file(&brief, &object_id("second draft\n")).is_file());
+
+    for (directory, remote_count) in [(&empty, 4), (&brief, 3)] {
+        let verify = json(directory, token, &["repository", "verify"]);
+        let fsck = json(directory, token, &["fsck"]);
+        assert_eq!(verify["commits"], 3);
+        assert_eq!(fsck["state_digest"], verify["state_digest"]);
+        assert_eq!(verify["missing_objects"], serde_json::json!([]));
+        assert_eq!(verify["missing_metadata"], serde_json::json!([]));
+        assert_eq!(
+            verify["remote_backed_objects"].as_array().unwrap().len(),
+            remote_count
+        );
+        assert_eq!(
+            verify["remote_backed_objects"],
+            fsck["remote_backed_objects"]
+        );
+    }
+    let archive = fixture.parent.path().join("archive");
+    for command in [vec!["archive"], vec!["repository", "archive"]] {
+        let mut arguments = command;
+        arguments.push(archive.to_str().unwrap());
+        let refused = synck(&brief, token, &arguments);
+        assert!(!refused.status.success());
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            error.contains("on-demand clone") && error.contains("complete archive"),
+            "{error}"
+        );
+        assert!(!archive.exists());
+    }
+}
+
+#[tokio::test]
+async fn on_demand_clone_fetches_historical_content_and_preserves_files_offline() {
+    let mut fixture = fixture().await;
+    std::fs::write(fixture.origin.join("brief.txt"), "second draft\n").unwrap();
+    ok(&fixture.origin, "", &["commit", "-m", "Revise the brief"]);
+    let laptop = on_demand_clone(&fixture, "laptop", "brief.txt");
+    let first = object_id("first draft\n");
+    let token_file = laptop.join(".synck/remote-token");
+    std::fs::write(&token_file, "invalid token").unwrap();
+    let refused = synck(
+        &laptop,
+        &fixture.writer,
+        &["--json", "restore", "brief.txt", "--item-seq", "1"],
+    );
+    std::fs::write(token_file, &fixture.writer).unwrap();
+    assert!(!refused.status.success());
+    let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "SERVER");
+    assert_eq!(error["error"]["status"], "UNAUTHENTICATED");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("brief.txt")
+    );
+    let address = fixture.address();
+    fixture.stop();
+
+    let token = &fixture.writer;
+    assert!(!object_file(&laptop, &first).exists());
+    let restored = synck(
+        &laptop,
+        token,
+        &["--json", "restore", "brief.txt", "--item-seq", "1"],
+    );
+    assert!(!restored.status.success());
+    let error: Value = serde_json::from_slice(&restored.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "UNREACHABLE");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("brief.txt") && message.contains("on-demand clone"),
+        "{message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(laptop.join("brief.txt")).unwrap(),
+        "second draft\n"
+    );
+    let exported = fixture.parent.path().join("exported");
+    let output = synck(
+        &laptop,
+        token,
+        &["export-tree", "HEAD~1", exported.to_str().unwrap()],
+    );
+    assert!(!output.status.success());
+    assert!(!exported.exists());
+    let remote = json(&laptop, token, &["repository", "verify"]);
+    assert!(
+        remote["remote_backed_objects"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(first))
+    );
+
+    fixture.restart(address);
+    let token = &fixture.writer;
+    let diff = ok(&laptop, token, &["diff", "HEAD~1", "HEAD"]);
+    assert!(
+        diff.contains("-first draft") && diff.contains("+second draft"),
+        "{diff}"
+    );
+    assert!(object_file(&laptop, &first).is_file());
+    ok(
+        &laptop,
+        token,
+        &["export-tree", "HEAD~1", exported.to_str().unwrap()],
+    );
+    assert_eq!(
+        std::fs::read_to_string(exported.join("brief.txt")).unwrap(),
+        "first draft\n"
+    );
+
+    fixture.stop();
+    let token = &fixture.writer;
+    ok(&laptop, token, &["restore", "brief.txt", "--item-seq", "1"]);
+    assert_eq!(
+        std::fs::read_to_string(laptop.join("brief.txt")).unwrap(),
+        "first draft\n"
+    );
+    let archive = fixture.parent.path().join("hydrated-archive");
+    ok(&laptop, token, &["archive", archive.to_str().unwrap()]);
+    assert_eq!(
+        json(&archive, "", &["repository", "verify"])["missing_objects"],
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
+async fn on_demand_clone_pulls_pushes_and_reads_typed_content() {
+    let fixture = fixture().await;
+    let token = &fixture.writer;
+    let laptop = on_demand_clone(&fixture, "laptop", "brief.txt");
+    std::fs::write(fixture.origin.join("brief.txt"), "second draft\n").unwrap();
+    std::fs::write(fixture.origin.join("excluded.txt"), "outside selection\n").unwrap();
+    ok(&fixture.origin, "", &["commit", "-m", "Edit files"]);
+    let chat = json(&fixture.origin, "", &["repository", "create-chat", "Notes"]);
+    let chat = chat["item_id"].as_str().unwrap();
+    let body = fixture.parent.path().join("body");
+    std::fs::write(&body, "A deferred message").unwrap();
+    ok(
+        &fixture.origin,
+        "",
+        &["repository", "append-chat", chat, body.to_str().unwrap()],
+    );
+
+    // The mode survives changing how objects are stored.
+    ok(&laptop, token, &["storage", "optimize"]);
+    ok(&laptop, token, &["pull"]);
+    assert_eq!(
+        std::fs::read_to_string(laptop.join("brief.txt")).unwrap(),
+        "second draft\n"
+    );
+    assert!(!laptop.join("excluded.txt").exists());
+    let before = json(&laptop, token, &["fsck"]);
+    assert_eq!(before["remote_backed_objects"].as_array().unwrap().len(), 3);
+    assert!(before["metadata"].as_u64().unwrap() > 0);
+    assert_eq!(before["missing_metadata"], serde_json::json!([]));
+    let item = ok(&laptop, token, &["item", "show", chat]);
+    assert!(item.contains("A deferred message"), "{item}");
+    let unselected_ignore =
+        synck_vcs::object::plain_id(&std::fs::read(fixture.origin.join(".synckignore")).unwrap());
+    let mut remote = [object_id("outside selection\n"), unselected_ignore.clone()];
+    remote.sort();
+    assert_eq!(
+        json(&laptop, token, &["fsck"])["remote_backed_objects"],
+        serde_json::json!(remote)
+    );
+
+    std::fs::write(laptop.join("brief.txt"), "laptop draft\n").unwrap();
+    ok(&laptop, token, &["commit", "-m", "Edit the brief"]);
+    ok(&laptop, token, &["push"]);
+    ok(&fixture.origin, "", &["pull"]);
+    assert_eq!(
+        std::fs::read_to_string(fixture.origin.join("brief.txt")).unwrap(),
+        "laptop draft\n"
+    );
+    ok(&laptop, token, &["gc"]);
+    assert_eq!(
+        json(&laptop, token, &["repository", "verify"])["remote_backed_objects"],
+        serde_json::json!(remote)
+    );
+
+    ok(
+        &laptop,
+        token,
+        &[
+            "pull",
+            "--include",
+            "brief.txt",
+            "--include",
+            "excluded.txt",
+        ],
+    );
+    assert_eq!(
+        std::fs::read_to_string(laptop.join("excluded.txt")).unwrap(),
+        "outside selection\n"
+    );
+    assert_eq!(
+        json(&laptop, token, &["fsck"])["remote_backed_objects"],
+        serde_json::json!([unselected_ignore])
+    );
+}

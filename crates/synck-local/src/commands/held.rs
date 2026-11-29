@@ -42,6 +42,9 @@ pub(crate) struct Held {
     /// An HTTPS clone's verified position in the server's history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) remote: Option<synck_sync::Cursor>,
+    /// Keep the server's content on demand instead of downloading it with history.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) on_demand: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -78,8 +81,8 @@ pub struct PushOutcome {
 
 pub(crate) fn read_held(metadata: &Path) -> Result<Held> {
     let path = metadata.join(HELD_FILE);
-    let bytes = std::fs::read(&path).at("read", &path)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    let file = crate::repository::open_regular_file_nofollow(&path)?;
+    Ok(serde_json::from_reader(file)?)
 }
 
 pub(crate) fn write_held(metadata: &Path, held: &Held) -> Result<()> {

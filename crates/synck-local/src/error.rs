@@ -44,6 +44,12 @@ pub enum LocalError {
     /// The sync server answered with a protocol refusal.
     #[error("the sync server refused the request: {status}")]
     Server { status: String },
+    #[error("on-demand clone could not fetch content for {paths}: {source}")]
+    OnDemandContent {
+        paths: String,
+        #[source]
+        source: Box<LocalError>,
+    },
     #[error("{0}")]
     Invalid(String),
     /// The checkout has names the portable rules refuse; repairing them

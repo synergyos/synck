@@ -377,6 +377,11 @@ impl Repository {
             });
         }
         let items = plan.items;
+        self.ensure_content(
+            plan.merges
+                .iter()
+                .filter_map(|path| Some((head[path].blob_id.as_ref()?, path.as_str()))),
+        )?;
         reject_ignored_restore_descendants(self.root(), &head, &items, &working)?;
         self.validate_inverse_objects(&items)?;
         self.validate_inverse_destinations(&items)?;
@@ -490,13 +495,13 @@ impl Repository {
         {
             let objects = self.blob_reader()?;
             let base_text = match base {
-                Some(node) => text(self.read_object_bytes(&objects, node)?),
+                Some(node) => text(self.read_object_bytes(&objects, path, node)?),
                 None => Some(String::new()),
             };
             if let (Some(base), Some(mine), Some(theirs)) = (
                 base_text,
                 text(self.read_working_bytes(path, mine)?),
-                text(self.read_object_bytes(&objects, theirs)?),
+                text(self.read_object_bytes(&objects, path, theirs)?),
             ) {
                 let mut options = diffy::MergeOptions::new();
                 options.set_conflict_style(diffy::ConflictStyle::Merge);
