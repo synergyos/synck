@@ -3,7 +3,7 @@
 Format numbers are listed with each release that changes one. Before 1.0 a release
 reads only its own repository format; see [Format and compatibility](docs/formats.md).
 
-## Unreleased
+## 0.5.0
 
 Repository format 8, Core SQLite schema 8, object scheme 2 and sync protocol 2.
 This release refuses 0.4.0 (format 7) repositories, and 0.4.0 refuses its
@@ -30,6 +30,13 @@ SQLite is the only container and protocol 2 the only transfer.
   histories and a commit log.
 - Paged proposals with head and exact subtree guards; a stale base is a
   conflict listing the items, never a merge.
+
+### Libraries
+
+- A federated FILE content change and its ref changes apply in one commit,
+  under both sequence guards; an exact retry resolves to the first result.
+- `synck-convert` saves its conversion state compressed (zstd), so very large
+  histories can resume.
 
 ## 0.4.0
 
