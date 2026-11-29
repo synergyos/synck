@@ -140,3 +140,9 @@ fn held_paths(paths: &[String]) -> String {
         format!(" for {}", paths.join(", "))
     }
 }
+
+impl From<synck_vcs::errors::StorageError> for LocalError {
+    fn from(error: synck_vcs::errors::StorageError) -> Self {
+        Self::Core(error.into())
+    }
+}

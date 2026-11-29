@@ -1303,18 +1303,28 @@ impl Repository {
                     .ok_or_else(|| {
                         LocalError::Integrity("commit event count is invalid".to_string())
                     })?;
-                let events = self
-                    .repo
-                    .list_commit_events(
-                        self.config.repo_id.clone(),
-                        commit.commit_id.clone(),
-                        event_limit,
-                    )
-                    .await?;
-                if !events.is_empty() {
-                    self.apply_pending_projection_commit(&transaction, &events)
-                        .await?;
-                }
+                self.storage.visit_commit_events(
+                    &self.config.repo_id,
+                    &commit.commit_id,
+                    0,
+                    event_limit,
+                    false,
+                    |row| {
+                        if let CommitEventRow::Item(event) = &row
+                            && synck_file_folder::is_file_content_event(&event.event_type)
+                        {
+                            let proposal = event.proposal()?;
+                            let (blob_id, size) = crate::event_profile::parse_content(&proposal)
+                                .map_err(LocalError::Integrity)?;
+                            transaction.prepare_cached(
+                                "INSERT INTO local_file_heads(item_id,item_seq,blob_id,size_bytes)
+                                 VALUES(?1,?2,?3,?4) ON CONFLICT(item_id) DO UPDATE SET
+                                 item_seq=excluded.item_seq, blob_id=excluded.blob_id, size_bytes=excluded.size_bytes"
+                            )?.execute(params![event.item_id.as_str(), event.item_seq, blob_id.as_str(), size])?;
+                        }
+                        Ok::<_, LocalError>(true)
+                    },
+                )?;
                 last_repo_seq = repo_seq;
                 next_repo_seq = repo_seq.checked_add(1).ok_or_else(|| {
                     LocalError::Integrity("repository sequence overflow".to_string())
@@ -1330,27 +1340,6 @@ impl Repository {
             params![last_repo_seq],
         )?;
         transaction.commit()?;
-        Ok(())
-    }
-
-    async fn apply_pending_projection_commit(
-        &self,
-        transaction: &rusqlite::Transaction<'_>,
-        events: &[CommitEventRow],
-    ) -> Result<()> {
-        for event in events {
-            let CommitEventRow::Item(event) = event else {
-                continue;
-            };
-            if !synck_file_folder::is_file_content_event(&event.event_type) {
-                continue;
-            }
-            let proposal: synck_vcs::types::EventProposal = event.proposal()?;
-            let (blob_id, size) =
-                crate::event_profile::parse_content(&proposal).map_err(LocalError::Integrity)?;
-            transaction.execute("INSERT INTO local_file_heads(item_id,item_seq,blob_id,size_bytes) VALUES(?1,?2,?3,?4) ON CONFLICT(item_id) DO UPDATE SET item_seq=excluded.item_seq,blob_id=excluded.blob_id,size_bytes=excluded.size_bytes",
-                params![event.item_id.as_str(),event.item_seq,blob_id.as_str(),size])?;
-        }
         Ok(())
     }
 }

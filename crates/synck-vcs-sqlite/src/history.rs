@@ -160,19 +160,27 @@ impl SqliteStorage {
             }
             bytes_left -= header_size;
             let want = (total - skip).min(events_left);
-            let rows =
-                self.list_commit_events_from(repo_id, &header.commit.commit_id, skip, want)?;
-            if rows.len() != want {
-                return Err(other("published commit is missing events"));
-            }
             let mut events = Vec::with_capacity(want);
-            for row in rows {
-                let event_size = event_len(&row);
-                if event_size > bytes_left {
-                    break;
-                }
-                bytes_left -= event_size;
-                events.push(row);
+            let mut byte_limit = false;
+            self.visit_commit_events(
+                repo_id,
+                &header.commit.commit_id,
+                skip,
+                want,
+                false,
+                |row| {
+                    let event_size = event_len(&row);
+                    if event_size > bytes_left {
+                        byte_limit = true;
+                        return Ok::<_, StorageError>(false);
+                    }
+                    bytes_left -= event_size;
+                    events.push(row);
+                    Ok(true)
+                },
+            )?;
+            if !byte_limit && events.len() != want {
+                return Err(other("published commit is missing events"));
             }
             let taken = events.len();
             if taken == 0 && want > 0 {

@@ -60,7 +60,9 @@ protocol 2. The copy keeps the server's history exactly as published: its
 generation, positions, acceptance times, checkpoints and envelopes, so its head
 checkpoint is the server's. It verifies every history page and replays every
 commit, downloads every object history names and runs `repository verify`
-before it publishes the directory. An encrypted repository is copied the same
+before it publishes the directory. After an interruption, run the same import
+again to resume the private copy. Verified pages of an unfinished commit stay
+on disk until that commit can install atomically. An encrypted repository is copied the same
 way: names are tags, metadata and content stay ciphertext, and frames verify
 without a key. Keys are the product profile's and are never copied, so this
 CLI can verify the copy and list its history but not read its content. A server

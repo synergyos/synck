@@ -353,7 +353,12 @@ pub(super) async fn check_final_state<T: StorageTxn + ?Sized>(
             || ev.set_tombstoned.is_some()
             || ev.set_in_trash.is_some()
     });
-    check_final_items(ctx, txn, items, events, check_names).await
+    let set_links = events
+        .iter()
+        .filter(|event| event.set_link.is_some())
+        .filter_map(|event| event.item_id.as_ref())
+        .collect();
+    check_final_items(ctx, txn, items, &set_links, check_names).await
 }
 
 /// The folders an event's structure depends on, which writers must lock.
