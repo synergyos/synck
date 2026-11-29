@@ -227,3 +227,143 @@ async fn a_repository_is_copied_from_its_server_as_a_follower() {
         .success()
     );
 }
+
+/// One commit with one deeply nested chain. Each row has a parent to replay,
+/// and the same commit crosses both read and protocol page boundaries.
+pub(super) async fn append_folder_chain(
+    origin: &Path,
+    count: usize,
+) -> (RepoId, synck_vcs::types::CommitId, ItemId) {
+    let storage = storage(origin, false);
+    let repo_id: String = storage
+        .open_readonly()
+        .unwrap()
+        .query_row("SELECT repo_id FROM vcs_history_generations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let repo_id = RepoId::parse(repo_id).unwrap();
+    let mut parent = None;
+    let mut events = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = ItemId::new();
+        events.push(serde_json::from_value::<EventProposal>(json!({
+            "item_id": id,
+            "event_type": "FOLDER::CREATE",
+            "create_item": {"item_type": "FOLDER", "name": "nested", "parent_folder_id": parent},
+        })).unwrap());
+        parent = Some(id);
+    }
+    let core = Repo::new(Storage::new(Arc::new(storage)), CoreConfig::default());
+    let commit = core
+        .append(
+            repo_id.clone(),
+            CommitProposal {
+                author_id: "owner".into(),
+                committer_id: "owner".into(),
+                message: Some("Create folder chain".into()),
+                occurred_at: None,
+                operation_id: Some("folder-chain".into()),
+                events,
+            },
+        )
+        .await
+        .unwrap();
+    (repo_id, commit.commit_id, parent.unwrap())
+}
+
+#[tokio::test]
+async fn a_copy_installs_a_commit_spanning_several_history_pages() {
+    use super::end_to_end::{Proxy, kill, spawn};
+    use std::sync::atomic::Ordering;
+
+    let fixture = fixture().await;
+    let count = 2 * synck_sync::MAX_PAGE_RECORDS + 1;
+    let (repo_id, commit, leaf) = append_folder_chain(&fixture.origin, count).await;
+    let proxy = Proxy::start(fixture.address());
+    let url = fixture
+        .url
+        .replace(&fixture.address().to_string(), &proxy.address.to_string());
+    let copy = fixture.parent.path().join("copy");
+    let args = ["repository", "import", &url, copy.to_str().unwrap()];
+
+    // First request installs the ordinary prefix and stages the start of
+    // the large commit. Interrupt before the next response arrives.
+    proxy.arm(b"/history HTTP/1.1", 1);
+    let importing = spawn(fixture.parent.path(), &fixture.writer, &args);
+    proxy.wait_swallowed();
+    kill(importing);
+    assert!(!copy.exists());
+
+    let requests = proxy.history_requests.load(Ordering::SeqCst);
+    ok(fixture.parent.path(), &fixture.writer, &args);
+    assert_eq!(proxy.history_requests.load(Ordering::SeqCst) - requests, 2);
+    assert_eq!(
+        head(&copy, &repo_id, false),
+        head(&fixture.origin, &repo_id, false)
+    );
+    let copied = storage(&copy, false);
+    let header = copied
+        .get_commit_readonly(&repo_id, &commit)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(header.event_count as usize, count);
+    assert!(
+        copied
+            .get_item_readonly(&repo_id, &leaf)
+            .await
+            .unwrap()
+            .unwrap()
+            .parent_folder_id
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn full_verification_streams_a_large_commit_on_one_item() {
+    let fixture = fixture().await;
+    let (repo_id, _, item_id) = append_folder_chain(&fixture.origin, 1).await;
+    let count = 100_000;
+    let rename: EventProposal = serde_json::from_value(json!({
+        "item_id": item_id,
+        "event_type": "FOLDER::SET_NAME",
+        "base_seq": 1,
+        "set_name": "renamed",
+    }))
+    .unwrap();
+    let core = Repo::new(
+        Storage::new(Arc::new(storage(&fixture.origin, false))),
+        CoreConfig::default(),
+    );
+    let commit = core
+        .append(
+            repo_id.clone(),
+            CommitProposal {
+                author_id: "owner".into(),
+                committer_id: "owner".into(),
+                message: Some("Large commit".into()),
+                occurred_at: None,
+                operation_id: Some("large-commit".into()),
+                events: vec![rename; count],
+            },
+        )
+        .await
+        .unwrap();
+
+    let report = super::clients::json(&fixture.origin, "", &["repository", "verify"]);
+    let storage = storage(&fixture.origin, false);
+    let header = storage
+        .get_commit_readonly(&repo_id, &commit.commit_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report["terminal_repo_seq"], header.repo_seq.unwrap());
+    let item = storage
+        .get_item_readonly(&repo_id, &item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.head_seq, count as i64 + 1);
+    assert_eq!(item.name.as_deref(), Some("renamed"));
+}

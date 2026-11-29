@@ -51,9 +51,9 @@ pub struct SqliteStorage {
 }
 
 impl SqliteStorage {
-    pub(crate) fn begin_sqlite_txn(&self) -> Result<SqliteTxn, StorageError> {
+    pub fn begin_sqlite_txn(&self) -> Result<SqliteTxn, StorageError> {
         let conn = self.open_writable()?;
-        conn.execute_batch("BEGIN IMMEDIATE")
+        conn.execute_batch("PRAGMA temp_store=FILE; BEGIN IMMEDIATE")
             .map_err(map_sqlite_error)?;
         Ok(SqliteTxn {
             conn: Some(conn),
@@ -983,36 +983,46 @@ impl StorageBackend for SqliteStorage {
         let (after_repo_seq, after_event_idx) = after
             .map(|cursor| (cursor.repo_seq, cursor.commit_event_idx))
             .unwrap_or((0, -1));
-        collect_rows(
-            &conn,
-            "SELECT event_family, repo_id, owner_item_id, event_seq, event_type, commit_id, \
-                    commit_event_idx, repo_seq, payload, created_at, parent_folder_id, \
-                    (SELECT m.payload FROM vcs_metadata_objects m WHERE m.repo_id=events.repo_id AND m.object_id=synck_metadata_id(events.payload)) \
-             FROM ( \
-                 SELECT 0 AS event_family, e.repo_id, e.item_id AS owner_item_id, \
-                        e.item_seq AS event_seq, e.event_type, c.commit_id, e.commit_event_idx, \
-                        c.repo_seq, e.payload, c.created_at, e.parent_folder_id \
-                 FROM vcs_events e JOIN vcs_commits c \
-                   ON c.repo_id = e.repo_id AND c.commit_pk = e.commit_pk \
-                 WHERE c.repo_id = ?1 AND c.commit_id IS NOT NULL AND c.repo_seq IS NOT NULL \
-                 UNION ALL \
-                 SELECT 1, r.repo_id, r.owner_item_id, r.ref_seq, r.event_type, c.commit_id, \
-                        r.commit_event_idx, c.repo_seq, r.payload, \
-                        c.created_at, NULL \
-                 FROM vcs_ref_events r JOIN vcs_commits c \
-                   ON c.repo_id = r.repo_id AND c.commit_pk = r.commit_pk \
-                 WHERE c.repo_id = ?1 AND c.commit_id IS NOT NULL AND c.repo_seq IS NOT NULL \
-             ) AS events \
-             WHERE repo_seq > ?2 OR (repo_seq = ?2 AND commit_event_idx > ?3) \
-             ORDER BY repo_seq, commit_event_idx LIMIT ?4",
-            vec![
-                text_value(repo_id.as_str()),
-                after_repo_seq.into(),
-                i64::from(after_event_idx).into(),
-                checked_limit(limit)?.into(),
-            ],
-            commit_event_from_row,
-        )
+        let mut commits = conn
+            .prepare(
+                "SELECT repo_seq, commit_id FROM vcs_commits
+             WHERE repo_id = ?1 AND repo_seq >= ?2 AND commit_id IS NOT NULL
+             ORDER BY repo_seq",
+            )
+            .map_err(map_sqlite_error)?;
+        let mut commits = commits
+            .query(params![repo_id.as_str(), after_repo_seq])
+            .map_err(map_sqlite_error)?;
+        let mut statement = conn
+            .prepare(&commit_events_sql(true))
+            .map_err(map_sqlite_error)?;
+        let mut events = Vec::new();
+        while events.len() < limit {
+            let Some(commit) = commits.next().map_err(map_sqlite_error)? else {
+                break;
+            };
+            let sequence: i64 = commit.get(0).map_err(map_sqlite_error)?;
+            let digest: Vec<u8> = commit.get(1).map_err(map_sqlite_error)?;
+            // Seek into the current commit, even when a single publication
+            // consumes many pages of the repository-wide scan.
+            let from_idx = if sequence == after_repo_seq {
+                i64::from(after_event_idx) + 1
+            } else {
+                0
+            };
+            let mut rows = statement
+                .query(params![
+                    repo_id.as_str(),
+                    digest,
+                    from_idx,
+                    checked_limit(limit - events.len())?,
+                ])
+                .map_err(map_sqlite_error)?;
+            while let Some(row) = rows.next().map_err(map_sqlite_error)? {
+                events.push(commit_event_from_row(row).map_err(map_sqlite_error)?);
+            }
+        }
+        Ok(events)
     }
 
     async fn list_repo_events_readonly(
@@ -1222,7 +1232,7 @@ fn lifecycle_text(value: LifecycleState) -> &'static str {
     }
 }
 
-pub(crate) struct SqliteTxn {
+pub struct SqliteTxn {
     encrypted: bool,
     conn: Option<Connection>,
     acceptance_timestamp: Option<Timestamp>,
@@ -1384,17 +1394,7 @@ impl StorageTxn for SqliteTxn {
         repo_id: &RepoId,
         item_id: &ItemId,
     ) -> Result<Option<ItemRow>, StorageError> {
-        let row = self
-            .conn()?
-            .query_row(
-                &format!(
-                    "SELECT {ITEM_COLUMNS} FROM vcs_items WHERE repo_id = ?1 AND item_id = ?2"
-                ),
-                params![repo_id.as_str(), item_id.as_str()],
-                item_from_row,
-            )
-            .optional()
-            .map_err(map_sqlite_error)?;
+        let row = self.replay_item(repo_id, item_id)?;
         #[cfg(test)]
         self.append_metrics
             .lock()
@@ -1582,9 +1582,11 @@ impl StorageTxn for SqliteTxn {
             crate::metadata::insert(self.conn()?, &event.repo_id, metadata)?;
         }
         self.conn()?
-            .execute(
+            .prepare_cached(
                 "INSERT INTO vcs_events (repo_id, commit_pk, commit_event_idx, item_id, item_seq, event_type, payload, parent_folder_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
+            )
+            .map_err(map_sqlite_error)?
+            .execute(params![
                     event.repo_id.as_str(),
                     event.commit_pk.as_str(),
                     event.commit_event_idx,
@@ -1593,8 +1595,7 @@ impl StorageTxn for SqliteTxn {
                     event.event_type,
                     event.payload,
                     event.parent_folder_id.as_ref().map(ItemId::as_str),
-                ],
-            )
+                ])
             .map_err(map_sqlite_error)?;
         Ok(())
     }
@@ -1604,9 +1605,11 @@ impl StorageTxn for SqliteTxn {
             crate::metadata::insert(self.conn()?, &event.repo_id, metadata)?;
         }
         self.conn()?
-            .execute(
+            .prepare_cached(
                 "INSERT INTO vcs_ref_events (repo_id, commit_pk, commit_event_idx, owner_item_id, ref_seq, event_type, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
+            )
+            .map_err(map_sqlite_error)?
+            .execute(params![
                     event.repo_id.as_str(),
                     event.commit_pk.as_str(),
                     event.commit_event_idx,
@@ -1614,8 +1617,7 @@ impl StorageTxn for SqliteTxn {
                     event.ref_seq,
                     event.event_type,
                     event.payload,
-                ],
-            )
+                ])
             .map_err(map_sqlite_error)?;
         Ok(())
     }
@@ -1790,8 +1792,82 @@ fn checkpoint_at(
     )
 }
 
+impl SqliteTxn {
+    /// Find a live item a subtree trash would leave behind. Walk the union
+    /// of roots once, deduplicating descendants of nested roots on disk.
+    pub fn live_descendant_outside(
+        &self,
+        repo_id: &RepoId,
+        trashed: &std::collections::HashSet<ItemId>,
+    ) -> Result<Option<ItemId>, StorageError> {
+        if trashed.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn()?;
+        conn.execute_batch(
+            "CREATE TEMP TABLE replay_trashed (item_id TEXT PRIMARY KEY) WITHOUT ROWID",
+        )
+        .map_err(map_sqlite_error)?;
+        {
+            let mut insert = conn
+                .prepare("INSERT INTO replay_trashed VALUES (?1)")
+                .map_err(map_sqlite_error)?;
+            for id in trashed {
+                insert.execute([id.as_str()]).map_err(map_sqlite_error)?;
+            }
+        }
+        // The canonical schema indexes live names. Walking through trash
+        // also needs a parent lookup, so build this index only for this check.
+        conn.execute_batch(
+            "CREATE TEMP TABLE replay_children (
+                 parent_id TEXT NOT NULL, item_id TEXT NOT NULL, live INTEGER NOT NULL,
+                 PRIMARY KEY (parent_id, item_id)
+             ) WITHOUT ROWID",
+        )
+        .map_err(map_sqlite_error)?;
+        conn.execute(
+            "INSERT INTO replay_children
+             SELECT parent_folder_id, item_id, lifecycle_state = 'LIVE'
+             FROM vcs_items WHERE repo_id = ?1 AND parent_folder_id IS NOT NULL
+               AND lifecycle_state <> 'TOMBSTONED'",
+            [repo_id.as_str()],
+        )
+        .map_err(map_sqlite_error)?;
+        conn.query_row(
+            "WITH RECURSIVE descendants(item_id, live) AS (
+                SELECT i.item_id, i.lifecycle_state = 'LIVE'
+                FROM replay_trashed t CROSS JOIN vcs_items i ON i.item_id = t.item_id
+                WHERE i.repo_id = ?1 AND i.item_type = 'FOLDER'
+                UNION
+                SELECT child.item_id, child.live
+                FROM descendants parent JOIN replay_children child ON child.parent_id = parent.item_id
+             )
+             SELECT item_id FROM descendants d WHERE live
+               AND NOT EXISTS (SELECT 1 FROM replay_trashed t WHERE t.item_id = d.item_id)
+             LIMIT 1",
+            [repo_id.as_str()],
+            |row| parse_item(row.get(0)?, 0),
+        ).optional().map_err(map_sqlite_error)
+    }
+
+    pub fn replay_item(
+        &self,
+        repo_id: &RepoId,
+        item_id: &ItemId,
+    ) -> Result<Option<ItemRow>, StorageError> {
+        self.conn()?
+            .prepare_cached(&format!(
+                "SELECT {ITEM_COLUMNS} FROM vcs_items WHERE repo_id = ?1 AND item_id = ?2"
+            ))
+            .map_err(map_sqlite_error)?
+            .query_row(params![repo_id.as_str(), item_id.as_str()], item_from_row)
+            .optional()
+            .map_err(map_sqlite_error)
+    }
+}
+
 impl SqliteStorage {
-    pub(crate) fn list_commit_events_from(
+    fn list_commit_events_from(
         &self,
         repo_id: &RepoId,
         commit_id: &CommitId,
@@ -1799,23 +1875,9 @@ impl SqliteStorage {
         limit: usize,
     ) -> Result<Vec<CommitEventRow>, StorageError> {
         let conn = self.open_readonly()?;
-        // Order the UNION directly so SQLite can merge the two index ranges.
         collect_rows(
             &conn,
-            "SELECT 0, e.repo_id, e.item_id, e.item_seq, e.event_type, c.commit_id, \
-                    e.commit_event_idx, c.repo_seq, e.payload, c.created_at, e.parent_folder_id, \
-                    (SELECT m.payload FROM vcs_metadata_objects m WHERE m.repo_id=e.repo_id AND m.object_id=synck_metadata_id(e.payload)) \
-             FROM vcs_events e JOIN vcs_commits c \
-               ON c.repo_id = e.repo_id AND c.commit_pk = e.commit_pk \
-             WHERE c.repo_id = ?1 AND c.commit_id = ?2 AND e.commit_event_idx >= ?3 \
-             UNION ALL \
-             SELECT 1, r.repo_id, r.owner_item_id, r.ref_seq, r.event_type, c.commit_id, \
-                    r.commit_event_idx, c.repo_seq, r.payload, c.created_at, NULL, \
-                    (SELECT m.payload FROM vcs_metadata_objects m WHERE m.repo_id=r.repo_id AND m.object_id=synck_metadata_id(r.payload)) \
-             FROM vcs_ref_events r JOIN vcs_commits c \
-               ON c.repo_id = r.repo_id AND c.commit_pk = r.commit_pk \
-             WHERE c.repo_id = ?1 AND c.commit_id = ?2 AND r.commit_event_idx >= ?3 \
-             ORDER BY commit_event_idx LIMIT ?4",
+            &commit_events_sql(true),
             vec![
                 text_value(repo_id.as_str()),
                 Value::Blob(commit_id_to_digest_bytes(commit_id).to_vec()),
@@ -1826,12 +1888,71 @@ impl SqliteStorage {
         )
     }
 
+    /// Visit a bounded keyset range in commit order.
+    /// Return false from the visitor to stop before reading more rows.
+    pub fn visit_commit_events<E: From<StorageError>>(
+        &self,
+        repo_id: &RepoId,
+        commit_id: &CommitId,
+        from_idx: usize,
+        limit: usize,
+        with_metadata: bool,
+        mut visit: impl FnMut(CommitEventRow) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        let conn = self.open_readonly()?;
+        let mut statement = conn
+            .prepare(&commit_events_sql(with_metadata))
+            .map_err(map_sqlite_error)?;
+        let mut rows = statement
+            .query(params![
+                repo_id.as_str(),
+                commit_id_to_digest_bytes(commit_id).as_slice(),
+                checked_limit(from_idx)?,
+                checked_limit(limit)?,
+            ])
+            .map_err(map_sqlite_error)?;
+        while let Some(row) = rows.next().map_err(map_sqlite_error)? {
+            if !visit(commit_event_from_row(row).map_err(map_sqlite_error)?)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Verify publication independently from historical-state caches.
     pub fn verify_checkpoints(&self, repo_id: &RepoId) -> Result<(), StorageError> {
         let conn = self.open_readonly()?;
         conn.execute_batch("BEGIN").map_err(map_sqlite_error)?;
         verify_checkpoints_in(&conn, repo_id, self.encrypted)
     }
+}
+
+fn commit_events_sql(with_metadata: bool) -> String {
+    let (item_metadata, ref_metadata) = if with_metadata {
+        (
+            "(SELECT m.payload FROM vcs_metadata_objects m WHERE m.repo_id=e.repo_id AND m.object_id=synck_metadata_id(e.payload))",
+            "(SELECT m.payload FROM vcs_metadata_objects m WHERE m.repo_id=r.repo_id AND m.object_id=synck_metadata_id(r.payload))",
+        )
+    } else {
+        ("NULL", "NULL")
+    };
+    // Order the UNION directly so SQLite can merge the two index ranges.
+    format!(
+        "SELECT 0, e.repo_id, e.item_id, e.item_seq, e.event_type, c.commit_id, \
+                    e.commit_event_idx, c.repo_seq, e.payload, c.created_at, e.parent_folder_id, \
+                    {item_metadata} \
+             FROM vcs_events e JOIN vcs_commits c \
+               ON c.repo_id = e.repo_id AND c.commit_pk = e.commit_pk \
+             WHERE c.repo_id = ?1 AND c.commit_id = ?2 AND e.commit_event_idx >= ?3 \
+             UNION ALL \
+             SELECT 1, r.repo_id, r.owner_item_id, r.ref_seq, r.event_type, c.commit_id, \
+                    r.commit_event_idx, c.repo_seq, r.payload, c.created_at, NULL, \
+                    {ref_metadata} \
+             FROM vcs_ref_events r JOIN vcs_commits c \
+               ON c.repo_id = r.repo_id AND c.commit_pk = r.commit_pk \
+             WHERE c.repo_id = ?1 AND c.commit_id = ?2 AND r.commit_event_idx >= ?3 \
+             ORDER BY commit_event_idx LIMIT ?4"
+    )
 }
 
 fn repository_genesis(

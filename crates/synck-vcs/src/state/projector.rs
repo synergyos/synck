@@ -288,8 +288,11 @@ async fn project_commit_inner<S: StateProjectorStore>(
     let mut ref_states = std::collections::HashMap::<crate::types::ItemId, EnvelopeRefState>::new();
 
     while !reached_next_commit {
+        // Read at most one row beyond this commit to check its boundary.
+        let remaining = i64::from(commit.event_count) - i64::from(cursor.commit_event_idx);
+        let limit = HISTORY_PAGE.min(remaining.max(1) as usize);
         let events = repo
-            .events((*repo_id).clone(), cursor.clone(), HISTORY_PAGE)
+            .events((*repo_id).clone(), cursor.clone(), limit)
             .await?;
         if events.is_empty() {
             break;

@@ -6,7 +6,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,18 +20,21 @@ type Armed = Arc<Mutex<Option<(&'static [u8], usize)>>>;
 /// Forwards connections to `upstream`. Once armed with a pattern, it swallows
 /// the response to a request containing it: the server handles the request
 /// and the client never hears back.
-struct Proxy {
-    address: SocketAddr,
+pub(super) struct Proxy {
+    pub(super) address: SocketAddr,
     armed: Armed,
     swallowed: Arc<AtomicBool>,
+    pub(super) history_requests: Arc<AtomicUsize>,
 }
 
 impl Proxy {
-    fn start(upstream: SocketAddr) -> Self {
+    pub(super) fn start(upstream: SocketAddr) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let armed: Armed = Arc::new(Mutex::new(None));
         let swallowed = Arc::new(AtomicBool::new(false));
+        let history_requests = Arc::new(AtomicUsize::new(0));
+        let history_requests_all = history_requests.clone();
         let (armed_all, swallowed_all) = (armed.clone(), swallowed.clone());
         std::thread::spawn(move || {
             for client in listener.incoming() {
@@ -42,9 +45,14 @@ impl Proxy {
                 };
                 let mute = Arc::new(AtomicBool::new(false));
                 let (armed, request_mute) = (armed_all.clone(), mute.clone());
+                let history_requests = history_requests_all.clone();
                 let (from, to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
                 std::thread::spawn(move || {
                     forward(from, to, |chunk| {
+                        let path = b"/history HTTP/1.1";
+                        if chunk.windows(path.len()).any(|bytes| bytes == path) {
+                            history_requests.fetch_add(1, Ordering::SeqCst);
+                        }
                         let mut armed = armed.lock().unwrap();
                         if let Some((pattern, pass)) = armed.as_mut()
                             && chunk.windows(pattern.len()).any(|bytes| bytes == *pattern)
@@ -75,17 +83,18 @@ impl Proxy {
             address,
             armed,
             swallowed,
+            history_requests,
         }
     }
 
     /// Swallow the response to the request after `pass` matching ones.
-    fn arm(&self, pattern: &'static [u8], pass: usize) {
+    pub(super) fn arm(&self, pattern: &'static [u8], pass: usize) {
         self.swallowed.store(false, Ordering::SeqCst);
         *self.armed.lock().unwrap() = Some((pattern, pass));
     }
 
     /// Wait until the server has answered the armed request.
-    fn wait_swallowed(&self) {
+    pub(super) fn wait_swallowed(&self) {
         let deadline = Instant::now() + Duration::from_secs(60);
         while !self.swallowed.load(Ordering::SeqCst) {
             assert!(Instant::now() < deadline, "the armed request never arrived");
@@ -105,7 +114,7 @@ fn forward(mut from: TcpStream, mut to: TcpStream, mut pass: impl FnMut(&[u8]) -
     let _ = to.shutdown(Shutdown::Write);
 }
 
-fn spawn(directory: &Path, token: &str, arguments: &[&str]) -> Child {
+pub(super) fn spawn(directory: &Path, token: &str, arguments: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_synck"))
         .current_dir(directory)
         .env("SYNCK_TOKEN", token)
@@ -116,7 +125,7 @@ fn spawn(directory: &Path, token: &str, arguments: &[&str]) -> Child {
         .unwrap()
 }
 
-fn kill(mut child: Child) {
+pub(super) fn kill(mut child: Child) {
     child.kill().unwrap();
     child.wait().unwrap();
 }
@@ -278,4 +287,89 @@ async fn a_client_killed_before_its_receipt_finds_its_commit_accepted() {
     assert_eq!(held(&phone, &token), 0);
     let log = ok(&fixture.origin, "", &["log"]);
     assert_eq!(log.matches("Revise the brief").count(), 1);
+}
+
+#[tokio::test]
+async fn a_pull_resumes_a_staged_commit_after_interruption() {
+    use synck_vcs::storage::StorageBackend as _;
+    use synck_vcs_sqlite::SqliteStorage;
+
+    let mut fixture = fixture().await;
+    let address = fixture.address();
+    let proxy = Proxy::start(address);
+    fixture.url = fixture
+        .url
+        .replace(&address.to_string(), &proxy.address.to_string());
+    let clone = fixture.parent.path().join("laptop");
+    ok(
+        fixture.parent.path(),
+        &fixture.writer,
+        &[
+            "clone",
+            &fixture.url,
+            clone.to_str().unwrap(),
+            "--author",
+            "laptop",
+            "--include",
+            "brief.txt",
+            "--hold",
+        ],
+    );
+    let held = clone.join(".synck/held.json");
+    let before = std::fs::read(&held).unwrap();
+    let count = 2 * synck_sync::MAX_PAGE_RECORDS + 1;
+    let (repo_id, commit, leaf) = super::copies::append_folder_chain(&fixture.origin, count).await;
+    let copied = SqliteStorage::new(clone.join(".synck/repository.sqlite3"));
+
+    proxy.arm(b"/history HTTP/1.1", 1);
+    let pull = spawn(&clone, &fixture.writer, &["pull"]);
+    proxy.wait_swallowed();
+    kill(pull);
+    assert!(
+        copied
+            .get_commit_readonly(&repo_id, &commit)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        copied
+            .get_item_readonly(&repo_id, &leaf)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read(&held).unwrap(), before);
+
+    let stage = clone.join(".synck/remote-history.sqlite3");
+    assert!(stage.is_file());
+    assert_eq!(
+        rusqlite::Connection::open(&stage)
+            .unwrap()
+            .query_row("SELECT count(*) FROM fragments", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        1,
+    );
+
+    let requests = proxy.history_requests.load(Ordering::SeqCst);
+    ok(&clone, &fixture.writer, &["pull"]);
+    assert_eq!(proxy.history_requests.load(Ordering::SeqCst) - requests, 2);
+    assert!(
+        copied
+            .get_commit_readonly(&repo_id, &commit)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        copied
+            .get_item_readonly(&repo_id, &leaf)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_ne!(std::fs::read(&held).unwrap(), before);
+    assert!(!stage.exists());
+    ok(&clone, &fixture.writer, &["fsck"]);
 }

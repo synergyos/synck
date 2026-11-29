@@ -123,13 +123,15 @@ fn replay(vector: &serde_json::Value, encrypted: bool) {
                 message,
                 event_count: Some(position),
             };
-            let findings = verifier.verify_commit_events(
-                &header,
-                events
-                    .iter()
-                    .map(VerifyCommitEvent::Item)
-                    .chain(ref_events.iter().map(VerifyCommitEvent::Ref)),
-            );
+            let mut replay = verifier.begin_commit(&header);
+            let parents = events
+                .iter()
+                .map(|event| replay.push(VerifyCommitEvent::Item(event)))
+                .collect::<Vec<_>>();
+            for event in &ref_events {
+                replay.push(VerifyCommitEvent::Ref(event));
+            }
+            let findings = replay.finish();
             let valid = commit["valid"].as_bool().unwrap();
             assert_eq!(
                 findings.is_empty(),
@@ -139,11 +141,7 @@ fn replay(vector: &serde_json::Value, encrypted: bool) {
             if !valid {
                 break;
             }
-            assert_eq!(
-                verifier.event_parents(),
-                event_parents,
-                "{name} commit {index}"
-            );
+            assert_eq!(parents, event_parents, "{name} commit {index}");
             assert_eq!(
                 verifier.state_digest().unwrap(),
                 commit["state_digest"].as_str().unwrap(),
