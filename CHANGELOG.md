@@ -31,7 +31,8 @@ SQLite is the only container and protocol 2 the only transfer.
 - Pull preserves accepted commits after an interrupted push, even when server
   commits are interleaved with them.
 - Full sync transfers validate historical content sizes and frames before
-  installing history. On-demand clones validate content as they fetch it.
+  installing history. On-demand clones validate the content they already
+  hold before installing history, and the rest as they fetch it.
 - Clone and pull replay commits that move children out of a folder and trash it
   together.
 - Pull withdraws a held folder deletion when an incoming file goes into that
