@@ -104,10 +104,12 @@ Leave the server on `127.0.0.1`: Caddy is the only listener on the network.
   the upload expires, 24 hours after its first page; expiry is never extended.
   Expired uploads are deleted when another page arrives. The streaming summary
   of each upload is in memory and rebuilt from its pages after a restart.
-- An object upload is written to `<state>/tmp`, checked against its ID, then
-  stored in the repository under the repository lock. A pack's objects are each
-  written and checked, then stored together under one lock. Its form is checked
-  when a commit names it, since only the commit gives it a role. It is
+- An object upload is written to `<state>/tmp`, checked against its ID and its
+  declared size, then stored in the repository under the repository lock. A
+  pack's objects are each written and checked, then stored together under one
+  lock. Its form is checked when a commit names it, since only the commit gives
+  it a role; an object named in several roles is checked in each form they
+  select, on item and attached-ref events alike. It is
   durable once a commit is accepted: acceptance checkpoints the object store
   first, so an upload lost to a crash answers `OBJECTS_MISSING` and is sent
   again.
@@ -115,11 +117,19 @@ Leave the server on `127.0.0.1`: Caddy is the only listener on the network.
   object databases. They keep their WAL when a connection closes, and a
   database with no connection open rebuilds its WAL index from the whole WAL
   at the next open.
+- Operation IDs belong to the token's name and the history generation: one
+  token's uploads, digests and receipts are not another's, and a token
+  revoked and added again under its name keeps them.
 - A submission is verified again from its pages, then its request digest is
-  recorded before acceptance, so a receipt always has its digest. Acceptance
+  recorded before acceptance, so a receipt always has its digest. A later
+  request replaces the digest while its operation has no accepted commit, so a
+  refused submission does not hold the operation. Acceptance
   is `portable::ServedRepository::accept`: the repository lock (waited for, as
   a clone waits for its origin's), Core's checked FILE/FOLDER append with refs
-  and head guards, which publishes the commit. One submission is accepted at a time
+  and head guards, which publishes the commit. A pushed commit carries no
+  subtree guard, so a folder trash that would leave a live item the commit
+  neither trashes nor moves out, such as a file added since, is a conflict.
+  One submission is accepted at a time
   across all repositories, and the whole proposal is in memory while it is
   accepted.
 - The working tree of a served repository takes in accepted commits at its
@@ -129,7 +139,9 @@ Leave the server on `127.0.0.1`: Caddy is the only listener on the network.
 - A proposal needs every metadata object it names, uploaded through `PUT
   /objects` like content; acceptance installs them in the repository's
   history in one transaction, and `GET /objects` serves them from there.
-- An object download holds one of the 16 blocking-job slots while the client
+- An object download checks that every requested object is stored first, then
+  reads and checks each one as it is sent. It holds one of the 16 blocking-job
+  slots while the client
   reads it.
 
 ## Clients

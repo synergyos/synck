@@ -29,6 +29,20 @@ SQLite is the only container and protocol 2 the only transfer.
 - Outlook `.msg` import reads identity and thread from MAPI properties and decodes
   RTF bodies with each font's charset.
 
+### Sync server
+
+- `synck serve` checks a content object in every form its roles select, on
+  item and attached-ref events alike, so it no longer accepts a commit that
+  `synck repository verify` then refuses.
+- Trashing a folder in which another writer has since added a file is a
+  conflict; the file no longer stays live inside the trashed folder.
+- Uploads, request digests and receipts are kept per token name and history
+  generation, so two tokens can use one operation ID, and a submission that
+  was not accepted no longer blocks its operation ID.
+- An object download reads each object only as it sends it, so a request for
+  many large metadata objects no longer holds them all in memory.
+- An object upload that ends before its declared size is refused.
+
 ### Sync protocol 2
 
 - A state read for application servers: a changes feed of every item's

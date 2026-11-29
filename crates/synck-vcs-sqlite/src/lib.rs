@@ -8,6 +8,7 @@ mod state;
 mod storage;
 
 pub use connection::{keep_wal_on_close, open_connection};
+pub use metadata::MetadataReader;
 pub use state::SqliteStateStore;
 pub use storage::{
     SqliteStorage, SqliteTxn, format_timestamp, parse_timestamp, validate_database_family,
