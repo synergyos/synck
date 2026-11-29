@@ -152,6 +152,13 @@ impl SqliteStorage {
             .collect()
     }
 
+    pub fn metadata_reader(&self, repo: &RepoId) -> Result<MetadataReader, StorageError> {
+        Ok(MetadataReader {
+            connection: self.open_readonly()?,
+            repo: repo.clone(),
+        })
+    }
+
     fn stored_metadata(
         &self,
         repo: &RepoId,
@@ -165,6 +172,52 @@ impl SqliteStorage {
             )
             .optional()
             .map_err(error)
+    }
+}
+
+/// Reads metadata objects through one connection, as a sync server sends
+/// them: each object's size first, then its bytes when it is sent.
+pub struct MetadataReader {
+    connection: Connection,
+    repo: RepoId,
+}
+
+impl MetadataReader {
+    /// A stored object's length, or `None` when it is not stored.
+    pub fn size(&self, id: &ObjectId) -> Result<Option<u64>, StorageError> {
+        let size: Option<i64> = self
+            .connection
+            .prepare_cached(
+                "SELECT length(payload) FROM vcs_metadata_objects WHERE repo_id=?1 AND object_id=?2",
+            )
+            .map_err(error)?
+            .query_row(params![self.repo.as_str(), id.as_bytes().as_slice()], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(error)?;
+        Ok(size.map(|size| size as u64))
+    }
+
+    /// A stored object's exact bytes, verified, or `None` when it is not
+    /// stored. Corrupt present bytes are an error.
+    pub fn read(&self, id: &ObjectId) -> Result<Option<Vec<u8>>, StorageError> {
+        let bytes: Option<Vec<u8>> = self
+            .connection
+            .prepare_cached(
+                "SELECT payload FROM vcs_metadata_objects WHERE repo_id=?1 AND object_id=?2",
+            )
+            .map_err(error)?
+            .query_row(
+                params![self.repo.as_str(), id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(error)?;
+        if let Some(bytes) = &bytes {
+            Metadata::verify_any(id, bytes.clone()).map_err(error)?;
+        }
+        Ok(bytes)
     }
 }
 
