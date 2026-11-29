@@ -62,9 +62,9 @@ checkpoint is the server's. It verifies every history page and replays every
 commit, downloads every object history names and runs `repository verify`
 before it publishes the directory. After an interruption, run the same import
 again to resume the private copy. Verified pages of an unfinished commit stay
-on disk until that commit can install atomically. An encrypted repository is copied the same
-way: names are tags, metadata and content stay ciphertext, and frames verify
-without a key. Keys are the product profile's and are never copied, so this
+on disk until that commit can install atomically. An encrypted repository is
+copied the same way: names are tags, metadata and content stay ciphertext, and
+frames verify without a key. Keys are the product profile's and are never copied, so this
 CLI can verify the copy and list its history but not read its content. A server
 that cannot serve an object history names fails the copy. Federation domain
 cursors, which protocol 2 does not carry, are not copied.
