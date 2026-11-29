@@ -589,6 +589,7 @@ impl Repository {
             },
             &current,
         )?;
+        self.keep_remote_guards(&intent.operation_id, &materialized.subtree_guards)?;
         self.record_own_commit(&intent.operation_id)?;
         self.core()
             .append_file_folder_checked(

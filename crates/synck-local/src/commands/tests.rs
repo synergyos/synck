@@ -904,3 +904,28 @@ async fn commit_history_carries_tree_types_and_event_display_subjects() {
             .collect::<Vec<_>>()
     );
 }
+
+#[tokio::test]
+async fn held_conflict_paths_read_genesis_as_an_empty_tree() {
+    let temporary = tempfile::tempdir().unwrap();
+    let origin = temporary.path().join("origin");
+    init(&origin, "author").await.unwrap();
+    let clone = crate::clone::clone_repository(
+        &origin,
+        &temporary.path().join("clone"),
+        Some("laptop"),
+        &[],
+        true,
+    )
+    .await
+    .unwrap();
+    // A clone of an authority with no commits has pushed nothing.
+    let mut held = super::held::read_held(clone.metadata_path()).unwrap();
+    held.pushed_seq = 0;
+    super::held::write_held(clone.metadata_path(), &held).unwrap();
+    let item_id = ItemId::new();
+    assert_eq!(
+        clone.item_paths(std::slice::from_ref(&item_id)).await.unwrap(),
+        [item_id.to_string()]
+    );
+}

@@ -270,12 +270,14 @@ impl Repository {
         let items: HashSet<&ItemId> = items.iter().collect();
         let mut found = HashSet::new();
         let mut paths = Vec::new();
-        // Items a held commit deleted have their path in the history before it.
+        // Items a held commit deleted have their path in the history before
+        // it. Before the first commit, at genesis, the tree is empty.
         let before = read_held(self.metadata_path())?.pushed_seq;
-        for tree in [
-            self.build_committed_tree(true).await?,
-            self.selected_tree_at(before).await?,
-        ] {
+        let mut trees = vec![self.build_committed_tree(true).await?];
+        if before > 0 {
+            trees.push(self.selected_tree_at(before).await?);
+        }
+        for tree in trees {
             for (path, node) in tree {
                 if items.contains(&node.item_id) && found.insert(node.item_id.clone()) {
                     paths.push(path);

@@ -31,7 +31,8 @@ SQLite is the only container and protocol 2 the only transfer.
 - Pull preserves accepted commits after an interrupted push, even when server
   commits are interleaved with them.
 - Full sync transfers validate historical content sizes and frames before
-  installing history. On-demand clones validate content as they fetch it.
+  installing history. On-demand clones validate the content they already
+  hold before installing history, and the rest as they fetch it.
 - Clone and pull replay commits that move children out of a folder and trash it
   together.
 - Pull withdraws a held folder deletion when an incoming file goes into that
@@ -43,12 +44,14 @@ SQLite is the only container and protocol 2 the only transfer.
   create a cycle.
 - An interrupted clone can restart during initial setup, before it has
   downloaded history. Setup is built in `.synck-clone` inside the
-  destination, and the retry removes it; nothing is left beside it.
+  destination; a retry removes it unless a clone is still building it, and
+  nothing is left beside it.
 - Held-commit conflicts name the paths involved, including folders a held
   commit deleted, instead of item IDs.
 - Push uses the generation installed by pull and verifies recovered receipts
   against the exact submission.
-- Push carries the original subtree guards for held folder changes.
+- Push carries the original subtree guards for held folder changes,
+  folder recoveries included.
 - When the server rejects a guarded commit with a conflict, push withdraws
   that commit and its pending suffix into the working tree.
 - Outlook `.msg` import reads identity and thread from MAPI properties and
@@ -61,7 +64,10 @@ SQLite is the only container and protocol 2 the only transfer.
   item and attached-ref events alike, so it no longer accepts a commit that
   `synck repository verify` then refuses.
 - Trashing a folder in which another writer has since added a file is a
-  conflict; the file no longer stays live inside the trashed folder.
+  conflict; the file no longer stays live inside the trashed folder. The
+  check reads the commit's final tree: a folder trashed and restored in one
+  commit is accepted, and an item created in a folder the same commit trashes
+  is a conflict.
 - Uploads, request digests and receipts are kept per token name and history
   generation, so two tokens can use one operation ID, and a submission that
   was not accepted no longer blocks its operation ID.
