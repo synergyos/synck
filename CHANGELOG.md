@@ -23,6 +23,7 @@ SQLite is the only container and protocol 2 the only transfer.
 - Sync clones, imports and pulls stage large commits on disk and resume
   interrupted transfers. Repeat the same clone command to reuse verified
   history pages and objects already downloaded.
+- `synck serve init` creates a missing state directory on Windows.
 - `synck repository verify` accepts full and on-demand server clones. Full
   verification streams events and checks parents as it replays.
 - Outlook `.msg` import reads identity and thread from MAPI properties and decodes

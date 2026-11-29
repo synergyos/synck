@@ -501,7 +501,7 @@ fn read_config(metadata: &Dir, root: &Path, allow_remote: bool) -> Result<Config
 }
 
 fn remote_write() -> LocalError {
-    invalid("use working-tree commands for an HTTPS clone, or give this command a standalone copy")
+    invalid("use working-tree commands for a sync server clone, or give this command a standalone copy")
 }
 
 /// Caller operation IDs share the namespace of other direct repository writes.
