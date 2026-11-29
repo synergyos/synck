@@ -1201,7 +1201,10 @@ async fn clone_from_remote(
             }
             Some((lock, read_held(&metadata)?, published))
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            remove_clone_staging(destination)?;
+            None
+        }
         Err(error) => return Err(error).at("inspect clone metadata", &metadata),
     };
 
@@ -1285,18 +1288,42 @@ async fn clone_from_remote(
     Repository::open_clone_checkout(destination, lock).await
 }
 
-// Build beside the destination so that a kill before publication leaves the
-// destination empty. Credentials are installed only after publication.
+/// Where a clone builds its metadata before publishing it as `.synck`.
+const CLONE_STAGING: &str = ".synck-clone";
+
+/// A destination holding only the staging directory of a clone killed before
+/// publication is empty: drop the staging so the clone starts again.
+fn remove_clone_staging(destination: &Path) -> Result<()> {
+    let mut entries = match std::fs::read_dir(destination) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).at("read clone destination", destination),
+    };
+    let Some(first) = entries.next() else {
+        return Ok(());
+    };
+    let first = first.at("read clone destination", destination)?;
+    if first.file_name() != CLONE_STAGING || entries.next().is_some() {
+        return Ok(());
+    }
+    let staging = first.path();
+    let entry = std::fs::symlink_metadata(&staging).at("inspect clone staging", &staging)?;
+    if !entry.is_dir() || crate::repository::is_link_or_reparse(&entry) {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(&staging).at("remove clone staging", &staging)
+}
+
+// Build inside the destination under another name so that a kill before
+// publication leaves nothing a retry cannot remove. Credentials are installed
+// only after publication.
 async fn bootstrap_clone(
     destination: &Path,
     options: &CloneOptions,
     identity: &RepositoryIdentity,
     storage_mode: StorageMode,
 ) -> Result<()> {
-    let parent = destination
-        .parent()
-        .ok_or_else(|| LocalError::Invalid("the clone destination must name a directory".into()))?;
-    let staging = parent.join(format!(".synck-clone-{}", uuid::Uuid::new_v4()));
+    let staging = destination.join(CLONE_STAGING);
     crate::portable::private_directory(&staging)?;
     let result = async {
         for name in ["lock", crate::repository::MONITOR_LOCK_FILE] {

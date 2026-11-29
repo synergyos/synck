@@ -40,7 +40,10 @@ SQLite is the only container and protocol 2 the only transfer.
 - Pull withdraws a held folder move when replaying the server's move would
   create a cycle.
 - An interrupted clone can restart during initial setup, before it has
-  downloaded history.
+  downloaded history. Setup is built in `.synck-clone` inside the
+  destination, and the retry removes it; nothing is left beside it.
+- Held-commit conflicts name the paths involved, including folders a held
+  commit deleted, instead of item IDs.
 - Push uses the generation installed by pull and verifies recovered receipts
   against the exact submission.
 - Push carries the original subtree guards for held folder changes.
