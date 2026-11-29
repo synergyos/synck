@@ -812,6 +812,178 @@ async fn push_fixture(layer: impl FnOnce(axum::Router) -> axum::Router) -> Fixtu
 }
 
 #[tokio::test]
+async fn pull_replays_the_server_history_before_an_accepted_create() {
+    accepted_create_after_name_reuse(AcceptedCreateTail::None).await;
+}
+
+#[tokio::test]
+async fn pull_preserves_an_accepted_create_when_its_receipt_is_lost() {
+    accepted_create_after_name_reuse(AcceptedCreateTail::Guarded).await;
+}
+
+#[tokio::test]
+async fn pull_withdraws_only_the_conflicting_suffix_after_an_accepted_create() {
+    accepted_create_after_name_reuse(AcceptedCreateTail::Conflicting).await;
+}
+
+enum AcceptedCreateTail {
+    None,
+    Guarded,
+    Conflicting,
+}
+
+async fn accepted_create_after_name_reuse(tail: AcceptedCreateTail) {
+    use axum::http::StatusCode;
+    use axum::middleware::{Next, from_fn};
+    use axum::response::IntoResponse;
+    use std::sync::Mutex;
+
+    let lose_receipt = !matches!(tail, AcceptedCreateTail::None);
+    let conflicting = matches!(tail, AcceptedCreateTail::Conflicting);
+    let origin = Arc::new(Mutex::new(None::<PathBuf>));
+    let fixture = push_fixture({
+        let origin = origin.clone();
+        move |router| {
+            router.layer(from_fn(
+                move |request: axum::extract::Request, next: Next| {
+                    let origin = origin.clone();
+                    async move {
+                        if !request.uri().path().ends_with("/proposals") {
+                            return next.run(request).await;
+                        }
+                        let pending = origin.lock().unwrap().take();
+                        if let Some(origin) = pending {
+                            std::fs::write(origin.join("x"), "theirs").unwrap();
+                            std::fs::create_dir(origin.join("incoming")).unwrap();
+                            std::fs::write(origin.join("incoming/report"), "from the server")
+                                .unwrap();
+                            if conflicting {
+                                std::fs::write(origin.join("guarded/old"), "server edit").unwrap();
+                            }
+                            ok(&origin, "", &["commit", "-m", "Create their x and report"]);
+                            std::fs::remove_file(origin.join("x")).unwrap();
+                            ok(&origin, "", &["commit", "-m", "Delete their x"]);
+                        }
+                        let response = next.run(request).await;
+                        if lose_receipt && response.status().is_success() {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        response
+                    }
+                },
+            ))
+        }
+    })
+    .await;
+    std::fs::create_dir(fixture.origin.join("guarded")).unwrap();
+    std::fs::write(fixture.origin.join("guarded/old"), "old").unwrap();
+    ok(&fixture.origin, "", &["commit", "-m", "Add guarded folder"]);
+    let clone = fixture.clone("laptop", true);
+    let held_state = || {
+        serde_json::from_slice::<Value>(&std::fs::read(clone.join(".synck/held.json")).unwrap())
+            .unwrap()
+    };
+    std::fs::write(clone.join("x"), "mine").unwrap();
+    let held = json(&clone, &fixture.writer, &["commit", "-m", "Create my x"])["commit_id"].clone();
+    let pending = match tail {
+        AcceptedCreateTail::None => None,
+        AcceptedCreateTail::Guarded => {
+            std::fs::remove_dir_all(clone.join("guarded")).unwrap();
+            Some(
+                json(
+                    &clone,
+                    &fixture.writer,
+                    &["commit", "-m", "Delete guarded folder"],
+                )["commit_id"]
+                    .clone(),
+            )
+        }
+        AcceptedCreateTail::Conflicting => {
+            std::fs::write(clone.join("guarded/old"), "held edit").unwrap();
+            Some(
+                json(
+                    &clone,
+                    &fixture.writer,
+                    &["commit", "-m", "Edit guarded file"],
+                )["commit_id"]
+                    .clone(),
+            )
+        }
+    };
+    let guards = held_state()["subtree_guards"].clone();
+    if matches!(tail, AcceptedCreateTail::Guarded) {
+        assert_eq!(guards.as_object().unwrap().len(), 1);
+    }
+
+    *origin.lock().unwrap() = Some(fixture.origin.clone());
+    let push = synck(&clone, &fixture.writer, &["push"]);
+    assert_eq!(push.status.success(), !lose_receipt, "{push:?}");
+    ok(&fixture.origin, "", &["pull"]);
+    assert_eq!(
+        std::fs::read_to_string(fixture.origin.join("x")).unwrap(),
+        "mine"
+    );
+
+    std::fs::write(clone.join("x"), "uncommitted edit").unwrap();
+    if !lose_receipt {
+        // The replacement is installed, but a blocked checkout must retain
+        // its original base for the next process.
+        let metadata = clone.join(".synck");
+        let checkout = metadata.join("checkout.json");
+        let old_checkout = std::fs::read(&checkout).unwrap();
+        let old_held = std::fs::read(metadata.join("held.json")).unwrap();
+        std::fs::write(clone.join("incoming"), "blocking file").unwrap();
+        let pull = synck(&clone, &fixture.writer, &["--json", "pull"]);
+        assert!(!pull.status.success(), "{pull:?}");
+        let error: Value = serde_json::from_slice(&pull.stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "CONFLICT", "{error}");
+        // Recreate the on-disk state just after SQLite replaced the copy,
+        // before the unwind recorded the cursor and the checkout base.
+        std::fs::write(&checkout, old_checkout).unwrap();
+        std::fs::write(metadata.join("held.json"), old_held).unwrap();
+        std::fs::rename(
+            metadata.join("reordered-checkout-base.json"),
+            metadata.join("unwind.json"),
+        )
+        .unwrap();
+        std::fs::remove_file(clone.join("incoming")).unwrap();
+    }
+    let pulled = json(&clone, &fixture.writer, &["pull"]);
+    let saved = json(&clone, &fixture.writer, &["withdrawn"]);
+    let withdrawn = saved["withdrawn"].as_array().unwrap();
+    let status = json(&clone, &fixture.writer, &["status"]);
+    if conflicting {
+        assert_eq!(pulled["withdrawn"], serde_json::json!(["w1"]));
+        assert_eq!(pulled["conflicts"], serde_json::json!(["guarded/old"]));
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(withdrawn[0]["commit_id"], pending.unwrap());
+        assert_eq!(status["held_commits"], serde_json::json!([]));
+    } else {
+        assert_eq!(pulled["conflicts"], serde_json::json!([]));
+        assert!(withdrawn.is_empty());
+        assert_eq!(
+            status["held_commits"],
+            serde_json::json!(pending.into_iter().collect::<Vec<_>>())
+        );
+    }
+    assert_eq!(held_state()["subtree_guards"], guards);
+    let accepted = held.as_str().unwrap();
+    let theirs = json(&fixture.origin, "", &["show", accepted]);
+    let ours = json(&clone, &fixture.writer, &["show", accepted]);
+    assert_eq!(ours["commit"]["repo_seq"], theirs["commit"]["repo_seq"]);
+    assert_eq!(ours["commit"]["created_at"], theirs["commit"]["created_at"]);
+    assert_eq!(
+        std::fs::read_to_string(clone.join("x")).unwrap(),
+        "uncommitted edit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(clone.join("incoming/report")).unwrap(),
+        "from the server"
+    );
+    ok(&clone, &fixture.writer, &["fsck"]);
+}
+
+#[tokio::test]
 async fn push_withdraws_the_commit_with_a_stale_subtree_guard_and_its_suffix() {
     let fixture = fixture().await;
     std::fs::create_dir_all(fixture.origin.join("parent/child")).unwrap();

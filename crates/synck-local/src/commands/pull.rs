@@ -312,6 +312,9 @@ impl Repository {
         // An HTTPS clone that sends at once builds on the server's HEAD when
         // it can reach it, and on its own when it cannot.
         if self.sends_at_once() {
+            if self.has_reordered_checkout_base()? {
+                self.pull_with(false).await?;
+            }
             match self.take_in_remote().await {
                 Err(LocalError::Unreachable(_)) => {}
                 result => result?,
@@ -326,19 +329,50 @@ impl Repository {
     async fn pull_with(&self, merge: bool) -> Result<PullOutcome> {
         self.guard_agent_all()?;
         self.recover_pending_pull().await?;
+        // Complete a reordered checkout before new history can withdraw more
+        // pending work and change the base of an unfinished checkout.
+        let checkout = if self.remote().is_some() && self.has_reordered_checkout_base()? {
+            Some(self.pull_worktree(merge, Vec::new(), Vec::new()).await?)
+        } else {
+            None
+        };
         let mut unwound = Vec::new();
         let mut withdrawn = Vec::new();
         // A writer's own fetch from a server is in `pull_if_behind`.
         if self.held() && (merge || self.remote().is_none()) {
             if let Err(conflict) = self.take_in_items().await? {
-                let paths = self.item_paths(conflict.items()).await?;
                 if !merge {
-                    return Err(LocalError::HeldConflict { paths });
+                    return Err(LocalError::HeldConflict {
+                        paths: self.item_paths(conflict.items()).await?,
+                    });
                 }
-                withdrawn = self.withdraw_held(conflict).await?;
-                unwound = paths;
+                if self.remote().is_some()
+                    && let Some((paths, labels)) = self.repair_remote_order().await?
+                {
+                    unwound = paths;
+                    withdrawn = labels;
+                } else {
+                    unwound = self.item_paths(conflict.items()).await?;
+                    withdrawn = self.withdraw_held(conflict).await?;
+                }
             }
         }
+        let mut pulled = self.pull_worktree(merge, unwound, withdrawn).await?;
+        if let Some(checkout) = checkout {
+            pulled.from_repo_seq = checkout.from_repo_seq;
+            pulled.updated.extend(checkout.updated);
+            pulled.updated.sort_unstable();
+            pulled.updated.dedup();
+        }
+        Ok(pulled)
+    }
+
+    async fn pull_worktree(
+        &self,
+        merge: bool,
+        unwound: Vec<String>,
+        withdrawn: Vec<String>,
+    ) -> Result<PullOutcome> {
         let from = self.baseline();
         if self.at_head() {
             return Ok(PullOutcome {
