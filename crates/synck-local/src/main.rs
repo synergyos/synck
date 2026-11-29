@@ -201,6 +201,9 @@ enum Command {
         /// Keep commits in the clone until `push` sends them.
         #[arg(long)]
         hold: bool,
+        /// For a sync server clone, fetch file content only when needed.
+        #[arg(long)]
+        on_demand: bool,
     },
     /// Bring in commits from other working trees or the sync server, keeping local changes.
     Pull {
@@ -948,6 +951,7 @@ async fn run(cli: Cli) -> Result<ExitCode, (LocalError, bool)> {
         include,
         author,
         hold,
+        on_demand,
     } = &cli.command
     {
         let url = origin
@@ -967,8 +971,24 @@ async fn run(cli: Cli) -> Result<ExitCode, (LocalError, bool)> {
                         false,
                     )
                 })?;
-                synck_local::clone_remote(url, &token, destination, author, include, *hold).await
+                if *on_demand {
+                    synck_local::clone_remote_on_demand(
+                        url,
+                        &token,
+                        destination,
+                        author,
+                        include,
+                        *hold,
+                    )
+                    .await
+                } else {
+                    synck_local::clone_remote(url, &token, destination, author, include, *hold)
+                        .await
+                }
             }
+            None if *on_demand => Err(LocalError::Invalid(
+                "--on-demand requires a sync server URL".into(),
+            )),
             None => {
                 synck_local::clone_repository(
                     origin,
@@ -2412,7 +2432,7 @@ async fn run_portable(command: &PortableCommand, tokens: &[String]) -> synck_loc
             .await?
             {
                 Some(report) => report,
-                None => open(path)?.verify().await?,
+                None => open_waiting(|| PortableRepository::open_for_read(path))?.verify().await?,
             };
             println!("{}", serde_json::to_string(&report)?);
             Ok(())
@@ -2449,7 +2469,8 @@ async fn run_portable(command: &PortableCommand, tokens: &[String]) -> synck_loc
             destination,
             storage_mode,
         } => async {
-            let repository = open(path)?;
+            let mut repository = open_waiting(|| PortableRepository::open_for_read(path))?;
+            repository.set_agent_lock_tokens(tokens)?;
             repository
                 .archive_with_mode(
                     destination,
@@ -2630,7 +2651,7 @@ async fn run_portable_item(command: &ItemCommand, tokens: &[String]) -> synck_lo
             destination,
             through,
         } => async {
-            let mut repository = open_waiting(|| PortableRepository::open(path))?;
+            let mut repository = open_waiting(|| PortableRepository::open_for_read(path))?;
             repository.set_agent_lock_tokens(tokens)?;
             let item = portable_item(&repository, item_id)?;
             let bytes = repository
@@ -2648,7 +2669,7 @@ async fn run_portable_item(command: &ItemCommand, tokens: &[String]) -> synck_lo
             item_id,
             through,
         } => async {
-            let repository = open_waiting(|| PortableRepository::open(path))?;
+            let repository = open_waiting(|| PortableRepository::open_for_read(path))?;
             let item = portable_item(&repository, item_id)?;
             println!(
                 "{}",
@@ -2665,7 +2686,7 @@ async fn run_portable_item(command: &ItemCommand, tokens: &[String]) -> synck_lo
             records,
             limit,
         } => async {
-            let repository = open_waiting(|| PortableRepository::open(path))?;
+            let repository = open_waiting(|| PortableRepository::open_for_read(path))?;
             let parent = parent
                 .as_deref()
                 .map(|parent| portable_item(&repository, parent))

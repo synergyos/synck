@@ -13,6 +13,10 @@ pub(crate) fn materialize_tree(
     root: &Path,
     tree: &BTreeMap<String, CommittedNode>,
 ) -> Result<()> {
+    repository.ensure_content(
+        tree.iter()
+            .filter_map(|(path, node)| Some((node.blob_id.as_ref()?, path.as_str()))),
+    )?;
     for (path, node) in tree {
         if node.kind == NodeKind::Folder {
             let destination = root.join(display_to_path(path));

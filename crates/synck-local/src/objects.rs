@@ -172,7 +172,7 @@ impl Repository {
         size: u64,
         target: &mut W,
     ) -> Result<()> {
-        let actual = self.portable_view()?.copy_blob(blob_id, target)?;
+        let actual = self.portable_view()?.copy_stored_object(blob_id, target)?;
         if actual != size {
             return Err(LocalError::Integrity("decoded object size mismatch".into()));
         }

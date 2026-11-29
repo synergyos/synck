@@ -94,6 +94,10 @@ struct Config {
     /// Fixed at creation. The CLI verifies an encrypted repository but holds no key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     encrypted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hold: bool,
     /// Stored apart, in `checkout.json`.
     #[serde(skip)]
     checkout: Option<crate::checkout::Checkout>,
@@ -170,6 +174,8 @@ pub struct VerificationReport {
     pub objects: usize,
     pub metadata: usize,
     pub missing_objects: Vec<ObjectId>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remote_backed_objects: Vec<ObjectId>,
     pub missing_metadata: Vec<ObjectId>,
     pub state_digest: String,
 }
@@ -188,6 +194,7 @@ pub struct PortableRepository {
     /// A clone's view of its origin: the origin's checkout files are the
     /// origin's, though this view has no checkout.
     origin_view: bool,
+    on_demand: bool,
 }
 
 struct BoundedEmailSource<'a> {
@@ -467,7 +474,7 @@ impl WriteOptions {
 }
 
 /// A clone's config names its origin and is refused: history is the origin's.
-fn read_config(metadata: &Dir, root: &Path) -> Result<Config> {
+fn read_config(metadata: &Dir, root: &Path, allow_remote: bool) -> Result<Config> {
     let bytes = read_small(
         metadata,
         "config.json",
@@ -479,6 +486,9 @@ fn read_config(metadata: &Dir, root: &Path) -> Result<Config> {
         return Err(invalid(format!(
             "this is a clone of {origin}; give repository and item commands the origin's path"
         )));
+    }
+    if value.get("remote").is_some() && !allow_remote {
+        return Err(invalid("an HTTPS clone is not a standalone repository"));
     }
     let version = value
         .get("format_version")
@@ -498,6 +508,15 @@ impl PortableRepository {
     /// Open exactly this format-8 repository. No discovery, migration, recovery,
     /// checkout scan, indexing or authoritative database writes occur here.
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_inner(root, false)
+    }
+
+    /// Open a portable repository or an on-demand clone for history and item reads.
+    pub fn open_for_read(root: &Path) -> Result<Self> {
+        Self::open_inner(root, true)
+    }
+
+    fn open_inner(root: &Path, allow_on_demand: bool) -> Result<Self> {
         let root_dir = directory(root)?;
         let metadata = root_dir
             .open_dir_nofollow(".synck")
@@ -510,7 +529,19 @@ impl PortableRepository {
             Err(std::fs::TryLockError::WouldBlock) => return Err(LocalError::Busy),
             Err(std::fs::TryLockError::Error(error)) => return Err(invalid(error)),
         };
-        let mut config = read_config(&metadata, root)?;
+        let mut config = read_config(&metadata, root, allow_on_demand)?;
+        let on_demand = if let Some(url) = &config.remote {
+            if !crate::commands::read_held(&root.join(".synck"))?.on_demand {
+                return Err(invalid("give portable commands a standalone repository"));
+            }
+            let (_, repo_id) = crate::remote::parse_url(url)?;
+            if repo_id != config.repo_id || config.encrypted {
+                return Err(corrupt("invalid on-demand clone origin"));
+            }
+            true
+        } else {
+            false
+        };
         // A checkout takes effect with the config that names its writer.
         if config.authority != Authority::Follower {
             config.checkout = crate::checkout::read_checkout(&root.join(".synck"))?;
@@ -549,6 +580,7 @@ impl PortableRepository {
             storage,
             _lock: lock,
             origin_view: false,
+            on_demand,
         })
     }
 
@@ -558,13 +590,16 @@ impl PortableRepository {
         lock: Arc<RepositoryLock>,
         config: &crate::repository::Config,
         tokens: &[String],
+        on_demand: bool,
     ) -> Result<Self> {
         // `checkout` lives in its own file, so serde does not carry it. A
         // clone's view is its origin's store, with no working tree.
         let mut value = serde_json::to_value(config)?;
         let fields = value.as_object_mut().expect("config is an object");
-        fields.remove("hold");
-        fields.remove("remote");
+        if !on_demand {
+            fields.remove("hold");
+            fields.remove("remote");
+        }
         let clone = fields.remove("origin").is_some();
         let mut view: Config = serde_json::from_value(value)?;
         view.checkout = if clone { None } else { config.checkout.clone() };
@@ -576,10 +611,12 @@ impl PortableRepository {
             storage,
             _lock: lock,
             origin_view: clone,
+            on_demand,
         })
     }
 
     fn checkout_adapter(&self) -> Result<crate::Repository> {
+        self.reject_remote_write()?;
         let checkout = self
             .config
             .checkout
@@ -882,6 +919,7 @@ impl PortableRepository {
     /// Enable an independent filesystem checkout in this complete repository.
     /// The existing source may remain live. There is no synchronization or rejoin.
     pub async fn enable_checkout(&mut self, author: &str, paths: &[String]) -> Result<()> {
+        self.reject_remote_write()?;
         author_valid(author)?;
         self.holds_keys()?;
         let paths = crate::checkout::normalize_paths(paths)?;
@@ -994,6 +1032,7 @@ impl PortableRepository {
     /// The caller is explicitly retiring the former local writer. This records
     /// that acknowledgment; it cannot fence an inaccessible remote authority.
     pub async fn activate(&mut self, author: &str, source_retired: bool) -> Result<()> {
+        self.reject_remote_write()?;
         if !source_retired {
             return Err(invalid(
                 "activation requires explicit acknowledgment that the source writer is retired",
@@ -1090,7 +1129,17 @@ impl PortableRepository {
         Ok(false)
     }
 
+    fn reject_remote_write(&self) -> Result<()> {
+        if self.on_demand {
+            return Err(invalid(
+                "use working-tree commands to write an on-demand clone",
+            ));
+        }
+        Ok(())
+    }
+
     fn writable(&self) -> Result<()> {
+        self.reject_remote_write()?;
         self.holds_keys()?;
         if self.config.format_version != FORMAT_VERSION
             || self.config.authority == Authority::Follower
@@ -1465,9 +1514,10 @@ impl PortableRepository {
                     .and_then(|content| content.get("body"))
                     .cloned()
                 {
-                    if self.object_held(&content_id)? {
-                        let objects =
-                            BTreeMap::from([(content_id.clone(), self.read_body(content_id)?)]);
+                    if self.on_demand || self.object_held(&content_id)? {
+                        let context = format!("item {id} at revision {}", row.item_seq);
+                        let body = self.read_body_for(content_id.clone(), &context)?;
+                        let objects = BTreeMap::from([(content_id, body)]);
                         synck_items::body_events::restore(
                             std::slice::from_mut(&mut event),
                             &objects,
@@ -1537,7 +1587,30 @@ impl PortableRepository {
         }
     }
 
+    fn ensure_content(&self, id: &ObjectId, context: &str, form: Form) -> Result<()> {
+        if self.on_demand {
+            let url = self.config.remote.as_deref().expect("on-demand origin");
+            let store = crate::remote::Store::new(
+                &self.root,
+                self.storage.clone(),
+                self.repo_id(),
+                self.storage_mode(),
+            );
+            let _objects = (self.storage_mode() == StorageMode::Chunked)
+                .then(|| self.object_store().open_readonly())
+                .transpose()?;
+            store.ensure_content(url, [(id, context)], form)?;
+        }
+        Ok(())
+    }
+
     pub fn read_body(&self, id: ObjectId) -> Result<Object> {
+        let context = id.to_string();
+        self.read_body_for(id, &context)
+    }
+
+    fn read_body_for(&self, id: ObjectId, context: &str) -> Result<Object> {
+        self.ensure_content(&id, context, Form::Salted)?;
         let bytes = if self.storage_mode() == StorageMode::Chunked {
             let size = self.object_store().blob_size(&id)?;
             if size > MAX_PAYLOAD_BYTES as u64 {
@@ -1566,6 +1639,7 @@ impl PortableRepository {
     /// Stream exact blob bytes. On error the caller must discard any partial
     /// output; publish extracted files only after this returns success.
     pub fn copy_blob(&self, id: &ObjectId, out: &mut dyn Write) -> Result<u64> {
+        self.ensure_content(id, id.as_str(), Form::Opaque)?;
         self.copy_stored_object(id, out)
     }
 
@@ -1608,7 +1682,8 @@ impl PortableRepository {
         // Imported sources have the profile's size bound; refuse a forged size
         // before allocating an unbounded presentation buffer.
         let limit = crate::email_import::SOURCE_BYTES;
-        self.copy_blob(
+        self.ensure_content(source, &format!("email {id}"), Form::Plain)?;
+        self.copy_stored_object(
             source,
             &mut BoundedEmailSource {
                 bytes: &mut bytes,
@@ -1648,6 +1723,11 @@ impl PortableRepository {
             _ => return Err(invalid("item export requires a FILE or imported EMAIL")),
         };
         let blob = ObjectId::parse(blob).map_err(corrupt)?;
+        let context = match through {
+            Some(seq) => format!("item {id} at repository sequence {seq}"),
+            None => format!("item {id}"),
+        };
+        self.ensure_content(&blob, &context, Form::Plain)?;
         let name = destination
             .file_name()
             .and_then(|name| name.to_str())
@@ -1690,7 +1770,7 @@ impl PortableRepository {
             .at("create verified file export", destination)?
             .into_std();
         let result = (|| {
-            let size = self.copy_blob(&blob, &mut output)?;
+            let size = self.copy_stored_object(&blob, &mut output)?;
             if expected_size.is_some_and(|expected| u64::try_from(expected).ok() != Some(size)) {
                 return Err(corrupt("source descriptor size differs from verified blob"));
             }
@@ -1889,6 +1969,14 @@ impl PortableRepository {
                 "repository has an accepted commit with no position",
             ));
         }
+        let pushed = if self.on_demand {
+            crate::commands::read_held(&self.root.join(".synck"))?.pushed_seq
+        } else {
+            0
+        };
+        let mut sent = connection.prepare_cached(
+            "SELECT operation_id = ?3 FROM vcs_commits WHERE repo_id = ?1 AND commit_id = ?2",
+        )?;
         let mut expected_heads = HashMap::new();
         let mut verifier = SemanticVerifier::new(self.config.encrypted);
         // The same item can name a different object in every revision. Keep
@@ -1898,14 +1986,15 @@ impl PortableRepository {
             "PRAGMA temp_store=FILE;
              CREATE TABLE objects (
                  id BLOB PRIMARY KEY, declared_size BLOB NOT NULL, forms INTEGER NOT NULL,
-                 stored_size BLOB
+                 stored_size BLOB, remote_backed INTEGER NOT NULL
              ) WITHOUT ROWID;
              CREATE TABLE metadata (id BLOB PRIMARY KEY) WITHOUT ROWID;
              BEGIN",
         )?;
         let mut add_object = closure.prepare(
-            "INSERT INTO objects(id, declared_size, forms) VALUES (?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET forms = forms | excluded.forms
+            "INSERT INTO objects(id, declared_size, forms, remote_backed) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET forms = forms | excluded.forms,
+                 remote_backed = remote_backed OR excluded.remote_backed
              WHERE declared_size = excluded.declared_size",
         )?;
         let mut add_metadata = closure.prepare("INSERT OR IGNORE INTO metadata VALUES (?1)")?;
@@ -1923,6 +2012,19 @@ impl PortableRepository {
             }
             let done = page.len() < PAGE;
             for commit in page {
+                // Pushed commits and commits installed from the origin both
+                // supply remote content. Held local commits alone do not.
+                let remote_backed = self.on_demand
+                    && (commit.repo_seq.is_some_and(|seq| seq <= pushed)
+                        || sent.query_row(
+                            params![
+                                self.repo_id().as_str(),
+                                synck_vcs::types::commit_id_to_digest_bytes(&commit.commit_id)
+                                    .as_slice(),
+                                commit.commit_id.as_str(),
+                            ],
+                            |row| row.get::<_, Option<bool>>(0),
+                        )? == Some(true));
                 let header = VerifyCommit::from(&commit);
                 let mut replay = verifier.begin_commit(&header);
                 self.storage.visit_commit_events(
@@ -1967,6 +2069,7 @@ impl PortableRepository {
                                     entry.id.as_bytes().as_slice(),
                                     entry.size.to_be_bytes().as_slice(),
                                     1 << form as u32,
+                                    remote_backed,
                                 ])? == 0
                                 {
                                     return Err(corrupt(format!(
@@ -2090,9 +2193,11 @@ impl PortableRepository {
             }
         }
         let mut missing_objects = Vec::new();
+        let mut remote_backed_objects = Vec::new();
         let mut object_count = 0;
-        let mut objects = closure
-            .prepare("SELECT id, declared_size, forms, stored_size FROM objects ORDER BY id")?;
+        let mut objects = closure.prepare(
+            "SELECT id, declared_size, forms, stored_size, remote_backed FROM objects ORDER BY id",
+        )?;
         let mut rows = objects.query([])?;
         while let Some(row) = rows.next()? {
             let id = ObjectId::from_digest(row.get(0)?);
@@ -2112,7 +2217,11 @@ impl PortableRepository {
             };
             object_count += 1;
             let Some(stored) = stored else {
-                missing_objects.push(id);
+                if row.get::<_, bool>(4)? {
+                    remote_backed_objects.push(id);
+                } else {
+                    missing_objects.push(id);
+                }
                 continue;
             };
             if stored != declared {
@@ -2147,6 +2256,13 @@ impl PortableRepository {
                 .missing_metadata(self.repo_id(), ids)
                 .map_err(corrupt)?,
         );
+        if self.on_demand
+            && let Some(id) = missing_metadata.first()
+        {
+            return Err(corrupt(format!(
+                "on-demand clone is missing metadata object {id}"
+            )));
+        }
         Ok(VerificationReport {
             repo_id: self.repo_id().clone(),
             terminal_repo_seq: terminal,
@@ -2155,6 +2271,7 @@ impl PortableRepository {
             objects: object_count,
             metadata: metadata_count,
             missing_objects,
+            remote_backed_objects,
             missing_metadata,
             state_digest,
         })
@@ -2364,18 +2481,18 @@ impl PortableRepository {
     /// has already hashed every object in a chunked store.
     fn verify_object(&self, id: &ObjectId, form: Form, unhashed: bool) -> Result<()> {
         match form {
-            Form::Plain | Form::Opaque if unhashed => {
-                self.copy_blob(id, &mut std::io::sink()).map(|_| ())
-            }
+            Form::Plain | Form::Opaque if unhashed => self
+                .copy_stored_object(id, &mut std::io::sink())
+                .map(|_| ()),
             Form::Plain | Form::Opaque => Ok(()),
             Form::Salted => {
                 let mut frame = SaltedFrame::default();
-                self.copy_blob(id, &mut frame)?;
+                self.copy_stored_object(id, &mut frame)?;
                 frame.finish().map_err(corrupt)
             }
             Form::Encrypted => {
                 let mut frame = EncryptedFrameCheck::default();
-                self.copy_blob(id, &mut frame)?;
+                self.copy_stored_object(id, &mut frame)?;
                 frame.finish().map_err(corrupt)
             }
         }
@@ -2963,6 +3080,11 @@ impl PortableRepository {
             ));
         }
         let report = self.verify().await?;
+        if !report.remote_backed_objects.is_empty() {
+            return Err(invalid(
+                "complete archive requires all content locally; import a complete copy from this on-demand clone's server URL",
+            ));
+        }
         if !report.missing_objects.is_empty() || !report.missing_metadata.is_empty() {
             return Err(invalid(
                 "complete export requires all referenced content and metadata objects",
@@ -3014,6 +3136,8 @@ impl PortableRepository {
                     author: None,
                     authority: Authority::Follower,
                     encrypted: self.config.encrypted,
+                    remote: None,
+                    hold: false,
                     checkout: None,
                 })?,
             )?;
@@ -3326,6 +3450,8 @@ pub async fn import_remote_repository(
         author: None,
         authority: Authority::Follower,
         encrypted: capabilities.encrypted,
+        remote: None,
+        hold: false,
         checkout: None,
     };
     let repository = PortableRepository {
@@ -3336,6 +3462,7 @@ pub async fn import_remote_repository(
         storage: storage.clone(),
         _lock: lock.clone(),
         origin_view: false,
+        on_demand: false,
     };
     let report = repository.verify().await?;
     if !report.missing_objects.is_empty() || !report.missing_metadata.is_empty() {
@@ -3485,6 +3612,8 @@ pub async fn init_repository_with_name_repair(
                 author: Some(author.into()),
                 authority: Authority::IndependentLocal,
                 encrypted: false,
+                remote: None,
+                hold: false,
                 checkout: None,
             })?,
         )?;

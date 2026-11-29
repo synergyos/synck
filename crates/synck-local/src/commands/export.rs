@@ -78,9 +78,10 @@ impl Repository {
         destination: &Path,
         requested_seq: Option<i64>,
     ) -> Result<()> {
-        let (_, blob_id, size) = self
+        let (display, blob_id, size) = self
             .resolve_file_revision(caller, input, requested_seq)
             .await?;
+        self.ensure_content([(&blob_id, display.as_str())])?;
         self.export_object(caller, destination, &blob_id, size)
     }
 
@@ -244,6 +245,7 @@ impl Repository {
         expected_size: i64,
         overwrite: bool,
     ) -> Result<()> {
+        self.ensure_content([(blob_id, display)])?;
         let relative = display_to_path(display);
         let parent = match relative.parent() {
             Some(path) if !path.as_os_str().is_empty() => path,

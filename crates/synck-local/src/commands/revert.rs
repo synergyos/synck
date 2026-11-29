@@ -967,10 +967,15 @@ impl Repository {
             .map_err(Into::into)
     }
 
-    /// Read every object a materialization writes before it moves anything.
+    /// Make the target objects available before a materialization moves anything.
     /// When it only creates entries, a failed write loses nothing and each
     /// write verifies its bytes, so a whole extra read is skipped.
     pub(super) fn validate_inverse_objects(&self, items: &[RevertIntentItem]) -> Result<()> {
+        let targets = items.iter().filter_map(|item| {
+            let target = item.before.as_ref().filter(|state| state.live)?;
+            Some((target.blob_id.as_ref()?, target.path.as_str()))
+        });
+        self.ensure_content(targets)?;
         if items.iter().all(|item| !item.after.live) {
             return Ok(());
         }

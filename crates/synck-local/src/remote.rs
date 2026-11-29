@@ -3,12 +3,12 @@
 //!
 //! The clone keeps its own history and content store. `pull` verifies the
 //! server's history pages from the cursor in `held.json`, downloads the
-//! content they name and replays each commit with its ID. `push` uploads each
-//! held commit as one proposal whose operation ID is its commit ID, so a
+//! content they name unless on demand, and replays each commit with its ID.
+//! `push` uploads each held commit using its commit ID as the operation ID, so a
 //! retry after a lost receipt finds the accepted commit. The token lives in
 //! `.synck/remote-token`; it never appears in a URL.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,6 +22,7 @@ use synck_sync::{
     PublishedHeader, Receipt, Refusal, Released, RepositoryIdentity, SubmitRequest, SubmitResult,
     Wire,
 };
+use synck_vcs::object::{Form, SaltedFrame, VerifyingWriter};
 use synck_vcs::storage::StorageBackend as _;
 use synck_vcs::types::{CommitEventRow, CommitId, CommitRow, ItemId, ObjectId, RepoId};
 use synck_vcs_sqlite::{SqliteStorage, open_connection, validate_database_family};
@@ -295,7 +296,7 @@ impl Remote {
     fn get_objects(
         &self,
         ids: &[ObjectId],
-        mut each: impl FnMut(&ObjectId, &mut dyn Read) -> Result<()>,
+        mut each: impl FnMut(&ObjectId, u64, &mut dyn Read) -> Result<()>,
     ) -> Result<()> {
         let cut = |error: std::io::Error| LocalError::Unreachable(format!("object pack: {error}"));
         let mut rest = ids;
@@ -323,9 +324,9 @@ impl Remote {
                     .get(received)
                     .filter(|expected| expected.as_bytes() == id)
                     .ok_or_else(|| integrity("an object pack holds an object not asked for"))?;
-                let mut object =
-                    (&mut reader).take(u64::from_be_bytes(size.try_into().expect("eight bytes")));
-                each(id, &mut object)?;
+                let size = u64::from_be_bytes(size.try_into().expect("eight bytes"));
+                let mut object = (&mut reader).take(size);
+                each(id, size, &mut object)?;
                 if object.limit() != 0 {
                     return Err(LocalError::Unreachable("object pack cut short".into()));
                 }
@@ -365,14 +366,29 @@ impl Remote {
 }
 
 /// An HTTPS clone's own history and content store.
-struct Store<'a> {
+pub(crate) struct Store<'a> {
     root: &'a Path,
     storage: SqliteStorage,
     repo_id: &'a RepoId,
     chunks: Option<ChunkStore>,
 }
 
-impl Store<'_> {
+impl<'a> Store<'a> {
+    pub(crate) fn new(
+        root: &'a Path,
+        storage: SqliteStorage,
+        repo_id: &'a RepoId,
+        mode: StorageMode,
+    ) -> Self {
+        Self {
+            root,
+            storage,
+            repo_id,
+            chunks: (mode == StorageMode::Chunked)
+                .then(|| ChunkStore::new(root.join(".synck").join(OBJECT_STORE_FILE), repo_id)),
+        }
+    }
+
     fn metadata(&self) -> PathBuf {
         self.root.join(".synck")
     }
@@ -385,7 +401,11 @@ impl Store<'_> {
             .metadata()
             .join("objects")
             .join(&id.as_str()["sha256:".len()..]);
-        path.try_exists().at("inspect object", &path)
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).at("inspect object", &path),
+        }
     }
 
     fn temporary(&self, kind: &str) -> Result<(PathBuf, std::fs::File)> {
@@ -404,29 +424,56 @@ impl Store<'_> {
 
     /// Download the content objects `ids`, storing each only if its bytes
     /// hash to its ID.
-    fn download(&self, remote: &Remote, ids: &[ObjectId]) -> Result<()> {
-        let store = |id: &ObjectId, bytes: &mut dyn Read| {
+    fn download(&self, remote: &Remote, ids: &[ObjectId], form: Form) -> Result<()> {
+        let store = |id: &ObjectId, expected: u64, bytes: &mut dyn Read| {
             let (path, mut file) = self.temporary("download")?;
             let result = (|| {
-                std::io::copy(bytes, &mut file)
+                let mut verified = VerifyingWriter::new(id.clone(), &mut file);
+                let size = std::io::copy(bytes, &mut verified)
                     .map_err(|error| LocalError::Unreachable(error.to_string()))?;
+                if size != expected {
+                    return Err(LocalError::Unreachable("object pack cut short".into()));
+                }
+                verified
+                    .finish()
+                    .map_err(|error| integrity(format!("object {id}: {error}")))?;
                 file.flush().at("write", &path)?;
-                let size = file.metadata().at("inspect", &path)?.len();
-                let source = std::fs::File::open(&path).at("open", &path)?;
+                if form == Form::Salted {
+                    let mut frame = SaltedFrame::default();
+                    std::io::copy(
+                        &mut std::fs::File::open(&path).at("open", &path)?,
+                        &mut frame,
+                    )
+                    .at("verify object frame", &path)?;
+                    frame
+                        .finish()
+                        .map_err(|error| integrity(format!("object {id}: {error}")))?;
+                }
                 let metadata = self.metadata();
-                let captured = crate::raw_object::capture(
-                    source,
-                    size,
-                    None,
-                    &metadata.join("objects"),
-                    &metadata.join("tmp"),
-                    self.chunks.as_ref(),
-                    // Durable at the checkpoint `install` takes before it applies.
-                    false,
-                    None,
-                )?;
-                if captured.id != *id {
-                    return Err(integrity(format!("object {id} arrived as {}", captured.id)));
+                let objects = metadata.join("objects");
+                if let Some(chunks) = &self.chunks {
+                    drop(file);
+                    let source = std::fs::File::open(&path).at("open", &path)?;
+                    let captured = crate::raw_object::capture(
+                        source,
+                        size,
+                        None,
+                        &objects,
+                        &metadata.join("tmp"),
+                        Some(chunks),
+                        false,
+                        None,
+                    )?;
+                    if captured.id != *id {
+                        return Err(integrity(format!("object {id} arrived as {}", captured.id)));
+                    }
+                } else {
+                    let file = cap_std::fs::File::from_std(file);
+                    crate::repository::sync_ordered(&file).at("sync object", &path)?;
+                    drop(file);
+                    let destination = objects.join(&id.as_str()["sha256:".len()..]);
+                    crate::repository::rename_noreplace(&path, &destination)
+                        .at("publish object", &destination)?;
                 }
                 Ok(())
             })();
@@ -434,6 +481,56 @@ impl Store<'_> {
             result
         };
         remote.get_objects(ids, store)
+    }
+
+    /// Resolve only absent content, before a caller publishes any working files.
+    pub(crate) fn ensure_content<'b>(
+        &self,
+        url: &str,
+        objects: impl IntoIterator<Item = (&'b ObjectId, &'b str)>,
+        form: Form,
+    ) -> Result<()> {
+        let mut missing = BTreeMap::new();
+        for (id, path) in objects {
+            if !missing.contains_key(id) && !self.has_object(id)? {
+                missing.insert(id.clone(), path);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let tmp = self.metadata().join("tmp");
+        let staging = std::fs::symlink_metadata(&tmp).at("inspect download staging", &tmp)?;
+        if !staging.is_dir() || crate::repository::is_link_or_reparse(&staging) {
+            return Err(integrity("download staging is not a real directory"));
+        }
+
+        let contextual = |paths: &[&str], source| LocalError::OnDemandContent {
+            paths: paths.join(", "),
+            source: Box::new(source),
+        };
+        let remote = remote_client(&self.metadata(), url).map_err(|error| {
+            contextual(&[missing.values().next().expect("missing content")], error)
+        })?;
+        let missing: Vec<_> = missing.into_iter().collect();
+        let downloaded = missing.chunks(MAX_PACK_OBJECTS).try_for_each(|pack| {
+            let ids = pack.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+            self.download(&remote, &ids, form).map_err(|error| {
+                let paths = pack.iter().map(|(_, path)| *path).collect::<BTreeSet<_>>();
+                contextual(&paths.into_iter().collect::<Vec<_>>(), error)
+            })
+        });
+        // A refused or truncated later pack can leave verified objects behind.
+        let synced = self.sync_content();
+        downloaded.and(synced)
+    }
+
+    fn sync_content(&self) -> Result<()> {
+        match &self.chunks {
+            Some(chunks) => chunks.sync_wal(),
+            None => crate::repository::sync_directory(&self.metadata().join("objects")),
+        }
     }
 
     /// Write `id`'s exact bytes to a staging file. Metadata lives in history,
@@ -502,12 +599,19 @@ impl Store<'_> {
     // Objects become durable before any history can reference them. Flush
     // metadata as bytes accumulate: IDs in a small history page can name a
     // much larger pack of objects.
-    fn take_content(&self, remote: &Remote, events: &[CommitEventRow]) -> Result<bool> {
+    fn take_objects(
+        &self,
+        remote: &Remote,
+        events: &[CommitEventRow],
+        on_demand: bool,
+    ) -> Result<bool> {
         let mut metadata = BTreeSet::new();
         let mut missing = BTreeSet::new();
         for row in events {
             let found = synck_items::references::commit_event_references(row).map_err(integrity)?;
-            missing.extend(found.objects);
+            if !on_demand {
+                missing.extend(found.objects);
+            }
             metadata.extend(found.metadata);
         }
         let has_content = !missing.is_empty();
@@ -517,19 +621,24 @@ impl Store<'_> {
                 downloads.push(id);
             }
         }
-        self.download(remote, &downloads)?;
+        self.download(remote, &downloads, Form::Opaque)?;
         let missing = self
             .storage
             .missing_metadata(self.repo_id, metadata)
             .map_err(integrity)?;
         let mut downloaded = Vec::new();
         let mut size = 0;
-        remote.get_objects(&missing, |id, bytes| {
+        remote.get_objects(&missing, |id, expected, bytes| {
             let mut buffer = Vec::new();
             bytes
                 .take(MAX_REPLY_BYTES)
                 .read_to_end(&mut buffer)
                 .map_err(|error| LocalError::Unreachable(error.to_string()))?;
+            if buffer.len() as u64 != expected {
+                return Err(integrity(format!(
+                    "metadata object {id} is oversized or truncated"
+                )));
+            }
             if size + buffer.len() > MAX_PAGE_BYTES {
                 self.storage
                     .put_metadata_objects(self.repo_id, &downloaded)
@@ -557,6 +666,7 @@ impl Store<'_> {
         stage: &RemoteHistory,
         commit: &CommitRow,
         editable: bool,
+        on_demand: bool,
     ) -> Result<std::result::Result<i64, Vec<ItemId>>> {
         if let Some(existing) = self
             .storage
@@ -576,14 +686,11 @@ impl Store<'_> {
         }
         let mut has_content = false;
         stage.visit(|events| {
-            has_content |= self.take_content(remote, &events)?;
+            has_content |= self.take_objects(remote, &events, on_demand)?;
             Ok(())
         })?;
         if has_content {
-            match &self.chunks {
-                Some(chunks) => chunks.sync_wal()?,
-                None => crate::repository::sync_directory(&self.metadata().join("objects"))?,
-            }
+            self.sync_content()?;
         }
 
         let operation_id = editable.then(|| commit.commit_id.to_string());
@@ -617,7 +724,10 @@ impl Store<'_> {
             .transpose()?;
         let mut history = RemoteHistory::new(self.metadata(), start)?;
         while let Some(header) = history.next(remote)? {
-            let local_position = match self.install(remote, &history, &header.commit, true).await? {
+            let local_position = match self
+                .install(remote, &history, &header.commit, true, held.on_demand)
+                .await?
+            {
                 Ok(position) => position,
                 Err(items) => return Ok(Err(items)),
             };
@@ -643,7 +753,7 @@ impl Store<'_> {
             .transpose()?;
         let mut history = RemoteHistory::new(self.metadata(), start)?;
         while let Some(header) = history.next(remote)? {
-            self.install(remote, &history, &header.commit, false)
+            self.install(remote, &history, &header.commit, false, false)
                 .await?
                 .map_err(|_| integrity("the server's history does not replay"))?;
             let cursor = history.cursor(header);
@@ -866,7 +976,7 @@ pub(crate) async fn copy_history(
 }
 
 /// Make `destination` an HTTPS clone of the repository at `url`: its whole
-/// history, verified, and the content its checkout needs. `token` is a read
+/// history and content, verified. `token` is a read
 /// or write token for that repository.
 pub async fn clone_remote(
     url: &str,
@@ -875,6 +985,30 @@ pub async fn clone_remote(
     author: &str,
     include: &[String],
     hold: bool,
+) -> Result<Repository> {
+    clone_from_remote(url, token, destination, author, include, hold, false).await
+}
+
+/// Make an HTTPS clone with verified history that downloads content as needed.
+pub async fn clone_remote_on_demand(
+    url: &str,
+    token: &str,
+    destination: &Path,
+    author: &str,
+    include: &[String],
+    hold: bool,
+) -> Result<Repository> {
+    clone_from_remote(url, token, destination, author, include, hold, true).await
+}
+
+async fn clone_from_remote(
+    url: &str,
+    token: &str,
+    destination: &Path,
+    author: &str,
+    include: &[String],
+    hold: bool,
+    on_demand: bool,
 ) -> Result<Repository> {
     parse_url(url)?;
     if author.trim().is_empty() {
@@ -902,6 +1036,7 @@ pub async fn clone_remote(
         author,
         include,
         hold,
+        on_demand,
     )
     .await;
     if result.is_err() {
@@ -921,6 +1056,7 @@ async fn make_clone(
     author: &str,
     include: Vec<String>,
     hold: bool,
+    on_demand: bool,
 ) -> Result<Repository> {
     let repo_id = capabilities.latest.repository.repo_id.clone();
     let storage_mode = StorageMode::default();
@@ -947,6 +1083,7 @@ async fn make_clone(
     let mut held = Held {
         origin_seq: 0,
         pushed_seq: 0,
+        on_demand,
         remote: Some(
             Cursor::genesis(capabilities.latest.repository.clone(), false).map_err(integrity)?,
         ),
@@ -1033,31 +1170,41 @@ fn proposal_pages(
     Ok((pages, request))
 }
 
+fn remote_client(metadata: &Path, url: &str) -> Result<Remote> {
+    let path = metadata.join(TOKEN_FILE);
+    let mut token = String::new();
+    crate::repository::open_regular_file_nofollow(&path)?
+        .read_to_string(&mut token)
+        .at("read", &path)?;
+    Remote::new(url, &token)
+}
+
 impl Repository {
     fn remote_client(&self) -> Result<Remote> {
         let url = self
             .remote()
             .ok_or_else(|| LocalError::Invalid("this working tree is not an HTTPS clone".into()))?;
-        let path = self.metadata_path().join(TOKEN_FILE);
-        let mut token = String::new();
-        std::fs::File::open(&path)
-            .and_then(|mut file| file.read_to_string(&mut token))
-            .at("read", &path)?;
-        Remote::new(url, &token)
+        remote_client(self.metadata_path(), url)
     }
 
     fn store(&self) -> Store<'_> {
-        Store {
-            root: self.root_path(),
-            storage: self.origin_storage(),
-            repo_id: self.repository_id(),
-            chunks: (self.storage_mode == StorageMode::Chunked).then(|| {
-                ChunkStore::new(
-                    self.store_path().join(OBJECT_STORE_FILE),
-                    self.repository_id(),
-                )
-            }),
+        Store::new(
+            self.root_path(),
+            self.origin_storage(),
+            self.repository_id(),
+            self.storage_mode(),
+        )
+    }
+
+    pub(crate) fn ensure_content<'a>(
+        &self,
+        objects: impl IntoIterator<Item = (&'a ObjectId, &'a str)>,
+    ) -> Result<()> {
+        if self.on_demand {
+            let url = self.remote().expect("on-demand clones have a server URL");
+            self.store().ensure_content(url, objects, Form::Plain)?;
         }
+        Ok(())
     }
 
     /// Take in the server's newer commits. The working files take them in
