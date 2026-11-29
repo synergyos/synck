@@ -26,6 +26,9 @@ pub(crate) const HELD_FILE: &str = "held.json";
 /// Held commits taken out of the copy, until the working tree is based on
 /// what remains.
 const UNWIND_INTENT_NAME: &str = "unwind.json";
+/// After reordering, the working files can be based on a tree that no longer
+/// occurs at any sequence. Retain the unwind's old tree until checkout.
+const REORDERED_CHECKOUT_BASE: &str = "reordered-checkout-base.json";
 /// In the origin's `.synck`: one file per held clone naming the objects its
 /// unpushed commits reference.
 pub(crate) const PINS_DIRECTORY: &str = "pins";
@@ -75,9 +78,19 @@ pub(crate) struct PinnedUntil {
 #[serde(deny_unknown_fields)]
 struct Unwind {
     commits: Vec<String>,
-    /// The working tree's baseline in the copy without them.
     baseline: i64,
     held: Held,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reorder: Option<ReorderedHistory>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReorderedHistory {
+    /// Absent until the replacement history is installed.
+    publication: CommitId,
+    /// Still needed after the history swap, until the working tree is updated.
+    checkout_base: BTreeMap<String, CommittedNode>,
 }
 
 /// What a push sent.
@@ -500,25 +513,9 @@ impl Repository {
                 commits: withdrawn.to_vec(),
                 baseline: baseline.unwrap_or(head),
                 held,
+                reorder: None,
             };
-            rusqlite::Connection::open(storage.path())?.query_row(
-                "PRAGMA journal_mode=WAL",
-                [],
-                |_| Ok(()),
-            )?;
-            self.write_json_intent(UNWIND_INTENT_NAME, "unwind", &unwind)?;
-            // Recorded before the copy loses them; an unwind cut short forgets them.
-            let labels = self.add_withdrawn(saves)?;
-            // One transaction replaces the copy's content; the connections
-            // this process holds read the new content from their next query.
-            let source = rusqlite::Connection::open(storage.path())?;
-            let mut destination = rusqlite::Connection::open(self.storage().path())?;
-            let step = rusqlite::backup::Backup::new(&source, &mut destination)?.step(-1)?;
-            if step != rusqlite::backup::StepResult::Done {
-                return Err(LocalError::Integrity(format!(
-                    "history copy was not replaced: {step:?}"
-                )));
-            }
+            let labels = self.install_unwind(&storage, &unwind, saves)?;
             Ok((unwind, labels))
         }
         .await;
@@ -528,6 +525,59 @@ impl Repository {
         self.recover_current().await?;
         if self.remote().is_none() {
             self.pin_held_objects(&[]).await?;
+        }
+        Ok(labels)
+    }
+
+    pub(crate) async fn install_reordered_history(
+        &self,
+        storage: &SqliteStorage,
+        held: Held,
+        publication: CommitId,
+        baseline: i64,
+    ) -> Result<()> {
+        let checkout_base = if self.baseline() == 0 {
+            BTreeMap::new()
+        } else {
+            self.committed_tree().await?
+        };
+        let unwind = Unwind {
+            commits: Vec::new(),
+            baseline,
+            held,
+            reorder: Some(ReorderedHistory {
+                publication,
+                checkout_base,
+            }),
+        };
+        self.install_unwind(storage, &unwind, Vec::new())?;
+        self.finish_unwind(&unwind).await?;
+        self.recover_current().await
+    }
+
+    fn install_unwind(
+        &self,
+        storage: &SqliteStorage,
+        unwind: &Unwind,
+        saves: Vec<WithdrawnSave>,
+    ) -> Result<Vec<String>> {
+        let source = rusqlite::Connection::open(storage.path())?;
+        source.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+        self.write_json_intent(UNWIND_INTENT_NAME, "unwind", unwind)?;
+        // Record the saves before replacing the copy. Recovery forgets them
+        // if the original copy is still in place.
+        let labels = if saves.is_empty() {
+            Vec::new()
+        } else {
+            self.add_withdrawn(saves)?
+        };
+        // Connections held by this process see the replacement on their next query.
+        let mut destination = rusqlite::Connection::open(self.storage().path())?;
+        let step = rusqlite::backup::Backup::new(&source, &mut destination)?.step(-1)?;
+        if step != rusqlite::backup::StepResult::Done {
+            return Err(LocalError::Integrity(format!(
+                "history copy was not replaced: {step:?}"
+            )));
         }
         Ok(labels)
     }
@@ -547,8 +597,14 @@ impl Repository {
             .remove_head()
             .await
             .map_err(|error| LocalError::Integrity(error.to_string()))?;
-        self.advance_baseline(unwind.baseline)?;
-        self.clear_intent(UNWIND_INTENT_NAME)
+        self.reset_baseline(unwind.baseline)?;
+        if unwind.reorder.is_none() {
+            return self.clear_intent(UNWIND_INTENT_NAME);
+        }
+        let intent = self.metadata_path().join(UNWIND_INTENT_NAME);
+        let base = self.metadata_path().join(REORDERED_CHECKOUT_BASE);
+        crate::repository::replace_file(&intent, &base).at("publish checkout base", &base)?;
+        sync_directory(self.metadata_path())
     }
 
     /// Finish an unwind cut short, before anything reads the projection.
@@ -557,6 +613,15 @@ impl Repository {
         let Some(unwind) = self.read_json_intent::<Unwind>(UNWIND_INTENT_NAME, "unwind")? else {
             return Ok(());
         };
+        if let Some(reorder) = &unwind.reorder
+            && self
+                .core()
+                .get_commit(self.repository_id().clone(), reorder.publication.clone())
+                .await?
+                .is_none()
+        {
+            return self.clear_intent(UNWIND_INTENT_NAME);
+        }
         for commit_id in &unwind.commits {
             let commit_id = CommitId::parse(commit_id)
                 .map_err(|error| LocalError::Integrity(error.to_string()))?;
@@ -571,6 +636,28 @@ impl Repository {
             }
         }
         self.finish_unwind(&unwind).await
+    }
+
+    pub(crate) fn reordered_checkout_base(
+        &self,
+    ) -> Result<Option<BTreeMap<String, CommittedNode>>> {
+        Ok(self
+            .read_json_intent::<Unwind>(REORDERED_CHECKOUT_BASE, "checkout base")?
+            .filter(|unwind| unwind.baseline == self.baseline())
+            .and_then(|unwind| unwind.reorder)
+            .map(|reorder| reorder.checkout_base))
+    }
+
+    pub(crate) fn has_reordered_checkout_base(&self) -> Result<bool> {
+        let path = self.metadata_path().join(REORDERED_CHECKOUT_BASE);
+        path.try_exists().at("inspect checkout base", &path)
+    }
+
+    pub(crate) fn clear_reordered_checkout_base(&self) -> Result<()> {
+        if self.has_reordered_checkout_base()? {
+            self.clear_intent(REORDERED_CHECKOUT_BASE)?;
+        }
+        Ok(())
     }
 
     /// A held clone's commits that the origin does not have, oldest first;
