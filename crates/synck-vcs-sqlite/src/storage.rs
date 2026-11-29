@@ -1879,26 +1879,26 @@ fn live_descendant_left(
 }
 
 impl SqliteTxn {
-    /// Find a live item a subtree trash would leave behind, on the commit's
+    /// Find a live item a subtree removal would leave behind, on the commit's
     /// final rows. The server's pre-acceptance check uses `live_descendant_left`.
     pub fn live_descendant_outside(
         &self,
         repo_id: &RepoId,
-        trashed: &std::collections::HashSet<ItemId>,
+        removed: &std::collections::HashSet<ItemId>,
     ) -> Result<Option<ItemId>, StorageError> {
-        if trashed.is_empty() {
+        if removed.is_empty() {
             return Ok(None);
         }
         let conn = self.conn()?;
         conn.execute_batch(
-            "CREATE TEMP TABLE replay_trashed (item_id TEXT PRIMARY KEY) WITHOUT ROWID",
+            "CREATE TEMP TABLE replay_removed (item_id TEXT PRIMARY KEY) WITHOUT ROWID",
         )
         .map_err(map_sqlite_error)?;
         {
             let mut insert = conn
-                .prepare("INSERT INTO replay_trashed VALUES (?1)")
+                .prepare("INSERT INTO replay_removed VALUES (?1)")
                 .map_err(map_sqlite_error)?;
-            for id in trashed {
+            for id in removed {
                 insert.execute([id.as_str()]).map_err(map_sqlite_error)?;
             }
         }
@@ -1921,9 +1921,9 @@ impl SqliteTxn {
         .map_err(map_sqlite_error)?;
         conn.query_row(
             "WITH RECURSIVE descendants(item_id, live) AS (
-                SELECT i.item_id, i.lifecycle_state = 'LIVE'
-                FROM replay_trashed t CROSS JOIN vcs_items i ON i.item_id = t.item_id
-                WHERE i.repo_id = ?1 AND i.item_type = 'FOLDER' AND i.lifecycle_state = 'TRASH'
+                SELECT i.item_id, 0
+                FROM replay_removed t CROSS JOIN vcs_items i ON i.item_id = t.item_id
+                WHERE i.repo_id = ?1 AND i.item_type = 'FOLDER' AND i.lifecycle_state <> 'LIVE'
                 UNION
                 SELECT child.item_id, child.live
                 FROM descendants parent JOIN replay_children child ON child.parent_id = parent.item_id

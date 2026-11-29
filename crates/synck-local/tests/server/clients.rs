@@ -812,6 +812,159 @@ async fn push_fixture(layer: impl FnOnce(axum::Router) -> axum::Router) -> Fixtu
 }
 
 #[tokio::test]
+async fn push_withdraws_the_commit_with_a_stale_subtree_guard_and_its_suffix() {
+    let fixture = fixture().await;
+    std::fs::create_dir_all(fixture.origin.join("parent/child")).unwrap();
+    std::fs::write(fixture.origin.join("parent/child/old.txt"), "old").unwrap();
+    ok(
+        &fixture.origin,
+        "",
+        &["commit", "-m", "Add the parent and child"],
+    );
+    let clone = fixture.clone("laptop", true);
+    std::fs::write(clone.join("first.txt"), "first").unwrap();
+    let first =
+        json(&clone, &fixture.writer, &["commit", "-m", "Add first.txt"])["commit_id"].clone();
+    std::fs::rename(clone.join("parent/child"), clone.join("child")).unwrap();
+    std::fs::remove_dir(clone.join("parent")).unwrap();
+    let moved = json(
+        &clone,
+        &fixture.writer,
+        &["commit", "-m", "Move child and delete parent"],
+    )["commit_id"]
+        .clone();
+    std::fs::write(clone.join("later.txt"), "later").unwrap();
+    let later =
+        json(&clone, &fixture.writer, &["commit", "-m", "Add later.txt"])["commit_id"].clone();
+    std::fs::write(fixture.origin.join("parent/child/new.txt"), "new").unwrap();
+    ok(
+        &fixture.origin,
+        "",
+        &["commit", "-m", "Add a new descendant"],
+    );
+    ok(&clone, &fixture.writer, &["pull"]);
+    assert!(clone.join("child/new.txt").is_file());
+    assert_eq!(
+        json(&clone, &fixture.writer, &["status"])["held_commits"],
+        serde_json::json!([first, moved, later])
+    );
+
+    let push = synck(&clone, &fixture.writer, &["--json", "push"]);
+    assert!(!push.status.success());
+    let error: Value = serde_json::from_slice(&push.stderr).unwrap();
+    assert_eq!(error["error"]["withdrawn"], serde_json::json!(["w1", "w2"]));
+    let withdrawn = json(&clone, &fixture.writer, &["withdrawn"]);
+    assert_eq!(withdrawn["withdrawn"][0]["commit_id"], later);
+    assert_eq!(withdrawn["withdrawn"][1]["commit_id"], moved);
+    assert_eq!(
+        json(&clone, &fixture.writer, &["status"])["held_commits"],
+        serde_json::json!([])
+    );
+    assert!(clone.join("child/new.txt").is_file());
+    assert!(clone.join("later.txt").is_file());
+    ok(&fixture.origin, "", &["show", first.as_str().unwrap()]);
+    ok(&clone, &fixture.writer, &["push"]);
+}
+
+#[tokio::test]
+async fn pull_withdraws_a_held_create_under_an_incoming_tombstone() {
+    use synck_vcs::config::CoreConfig;
+    use synck_vcs::repo::Repo;
+    use synck_vcs::storage::Storage;
+    use synck_vcs::types::{CommitProposal, ItemId, RepoId};
+    use synck_vcs_sqlite::SqliteStorage;
+
+    let fixture = fixture().await;
+    let repo_id = RepoId::parse(fixture.url.rsplit('/').next().unwrap()).unwrap();
+    let core = Repo::new(
+        Storage::new(Arc::new(SqliteStorage::new(
+            fixture.origin.join(".synck/repository.sqlite3"),
+        ))),
+        CoreConfig::default(),
+    );
+    let folder = ItemId::new();
+    let append = |event| {
+        core.append(
+            repo_id.clone(),
+            CommitProposal {
+                author_id: "owner".into(),
+                committer_id: "owner".into(),
+                message: None,
+                occurred_at: None,
+                operation_id: Some(uuid::Uuid::new_v4().to_string()),
+                events: vec![serde_json::from_value(event).unwrap()],
+            },
+        )
+    };
+    append(serde_json::json!({
+        "item_id": folder, "event_type": "FOLDER::CREATE",
+        "create_item": {"item_type": "FOLDER", "name": "projects"},
+    }))
+    .await
+    .unwrap();
+    core.sequence_repo_activity(repo_id.clone(), 1)
+        .await
+        .unwrap();
+    let clone = fixture.clone("laptop", true);
+    std::fs::write(clone.join("projects/new.txt"), "held").unwrap();
+    let held = json(&clone, &fixture.writer, &["commit", "-m", "Add new.txt"])["commit_id"].clone();
+    append(serde_json::json!({
+        "item_id": folder, "event_type": "FOLDER::TOMBSTONE", "base_seq": 1,
+        "set_tombstoned": true,
+    }))
+    .await
+    .unwrap();
+    core.sequence_repo_activity(repo_id.clone(), 1)
+        .await
+        .unwrap();
+
+    let pull = synck(&clone, &fixture.writer, &["--json", "pull"]);
+    assert_eq!(
+        json(&clone, &fixture.writer, &["withdrawn"])["withdrawn"][0]["commit_id"],
+        held,
+        "{pull:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(clone.join("projects/new.txt")).unwrap(),
+        "held"
+    );
+}
+
+#[tokio::test]
+async fn pull_withdraws_the_folder_trash_but_keeps_its_earlier_rename() {
+    let fixture = fixture().await;
+    std::fs::create_dir(fixture.origin.join("projects")).unwrap();
+    ok(&fixture.origin, "", &["commit", "-m", "Add projects"]);
+    let clone = fixture.clone("laptop", true);
+    let renamed = json(
+        &clone,
+        &fixture.writer,
+        &["mv", "projects", "renamed", "-m", "Rename projects"],
+    )["commit_id"]
+        .clone();
+    std::fs::remove_dir(clone.join("renamed")).unwrap();
+    let trashed =
+        json(&clone, &fixture.writer, &["commit", "-m", "Delete renamed"])["commit_id"].clone();
+    std::fs::write(fixture.origin.join("projects/new.txt"), "new").unwrap();
+    ok(&fixture.origin, "", &["commit", "-m", "Add new.txt"]);
+
+    let pull = synck(&clone, &fixture.writer, &["--json", "pull"]);
+    let withdrawn = json(&clone, &fixture.writer, &["withdrawn"]);
+    assert_eq!(
+        withdrawn["withdrawn"][0]["commit_id"], trashed,
+        "{withdrawn}, {pull:?}"
+    );
+    assert_eq!(withdrawn["withdrawn"].as_array().unwrap().len(), 1);
+    std::fs::create_dir_all(clone.join("renamed")).unwrap();
+    ok(&clone, &fixture.writer, &["pull"]);
+    assert_eq!(
+        json(&clone, &fixture.writer, &["status"])["held_commits"],
+        serde_json::json!([renamed])
+    );
+    assert!(clone.join("renamed/new.txt").is_file());
+}
+
+#[tokio::test]
 async fn push_uses_the_generation_of_the_history_it_pulled() {
     use axum::body::{Body, to_bytes};
     use axum::http::{Method, StatusCode};
