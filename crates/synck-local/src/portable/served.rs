@@ -431,25 +431,7 @@ impl ServedRepository {
             .collect();
         // A replayed commit carries no subtree guard: an item added to a folder
         // it trashes since it was made must not stay live there.
-        let mut removed = HashSet::new();
-        let mut moved = HashSet::new();
-        for event in &proposal.events {
-            let Some(item_id) = &event.item_id else {
-                continue;
-            };
-            if event.set_in_trash == Some(true) || event.set_tombstoned == Some(true) {
-                removed.insert(item_id.clone());
-            }
-            if event.set_parent.is_some() {
-                moved.insert(item_id.clone());
-            }
-        }
-        if self
-            .storage
-            .live_descendant_left(&self.repo_id, &removed, &moved)
-            .map_err(corrupt)?
-            .is_some()
-        {
+        if self.trash_leaves_live_item(&core, &proposal.events).await? {
             return self.conflict(&core, items).await;
         }
         let accepted = core
@@ -490,6 +472,106 @@ impl ServedRepository {
             .await?
             .ok_or_else(|| corrupt("accepted commit is missing"))?;
         Ok(Acceptance::Accepted(self.receipt(commit)?))
+    }
+
+    /// Whether `events` leave a live item inside a folder they trash, on the
+    /// commit's final tree: an editable clone refuses to replay that commit.
+    /// Events Core refuses are left to Core.
+    async fn trash_leaves_live_item(&self, core: &Repo, events: &[EventProposal]) -> Result<bool> {
+        use synck_vcs::transition::{ItemState, apply_event};
+
+        let removes = |event: &EventProposal| {
+            event.set_in_trash == Some(true) || event.set_tombstoned.is_some()
+        };
+        if !events.iter().any(removes) {
+            return Ok(false);
+        }
+        let mut ids: Vec<ItemId> = events.iter().filter_map(|e| e.item_id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        let mut states: HashMap<ItemId, ItemState> = core
+            .get_items(self.repo_id.clone(), ids)
+            .await?
+            .iter()
+            .map(|row| (row.item_id.clone(), ItemState::from(row)))
+            .collect();
+        let mut removed = HashSet::new();
+        for event in events {
+            let Some(item_id) = &event.item_id else {
+                continue;
+            };
+            if let Some(create) = &event.create_item {
+                let Ok(state) = ItemState::from_create(create, None) else {
+                    return Ok(false);
+                };
+                states.insert(item_id.clone(), state);
+            }
+            let Some(state) = states.get_mut(item_id) else {
+                return Ok(false);
+            };
+            if apply_event(state, event).is_err() {
+                return Ok(false);
+            }
+            if removes(event) {
+                removed.insert(item_id.clone());
+            }
+        }
+        removed.retain(|id| {
+            let state = &states[id];
+            state.item_type == "FOLDER" && state.lifecycle_state != LifecycleState::Live
+        });
+        if removed.is_empty() {
+            return Ok(false);
+        }
+        // The canonical schema indexes live names. Walking through trash also
+        // needs a parent lookup, so build one over the final rows for this check.
+        let connection = self.storage.open_readonly().map_err(corrupt)?;
+        connection.execute_batch(
+            "CREATE TEMP TABLE final_items (
+                 item_id TEXT PRIMARY KEY, parent_id TEXT, live INTEGER NOT NULL,
+                 tombstoned INTEGER NOT NULL, removed INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TEMP TABLE final_children (
+                 parent_id TEXT NOT NULL, item_id TEXT NOT NULL, live INTEGER NOT NULL,
+                 PRIMARY KEY (parent_id, item_id)
+             ) WITHOUT ROWID;",
+        )?;
+        {
+            let mut insert =
+                connection.prepare("INSERT INTO final_items VALUES (?1, ?2, ?3, ?4, ?5)")?;
+            for (item_id, state) in &states {
+                insert.execute(params![
+                    item_id.as_str(),
+                    state.parent_folder_id.as_ref().map(ItemId::as_str),
+                    state.lifecycle_state == LifecycleState::Live,
+                    state.lifecycle_state == LifecycleState::Tombstoned,
+                    removed.contains(item_id),
+                ])?;
+            }
+        }
+        connection.execute(
+            "INSERT INTO final_children
+             SELECT parent_folder_id, item_id, lifecycle_state = 'LIVE' FROM vcs_items i
+             WHERE repo_id = ?1 AND parent_folder_id IS NOT NULL
+               AND lifecycle_state <> 'TOMBSTONED'
+               AND NOT EXISTS (SELECT 1 FROM final_items f WHERE f.item_id = i.item_id)
+             UNION ALL
+             SELECT parent_id, item_id, live FROM final_items
+             WHERE parent_id IS NOT NULL AND NOT tombstoned",
+            [self.repo_id.as_str()],
+        )?;
+        Ok(connection.query_row(
+            "WITH RECURSIVE descendants(item_id, live) AS (
+                 SELECT item_id, 0 FROM final_items WHERE removed
+                 UNION
+                 SELECT child.item_id, child.live
+                 FROM descendants parent
+                 JOIN final_children child ON child.parent_id = parent.item_id
+             )
+             SELECT EXISTS (SELECT 1 FROM descendants WHERE live)",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     /// A conflict listing the current heads of `items`; zero for an absent

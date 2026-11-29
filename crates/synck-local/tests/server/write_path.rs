@@ -575,7 +575,7 @@ impl WriteFixture {
             )
             .await;
         let (status, body) = self.submit(&request).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK, "{operation}: {:?}", refusal(&body));
         submit_result(&body)
     }
 }
@@ -676,6 +676,63 @@ async fn folder_trash_conflicts_with_a_child_added_since() {
     assert!(moved.set_parent == Some(None));
     let together = fixture.commit("move-and-trash", vec![moved, trash]).await;
     assert!(matches!(together, SubmitResult::Accepted { .. }));
+}
+
+#[tokio::test]
+async fn folder_trash_admission_checks_the_final_tree() {
+    let fixture = WriteFixture::new().await;
+    let folder = |name: &str| {
+        let item_id = ItemId::new();
+        let create = event(serde_json::json!({
+            "item_id": item_id,
+            "event_type": "FOLDER::CREATE",
+            "create_item": {"item_type": "FOLDER", "name": name},
+        }));
+        (item_id, create)
+    };
+    let (kept, create_kept) = folder("kept");
+    let (empty, create_empty) = folder("empty");
+    fixture.put_objects(&[(object_id(b""), b"")]).await;
+    let (_, mut child) = create_file(&fixture.repository.repo_id, "child", b"");
+    child.create_item.as_mut().unwrap().parent_folder_id = Some(kept.clone());
+    let created = fixture
+        .commit("folders", vec![create_kept, create_empty, child])
+        .await;
+    assert!(matches!(created, SubmitResult::Accepted { .. }));
+
+    // Trashed and restored in one commit, the folder ends live with its child.
+    let trash = |item_id: &ItemId| {
+        event(serde_json::json!({
+            "item_id": item_id,
+            "event_type": "FOLDER::TRASH",
+            "set_in_trash": true,
+            "base_seq": 1,
+        }))
+    };
+    let restore = event(serde_json::json!({
+        "item_id": kept,
+        "event_type": "FOLDER::RESTORE",
+        "set_in_trash": false,
+        "base_seq": 1,
+    }));
+    let round_trip = fixture
+        .commit("trash-and-restore", vec![trash(&kept), restore])
+        .await;
+    assert!(
+        matches!(round_trip, SubmitResult::Accepted { .. }),
+        "{round_trip:?}"
+    );
+
+    // A note created in the folder the same commit trashes stays live there.
+    let note = event(serde_json::json!({
+        "item_id": ItemId::new(),
+        "event_type": "NOTE::CREATE",
+        "create_item": {"item_type": "NOTE", "name": "note", "parent_folder_id": empty},
+    }));
+    let left = fixture
+        .commit("trash-with-note", vec![trash(&empty), note])
+        .await;
+    assert!(matches!(left, SubmitResult::Conflict { .. }), "{left:?}");
 }
 
 #[tokio::test]

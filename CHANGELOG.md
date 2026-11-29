@@ -59,7 +59,10 @@ SQLite is the only container and protocol 2 the only transfer.
   item and attached-ref events alike, so it no longer accepts a commit that
   `synck repository verify` then refuses.
 - Trashing a folder in which another writer has since added a file is a
-  conflict; the file no longer stays live inside the trashed folder.
+  conflict; the file no longer stays live inside the trashed folder. The
+  check reads the commit's final tree: a folder trashed and restored in one
+  commit is accepted, and an item created in a folder the same commit trashes
+  is a conflict.
 - Uploads, request digests and receipts are kept per token name and history
   generation, so two tokens can use one operation ID, and a submission that
   was not accepted no longer blocks its operation ID.
