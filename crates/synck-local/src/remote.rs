@@ -39,6 +39,7 @@ use crate::commands::{
     Held, PushOutcome, commit_operation_id, empty_history, read_held, stored_proposal, write_held,
 };
 use crate::error::{IoContext, LocalError, Result};
+use crate::history_install::ReplayConflict;
 use crate::repository::{Config, Repository};
 use crate::{AgentLease, AgentLock};
 
@@ -763,7 +764,7 @@ impl<'a> Store<'a> {
         commit: &CommitRow,
         editable: bool,
         on_demand: bool,
-    ) -> Result<std::result::Result<(i64, bool), Vec<ItemId>>> {
+    ) -> Result<std::result::Result<(i64, bool), ReplayConflict>> {
         if let Some(existing) = self
             .storage
             .get_commit_readonly(self.repo_id, &commit.commit_id)
@@ -829,7 +830,7 @@ impl<'a> Store<'a> {
         &self,
         remote: &Remote,
         held: &mut Held,
-    ) -> Result<std::result::Result<(), Vec<ItemId>>> {
+    ) -> Result<std::result::Result<(), ReplayConflict>> {
         let start = held
             .remote
             .clone()
@@ -1514,17 +1515,16 @@ impl Repository {
     pub(crate) async fn take_in_remote(&self) -> Result<()> {
         match self.take_in_remote_items().await? {
             Ok(()) => Ok(()),
-            Err(items) => Err(LocalError::HeldConflict {
-                paths: self.item_paths(&items).await?,
+            Err(conflict) => Err(LocalError::HeldConflict {
+                paths: self.item_paths(conflict.items()).await?,
             }),
         }
     }
 
-    /// Take in the server's newer commits, or return the items of the first
-    /// one this history cannot take.
+    /// Take in the server's newer commits, or report the first replay conflict.
     pub(crate) async fn take_in_remote_items(
         &self,
-    ) -> Result<std::result::Result<(), Vec<ItemId>>> {
+    ) -> Result<std::result::Result<(), ReplayConflict>> {
         let remote = self.remote_client()?;
         let mut held = read_held(self.metadata_path())?;
         let head = self.head_repo_seq()?;
@@ -1569,8 +1569,20 @@ impl Repository {
                     .remove(&operation_id)
                     .unwrap_or_default()
             };
-            self.send_commit(&remote, &repository, commit_id.clone(), guards)
-                .await?;
+            let guarded = !guards.is_empty();
+            match self
+                .send_commit(&remote, &repository, commit_id.clone(), guards)
+                .await
+            {
+                Err(LocalError::HeldConflict { paths }) if guarded => {
+                    // A stale guard can reject a commit that pulled history
+                    // can replay. The server rejected this exact proposal.
+                    let withdrawn = self.unwind_held(&pushed[index..], false).await?;
+                    self.pull().await?;
+                    return Err(LocalError::HeldMerged { paths, withdrawn });
+                }
+                result => result?,
+            }
             if index + 1 == pushed.len() {
                 held.pushed_seq = self.head_repo_seq()?;
                 held.confirmed.clear();

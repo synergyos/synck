@@ -17,6 +17,7 @@
 
 use super::*;
 use crate::comparison::{FileBytes, TEXT_DIFF_MAX_BYTES};
+use crate::history_install::ReplayConflict;
 
 pub(super) const PULL_INTENT_VERSION: u32 = 1;
 pub(super) const PULL_INTENT_NAME: &str = "pull.json";
@@ -329,12 +330,12 @@ impl Repository {
         let mut withdrawn = Vec::new();
         // A writer's own fetch from a server is in `pull_if_behind`.
         if self.held() && (merge || self.remote().is_none()) {
-            if let Err(items) = self.take_in_items().await? {
-                let paths = self.item_paths(&items).await?;
+            if let Err(conflict) = self.take_in_items().await? {
+                let paths = self.item_paths(conflict.items()).await?;
                 if !merge {
                     return Err(LocalError::HeldConflict { paths });
                 }
-                withdrawn = self.withdraw_held(items).await?;
+                withdrawn = self.withdraw_held(conflict).await?;
                 unwound = paths;
             }
         }
@@ -477,8 +478,8 @@ impl Repository {
     }
 
     /// Take in the origin's or the server's newer commits, or return the
-    /// items of the first one held commits keep this history from taking.
-    pub(super) async fn take_in_items(&self) -> Result<std::result::Result<(), Vec<ItemId>>> {
+    /// first conflict that keeps this history from taking them.
+    pub(super) async fn take_in_items(&self) -> Result<std::result::Result<(), ReplayConflict>> {
         if self.remote().is_some() {
             self.take_in_remote_items().await
         } else {

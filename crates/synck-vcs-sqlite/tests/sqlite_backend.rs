@@ -67,6 +67,28 @@ fn commit(events: Vec<EventProposal>) -> CommitProposal {
 }
 
 #[tokio::test]
+async fn removing_the_state_index_head_uses_full_wal_sync() {
+    let (_directory, storage) = backend();
+    storage.init_schema().await.unwrap();
+    let repo_id = RepoId::new();
+    storage.catch_up_state_index(&repo_id).await.unwrap();
+    let mut store = storage.state_index_store(repo_id).unwrap();
+    // Observe SQLite's durability setting at the DELETE itself.
+    store
+        .authority_connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER require_durable_head_removal
+         BEFORE DELETE ON main.vcs_state_projection_heads
+         WHEN (SELECT synchronous FROM pragma_synchronous) < 2
+         BEGIN SELECT RAISE(ABORT, 'state index head removed without FULL sync'); END;",
+        )
+        .unwrap();
+    assert!(store.projection_head().await.unwrap().is_some());
+    store.remove_head().await.unwrap();
+    assert!(store.projection_head().await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn state_verification_bounds_bytes_without_rejecting_large_item_values() {
     let (_directory, backend) = backend();
     let repo_id = RepoId::new();
