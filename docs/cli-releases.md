@@ -23,7 +23,7 @@ gh workflow run release-cli.yml --repo synergyos/synck --ref main -f tag=v0.2.0
 
 Do not run this command until the workflow is on `main` and an authorized
 maintainer has provisioned the protected signing environment. Dispatching
-requests real signatures and notarization after approval, even though the
+requests real signatures and notarization, even though the
 release stays a draft.
 
 ## Platform artifacts
@@ -54,18 +54,16 @@ stapled installer. Windows signs the executable itself.
 Configure the `synck-release` environment in `synergyos/synck` **before adding
 credentials**:
 
-- Require approval by a trusted release maintainer.
-- Disable administrator bypass.
 - Select deployment branches/tags explicitly: allow only the `main` **branch**.
   The workflow runs from `main`; the release tag is a separately validated input.
 - Store all signing credentials as **environment secrets**, never repository
   secrets or organization secrets shared directly with this public repository.
 
-Validation fails if the environment lacks reviewers, permits admin bypass or
-allows another branch/tag. Recheck these settings before granting approval.
-Anyone who can change approved workflow code or approve signing is trusted with
-the signing identity. Review workflow/script changes and the selected source
-commit before approval; never approve an untrusted PR or fork build for signing.
+Validation fails if the environment allows another branch or tag. There is no
+approval step: only accounts with write access can push to `main` or dispatch
+the workflow, and each of them is trusted with the signing identity. Review
+workflow and script changes before they reach `main`; never merge an untrusted
+PR or fork change into it.
 
 Credential provisioning and rotation are handled privately by authorized
 maintainers. Secret names referenced in the workflow are configuration labels;

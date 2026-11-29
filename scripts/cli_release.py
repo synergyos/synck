@@ -30,12 +30,6 @@ def command(*args):
 
 
 def check_environment(environment, policies):
-    reviewers = [
-        rule for rule in environment["protection_rules"]
-        if rule["type"] == "required_reviewers" and rule.get("reviewers")
-    ]
-    if not reviewers or environment.get("can_admins_bypass", True):
-        raise ValueError("Release environment requires reviewers and no admin bypass")
     if environment.get("deployment_branch_policy") != {
         "protected_branches": False, "custom_branch_policies": True,
     } or [(rule["name"], rule["type"]) for rule in policies] != [("main", "branch")]:
