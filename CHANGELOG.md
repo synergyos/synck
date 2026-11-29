@@ -35,8 +35,10 @@ SQLite is the only container and protocol 2 the only transfer.
 - Clone and pull replay commits that move children out of a folder and trash it
   together.
 - Pull withdraws a held folder deletion when an incoming file goes into that
-  folder, instead of failing with `parent not live` on every retry. Its
-  conflict names the folder deleted here; recreating it lets the file in.
+  folder and keeps earlier held changes such as a rename. Recreating the
+  deleted folder at its current path lets the file in.
+- Pull withdraws held work that would leave a live item under a folder the
+  server permanently deleted. Its changes remain in the working tree.
 - Pull withdraws a held folder move when replaying the server's move would
   create a cycle.
 - An interrupted clone can restart during initial setup, before it has
@@ -47,6 +49,8 @@ SQLite is the only container and protocol 2 the only transfer.
 - Push uses the generation installed by pull and verifies recovered receipts
   against the exact submission.
 - Push carries the original subtree guards for held folder changes.
+- When the server rejects a guarded commit with a conflict, push withdraws
+  that commit and its pending suffix into the working tree.
 - Outlook `.msg` import reads identity and thread from MAPI properties and
   decodes
   RTF bodies with each font's charset.

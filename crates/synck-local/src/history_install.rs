@@ -9,6 +9,20 @@ use synck_vcs_sqlite::SqliteStorage;
 use crate::error::{LocalError, Result};
 use crate::portable::VerifyOwned;
 
+pub(crate) enum ReplayConflict {
+    Items(Vec<ItemId>),
+    ParentNotLive(ItemId),
+}
+
+impl ReplayConflict {
+    pub(crate) fn items(&self) -> &[ItemId] {
+        match self {
+            Self::Items(items) => items,
+            Self::ParentNotLive(parent) => std::slice::from_ref(parent),
+        }
+    }
+}
+
 fn integrity(error: impl std::fmt::Display) -> LocalError {
     LocalError::Integrity(error.to_string())
 }
@@ -20,7 +34,7 @@ pub(crate) async fn install(
     commit: &CommitRow,
     operation_id: Option<String>,
     mut next_page: impl FnMut() -> Result<Option<Vec<CommitEventRow>>>,
-) -> Result<std::result::Result<i64, Vec<ItemId>>> {
+) -> Result<std::result::Result<i64, ReplayConflict>> {
     let repo_id = &commit.repo_id;
     let editable = operation_id.is_some();
     let position = commit
@@ -32,7 +46,7 @@ pub(crate) async fn install(
         .ok_or_else(|| integrity("repository sequence exhausted"))?;
     if commit.event_count == 0 && position != local_position && editable {
         // The no-op identity depends on its original position.
-        return Ok(Err(Vec::new()));
+        return Ok(Err(ReplayConflict::Items(Vec::new())));
     }
     if (!editable || commit.event_count == 0) && position != local_position {
         return Err(integrity("publication does not follow local history"));
@@ -79,7 +93,7 @@ pub(crate) async fn install(
             // conflict to that item so earlier unrelated work stays held.
             let parent = replay.push_with(event, |id| txn.replay_item(repo_id, id))?;
             if editable && let Some(id) = replay.stale_item() {
-                return Ok(Err(vec![id.clone()]));
+                return Ok(Err(ReplayConflict::Items(vec![id.clone()])));
             }
             if let Some(finding) = replay.finding() {
                 return Err(integrity(finding));
@@ -131,11 +145,11 @@ pub(crate) async fn install(
     .await
     {
         Err(synck_vcs::errors::CoreError::CycleDetected { item_id, .. }) if editable => {
-            return Ok(Err(vec![item_id]));
+            return Ok(Err(ReplayConflict::Items(vec![item_id])));
         }
-        // A held commit trashed the folder an incoming commit places an item in.
+        // A held commit removed the folder an incoming commit places an item in.
         Err(synck_vcs::errors::CoreError::ParentNotLive { parent_item_id, .. }) if editable => {
-            return Ok(Err(vec![parent_item_id]));
+            return Ok(Err(ReplayConflict::ParentNotLive(parent_item_id)));
         }
         result => result?,
     }
@@ -165,19 +179,19 @@ pub(crate) async fn install(
     for item in items.values() {
         match txn.put_item(item).await {
             Err(synck_vcs::errors::StorageError::UniqueViolation { .. }) if editable => {
-                return Ok(Err(items.keys().cloned().collect()));
+                return Ok(Err(ReplayConflict::Items(items.keys().cloned().collect())));
             }
             result => result?,
         }
     }
     // Check the final tree, including moves and lifecycle changes made by this commit.
     if editable
-        && changes.trashed.iter().any(|id| {
-            items[id].item_type == "FOLDER" && items[id].lifecycle_state == LifecycleState::Trash
+        && changes.removed.iter().any(|id| {
+            items[id].item_type == "FOLDER" && items[id].lifecycle_state != LifecycleState::Live
         })
-        && let Some(item) = txn.live_descendant_outside(repo_id, &changes.trashed)?
+        && let Some(item) = txn.live_descendant_outside(repo_id, &changes.removed)?
     {
-        return Ok(Err(vec![item]));
+        return Ok(Err(ReplayConflict::Items(vec![item])));
     }
     Box::new(txn).commit().await?;
     Ok(Ok(local_position))

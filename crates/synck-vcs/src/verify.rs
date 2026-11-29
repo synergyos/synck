@@ -107,7 +107,7 @@ impl SemanticVerifier {
             touched: HashMap::new(),
             set_links: HashSet::new(),
             changed_parents: HashSet::new(),
-            trashed: HashSet::new(),
+            removed: HashSet::new(),
             stale_item: None,
         }
     }
@@ -560,14 +560,14 @@ pub struct SemanticCommit<'a> {
     touched: HashMap<ItemId, Option<ItemState>>,
     set_links: HashSet<ItemId>,
     changed_parents: HashSet<ItemId>,
-    trashed: HashSet<ItemId>,
+    removed: HashSet<ItemId>,
     stale_item: Option<ItemId>,
 }
 
 pub struct ReplayChanges {
     pub changed_parents: HashSet<ItemId>,
     pub set_links: HashSet<ItemId>,
-    pub trashed: HashSet<ItemId>,
+    pub removed: HashSet<ItemId>,
 }
 
 impl SemanticCommit<'_> {
@@ -611,8 +611,9 @@ impl SemanticCommit<'_> {
                     {
                         self.changed_parents.insert(event.item_id.clone());
                     }
-                    if proposal.set_in_trash == Some(true) {
-                        self.trashed.insert(event.item_id.clone());
+                    if proposal.set_in_trash == Some(true) || proposal.set_tombstoned == Some(true)
+                    {
+                        self.removed.insert(event.item_id.clone());
                     }
                     let context = format!("{label} event {}", event.commit_event_idx);
                     if let Err(error) =
@@ -715,7 +716,7 @@ impl SemanticCommit<'_> {
         let changes = ReplayChanges {
             changed_parents: std::mem::take(&mut self.changed_parents),
             set_links: std::mem::take(&mut self.set_links),
-            trashed: std::mem::take(&mut self.trashed),
+            removed: std::mem::take(&mut self.removed),
         };
         (self.finish_inner(false), changes)
     }

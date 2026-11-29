@@ -15,6 +15,7 @@
 //! with the origin's like any other. Committing the result makes new proposals.
 
 use super::*;
+use crate::history_install::ReplayConflict;
 use synck_vcs::config::CoreConfig;
 use synck_vcs::errors::CoreError;
 use synck_vcs::repo::Repo;
@@ -224,7 +225,7 @@ async fn replay(
     target: &SqliteStorage,
     repo_id: &RepoId,
     after: i64,
-) -> Result<std::result::Result<i64, Vec<ItemId>>> {
+) -> Result<std::result::Result<i64, ReplayConflict>> {
     let mut last = after;
     loop {
         let commits = source
@@ -291,7 +292,7 @@ impl Repository {
     /// Replay the origin's newer commits into this held clone's history, or
     /// return the items of the first one it cannot take. The working files
     /// take them in afterwards, as in any pull.
-    pub(super) async fn take_in_origin(&self) -> Result<std::result::Result<(), Vec<ItemId>>> {
+    pub(super) async fn take_in_origin(&self) -> Result<std::result::Result<(), ReplayConflict>> {
         let mut held = read_held(self.metadata_path())?;
         let head = self.head_repo_seq()?;
         let last = match replay(
@@ -342,11 +343,9 @@ impl Repository {
         write_held(self.metadata_path(), &held)
     }
 
-    /// The origin moved `items` past the held commits. Withdraw the first held
-    /// commit that changes one of them and every later one, keeping those
-    /// before it, until the origin's newer commits replay. Returns the labels
-    /// the withdrawn commits are recorded under.
-    pub(super) async fn withdraw_held(&self, mut items: Vec<ItemId>) -> Result<Vec<String>> {
+    /// Withdraw the conflicting held commit and its suffix until the origin's
+    /// newer commits replay. Return the labels of the withdrawn saves.
+    pub(super) async fn withdraw_held(&self, mut conflict: ReplayConflict) -> Result<Vec<String>> {
         let mut labels = Vec::new();
         loop {
             let commits = self.held_commits().await?.unwrap_or_default();
@@ -355,28 +354,56 @@ impl Repository {
                     "the origin's history does not replay without held commits".into(),
                 ));
             }
-            let conflicting: HashSet<&ItemId> = items.iter().collect();
-            let mut keep = commits.len() - 1;
+            let conflicting: HashSet<&ItemId> = conflict.items().iter().collect();
+            let mut first_conflicting = None;
             for (index, commit_id) in commits.iter().enumerate() {
                 let commit_id = CommitId::parse(commit_id)
                     .map_err(|error| LocalError::Integrity(error.to_string()))?;
                 let mut found = false;
+                let mut parent_live = None;
                 self.storage().visit_commit_events(
                     self.repository_id(), &commit_id, 0, i64::MAX as usize, false,
                     |row| {
-                        found = matches!(row, CommitEventRow::Item(event) if conflicting.contains(&event.item_id));
-                        Ok::<_, LocalError>(!found)
+                        let CommitEventRow::Item(event) = row else {
+                            return Ok::<_, LocalError>(true);
+                        };
+                        if !conflicting.contains(&event.item_id) {
+                            return Ok(true);
+                        }
+                        if matches!(&conflict, ReplayConflict::Items(_)) {
+                            found = true;
+                            return Ok(false);
+                        }
+                        let proposal = decode_event_proposal(&event.payload)
+                            .map_err(|error| LocalError::Integrity(error.to_string()))?;
+                        if proposal.set_tombstoned == Some(true) {
+                            parent_live = Some(false);
+                            return Ok(false);
+                        }
+                        if let Some(in_trash) = proposal.set_in_trash {
+                            parent_live = Some(!in_trash);
+                        }
+                        Ok(true)
                     },
                 )?;
                 if found {
-                    keep = index;
+                    first_conflicting = Some(index);
                     break;
                 }
+                // Only the deletion after the last restore still blocks replay.
+                match parent_live {
+                    Some(false) => {
+                        first_conflicting.get_or_insert(index);
+                    }
+                    Some(true) => first_conflicting = None,
+                    None => {}
+                }
             }
+            let keep = first_conflicting.unwrap_or(commits.len() - 1);
             labels.extend(self.unwind_held(&commits[keep..], keep > 0).await?);
             match self.take_in_items().await? {
                 Ok(()) => return Ok(labels),
-                Err(next) => items = next,
+                Err(next) => conflict = next,
             }
         }
     }
@@ -385,7 +412,11 @@ impl Repository {
     /// this clone's history copy, leaving their changes in the working files,
     /// which are then based on the copy without them. `keeps` says whether
     /// held commits remain before them.
-    async fn unwind_held(&self, withdrawn: &[String], keeps: bool) -> Result<Vec<String>> {
+    pub(crate) async fn unwind_held(
+        &self,
+        withdrawn: &[String],
+        keeps: bool,
+    ) -> Result<Vec<String>> {
         let skip: HashSet<&str> = withdrawn.iter().map(String::as_str).collect();
         let held_ids: HashSet<String> = self
             .held_commits()
@@ -622,7 +653,7 @@ impl Repository {
         let mut held = read_held(self.metadata_path())?;
         let origin = self.origin_storage();
         // The origin's lock is held, so nothing has reached it since the pull.
-        if let Err(items) = replay(
+        if let Err(conflict) = replay(
             self.storage(),
             &origin,
             self.repository_id(),
@@ -631,7 +662,7 @@ impl Repository {
         .await?
         {
             return Err(LocalError::HeldConflict {
-                paths: self.item_paths(&items).await?,
+                paths: self.item_paths(conflict.items()).await?,
             });
         }
         held.pushed_seq = self.head_repo_seq()?;
