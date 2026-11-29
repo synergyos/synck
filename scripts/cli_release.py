@@ -84,6 +84,24 @@ def absolute_links(text, commit):
     )
 
 
+BLOCK_START = re.compile(r"\s*([-*+] |\d+\. |#|\||>|```)")
+
+
+def unwrap(text):
+    """Join hard-wrapped lines: GitHub shows every newline in a release body."""
+    out, fenced = [], False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            out.append(line)
+        elif (fenced or not line.strip() or not out or not out[-1].strip()
+              or BLOCK_START.match(line) or out[-1].lstrip().startswith(("#", "|", "```"))):
+            out.append(line)
+        else:
+            out[-1] += " " + line.strip()
+    return "\n".join(out)
+
+
 def release_notes(summary, changelog, version, commit, signed):
     """The written summary, the version's CHANGELOG section, then install notes."""
     summary = summary.strip()
@@ -104,11 +122,10 @@ def release_notes(summary, changelog, version, commit, signed):
     changes = "\n".join(lines[start:end]).strip()
     if not changes:
         raise ValueError(f"CHANGELOG.md section '{heading}' is empty")
-    notes = absolute_links(f"{summary}\n\n## Changes\n\n{changes}", commit)
-    notes += f"\n\n{INSTALL_NOTES}"
+    notes = f"{summary}\n\n## Changes\n\n{changes}\n\n{INSTALL_NOTES}"
     if signed:
         notes += SIGNING_NOTES
-    return f"{notes}\nBuilt from {commit}.\n"
+    return f"{absolute_links(unwrap(notes), commit)}\n\nBuilt from {commit}.\n"
 
 
 def tagged_release_notes(tag, signed):

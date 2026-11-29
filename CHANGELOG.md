@@ -25,9 +25,10 @@ SQLite is the only container and protocol 2 the only transfer.
 
 ### Sync protocol 2
 
-- A state read: a changes feed of every item's current state, so a client can
-  follow a repository without replaying its history, plus batched item
-  histories and a commit log.
+- A state read for application servers: a changes feed of every item's
+  current state, so a client can follow a repository without replaying its
+  history, plus batched item histories and a commit log. `synck serve` answers
+  these routes `NOT_FOUND`; the CLI does not use them.
 - Paged proposals with head and exact subtree guards; a stale base is a
   conflict listing the items, never a merge.
 
