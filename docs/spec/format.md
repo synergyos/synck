@@ -440,6 +440,10 @@ Each event holds only the fields the core table gives it, with these additions:
   and optional `provenance`; no other FILE event's `revision` holds either. Like
   `SET_METADATA`, both events may hold any other item key, and a complete map
   repeats them all.
+- `FILE::CREATE` and `FILE::SET_CONTENT` metadata may hold `source_modified_at`,
+  the modified date of these bytes as the uploading client saw it (RFC 3339).
+  It belongs to the content: a `SET_CONTENT` whose map lacks it, or that has no
+  metadata, leaves the item with none. `SET_METADATA` repeats it unchanged.
 - `provenance` holds `source` and `committed_by` (nonempty strings),
   `human_editor_ids` (array of distinct nonempty strings) and optional
   `primary_human_editor_id` (null, or a member of that array). Any other key is
