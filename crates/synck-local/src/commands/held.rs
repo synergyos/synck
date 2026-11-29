@@ -444,7 +444,7 @@ impl Repository {
         .await;
         let _ = std::fs::remove_dir_all(&directory);
         let (unwind, labels) = result?;
-        self.finish_unwind(&unwind)?;
+        self.finish_unwind(&unwind).await?;
         self.recover_current().await?;
         if self.remote().is_none() {
             self.pin_held_objects(&[]).await?;
@@ -453,12 +453,20 @@ impl Repository {
     }
 
     /// Base the working tree on the copy without the held commits. The file
-    /// projection is rebuilt from the new copy at the next recovery.
-    fn finish_unwind(&self, unwind: &Unwind) -> Result<()> {
+    /// projection and the historical state index are rebuilt from the new copy
+    /// at their next use: both still describe the withdrawn commits, whose
+    /// sequences incoming commits now take.
+    async fn finish_unwind(&self, unwind: &Unwind) -> Result<()> {
         write_held(self.metadata_path(), &unwind.held)?;
         self.local_db()
             .open_writable()?
             .execute("DELETE FROM local_projection_state", [])?;
+        self.storage()
+            .state_index_store(self.repository_id().clone())
+            .map_err(|error| LocalError::Integrity(error.to_string()))?
+            .remove_head()
+            .await
+            .map_err(|error| LocalError::Integrity(error.to_string()))?;
         self.advance_baseline(unwind.baseline)?;
         self.clear_intent(UNWIND_INTENT_NAME)
     }
@@ -482,7 +490,7 @@ impl Repository {
                 return self.clear_intent(UNWIND_INTENT_NAME);
             }
         }
-        self.finish_unwind(&unwind)
+        self.finish_unwind(&unwind).await
     }
 
     /// A held clone's commits that the origin does not have, oldest first;

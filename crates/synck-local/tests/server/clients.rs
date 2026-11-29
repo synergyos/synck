@@ -293,6 +293,8 @@ async fn an_offline_commit_the_server_overtook_is_withdrawn_and_kept() {
     let clean = json(&laptop, &token, &["commit", "-m", "Notes"])["commit_id"].clone();
     std::fs::write(laptop.join("brief.txt"), "brief on a train\n").unwrap();
     let mine = json(&laptop, &token, &["commit", "-m", "Brief"])["commit_id"].clone();
+    // Index the held commits' history; the withdrawal must not leave it stale.
+    ok(&laptop, &token, &["log"]);
     std::fs::write(fixture.origin.join("brief.txt"), "brief in the office\n").unwrap();
     ok(&fixture.origin, "", &["commit", "-m", "Office brief"]);
     fixture.restart(address);
@@ -308,6 +310,8 @@ async fn an_offline_commit_the_server_overtook_is_withdrawn_and_kept() {
         json(&laptop, &token, &["withdrawn"])["withdrawn"][0]["commit_id"],
         mine
     );
+    ok(&laptop, &token, &["log"]);
+    ok(&laptop, &token, &["show", "HEAD"]);
 
     // Kept with the office's version, the train's bytes survive this clone's gc.
     std::fs::write(laptop.join("brief.txt"), "brief in the office\n").unwrap();
