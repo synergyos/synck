@@ -183,13 +183,14 @@ enum Command {
     /// An https:// origin is a repository served by `synck serve`. The clone
     /// keeps its own verified copy of that history, sends each commit at once
     /// and holds it while the server cannot be reached; `push` sends held
-    /// commits. It needs `--author`.
+    /// commits. It needs `--author`. To resume an interrupted server clone,
+    /// repeat the same command.
     Clone {
         /// Repository directory on a local disk, or a sync server's
         /// https://HOST/v2/repositories/REPO_ID with the token in SYNCK_TOKEN
         /// (http:// only to this machine).
         origin: PathBuf,
-        /// New or empty directory for the working tree.
+        /// New or empty directory, or the destination of the interrupted clone.
         destination: PathBuf,
         /// Check out only this file or folder; repeat for more.
         #[arg(long = "include")]

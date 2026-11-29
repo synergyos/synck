@@ -194,6 +194,7 @@ pub struct PortableRepository {
     /// A clone's view of its origin: the origin's checkout files are the
     /// origin's, though this view has no checkout.
     origin_view: bool,
+    read_only_clone: bool,
     on_demand: bool,
 }
 
@@ -488,7 +489,7 @@ fn read_config(metadata: &Dir, root: &Path, allow_remote: bool) -> Result<Config
         )));
     }
     if value.get("remote").is_some() && !allow_remote {
-        return Err(invalid("an HTTPS clone is not a standalone repository"));
+        return Err(remote_write());
     }
     let version = value
         .get("format_version")
@@ -497,6 +498,10 @@ fn read_config(metadata: &Dir, root: &Path, allow_remote: bool) -> Result<Config
         return Err(unsupported_format(version));
     }
     Ok(serde_json::from_value(value)?)
+}
+
+fn remote_write() -> LocalError {
+    invalid("use working-tree commands for an HTTPS clone, or give this command a standalone copy")
 }
 
 /// Caller operation IDs share the namespace of other direct repository writes.
@@ -511,12 +516,12 @@ impl PortableRepository {
         Self::open_inner(root, false)
     }
 
-    /// Open a portable repository or an on-demand clone for history and item reads.
+    /// Open a portable repository or an HTTPS clone for history and item reads.
     pub fn open_for_read(root: &Path) -> Result<Self> {
         Self::open_inner(root, true)
     }
 
-    fn open_inner(root: &Path, allow_on_demand: bool) -> Result<Self> {
+    fn open_inner(root: &Path, allow_remote: bool) -> Result<Self> {
         let root_dir = directory(root)?;
         let metadata = root_dir
             .open_dir_nofollow(".synck")
@@ -529,16 +534,14 @@ impl PortableRepository {
             Err(std::fs::TryLockError::WouldBlock) => return Err(LocalError::Busy),
             Err(std::fs::TryLockError::Error(error)) => return Err(invalid(error)),
         };
-        let mut config = read_config(&metadata, root, allow_on_demand)?;
+        let mut config = read_config(&metadata, root, allow_remote)?;
+        let read_only_clone = config.remote.is_some();
         let on_demand = if let Some(url) = &config.remote {
-            if !crate::commands::read_held(&root.join(".synck"))?.on_demand {
-                return Err(invalid("give portable commands a standalone repository"));
-            }
             let (_, repo_id) = crate::remote::parse_url(url)?;
             if repo_id != config.repo_id || config.encrypted {
-                return Err(corrupt("invalid on-demand clone origin"));
+                return Err(corrupt("invalid HTTPS clone origin"));
             }
-            true
+            crate::commands::read_held(&root.join(".synck"))?.on_demand
         } else {
             false
         };
@@ -580,6 +583,7 @@ impl PortableRepository {
             storage,
             _lock: lock,
             origin_view: false,
+            read_only_clone,
             on_demand,
         })
     }
@@ -611,6 +615,7 @@ impl PortableRepository {
             storage,
             _lock: lock,
             origin_view: clone,
+            read_only_clone: false,
             on_demand,
         })
     }
@@ -776,6 +781,7 @@ impl PortableRepository {
     }
 
     pub async fn gc(&mut self) -> Result<crate::GcReport> {
+        self.reject_remote_write()?;
         if self.recovery_pending()? {
             return Err(invalid(
                 "finish checkout recovery before garbage collection",
@@ -827,6 +833,7 @@ impl PortableRepository {
 
     /// Convert physical storage only. Canonical history and all IDs stay intact.
     pub async fn optimize_storage(&mut self) -> Result<bool> {
+        self.reject_remote_write()?;
         if self.recovery_pending()? {
             return Err(invalid(
                 "finish checkout selection before optimizing storage",
@@ -1130,10 +1137,8 @@ impl PortableRepository {
     }
 
     fn reject_remote_write(&self) -> Result<()> {
-        if self.on_demand {
-            return Err(invalid(
-                "use working-tree commands to write an on-demand clone",
-            ));
+        if self.read_only_clone {
+            return Err(remote_write());
         }
         Ok(())
     }
@@ -3341,8 +3346,7 @@ pub async fn verify_complete_repository(start: &Path) -> Result<Option<Verificat
         &root.join(".synck/config.json"),
     )?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    // A clone verifies its origin's history, and an HTTPS clone its own,
-    // with its working tree.
+    // The caller chooses whether to verify a clone's history or its checkout.
     if value.get("format_version").and_then(|v| v.as_u64()) != Some(u64::from(FORMAT_VERSION))
         || value.get("origin").is_some()
         || value.get("remote").is_some()
@@ -3462,6 +3466,7 @@ pub async fn import_remote_repository(
         storage: storage.clone(),
         _lock: lock.clone(),
         origin_view: false,
+        read_only_clone: false,
         on_demand: false,
     };
     let report = repository.verify().await?;

@@ -22,6 +22,10 @@ A valid thin repository can support structural history while some typed reads
 or exports are unavailable. Existing malformed caches or databases are not
 silently reset by opening them.
 
+`repository verify` also checks full and on-demand sync server clones. It
+reports any uncached content of an on-demand clone in `remote_backed_objects`.
+Use working-tree commands to modify a server clone.
+
 The typed reader supports FILE/FOLDER, CHAT and EMAIL. FILE exports return exact
 original application bytes. Historical reads use a
 published boundary; refs and item histories retain their separate sequences.

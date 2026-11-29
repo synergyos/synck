@@ -20,8 +20,11 @@ SQLite is the only container and protocol 2 the only transfer.
   encrypted repository is copied as stored, without keys.
 - `synck clone --on-demand` keeps verified sync-server history and fetches
   file content for checkout and historical reads when needed.
-- Sync copies and pulls stage large commits on disk and resume interrupted
-  transfers. Full verification streams events and checks parents as it replays.
+- Sync clones, imports and pulls stage large commits on disk and resume
+  interrupted transfers. Repeat the same clone command to reuse verified
+  history pages and objects already downloaded.
+- `synck repository verify` accepts full and on-demand server clones. Full
+  verification streams events and checks parents as it replays.
 - Outlook `.msg` import reads identity and thread from MAPI properties and decodes
   RTF bodies with each font's charset.
 

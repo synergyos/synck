@@ -321,13 +321,31 @@ impl Repository {
     }
 
     pub async fn discover(start: &Path) -> Result<Self> {
-        let root_path = discover_root(start)?;
+        Self::open_checkout(discover_root(start)?, None).await
+    }
+
+    /// Materialize a clone at its canonical destination under the transfer lock.
+    pub(crate) async fn open_clone_checkout(
+        destination: PathBuf,
+        lock: Arc<RepositoryLock>,
+    ) -> Result<Self> {
+        Self::open_checkout(destination, Some(lock)).await
+    }
+
+    async fn open_checkout(
+        root_path: PathBuf,
+        clone_lock: Option<Arc<RepositoryLock>>,
+    ) -> Result<Self> {
         let metadata_path = root_path.join(".synck");
         reject_bare_complete_repository(&metadata_path)?;
         validate_metadata_layout(&metadata_path)?;
         #[cfg(test)]
         run_open_lock_hook();
-        let lock = acquire_lock(&metadata_path, false)?;
+        let cloning = clone_lock.is_some();
+        let lock = match clone_lock {
+            Some(lock) => lock,
+            None => acquire_lock(&metadata_path, false)?,
+        };
         let config_path = metadata_path.join("config.json");
         let mut config_bytes = Vec::new();
         std::io::Read::read_to_end(
@@ -435,6 +453,9 @@ impl Repository {
         repository.recover_pending_unwind().await?;
         repository.recover_current().await?;
         repository.load_baseline()?;
+        if cloning {
+            crate::remote::validate_clone_worktree(&repository).await?;
+        }
         let _ = repository.validate_pending_operations()?;
         repository.recover_name_repairs()?;
         repository.finish_checkout_transition().await?;
@@ -444,6 +465,16 @@ impl Repository {
         repository.recover_pending_revert().await?;
         repository.recover_pending_worktree_restore().await?;
         repository.recover_pending_pull().await?;
+        if repository.remote().is_some() {
+            let intent = repository
+                .metadata_path
+                .join(crate::remote::CLONE_INTENT_FILE);
+            match fs::remove_file(&intent) {
+                Ok(()) => sync_directory(&repository.metadata_path)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).at("remove clone intent", &intent),
+            }
+        }
         Ok(repository)
     }
 
@@ -1526,7 +1557,7 @@ pub(crate) fn discover_root(start: &Path) -> Result<PathBuf> {
 }
 
 /// History and content objects: a repository's own `.synck`, or a clone's origin.
-fn validate_store_layout(store: &Path) -> Result<()> {
+pub(crate) fn validate_store_layout(store: &Path) -> Result<()> {
     validate_entries(store, &["repository.sqlite3", "lock"], &["objects", "tmp"])?;
     validate_optional_object_store_path(&store.join(OBJECT_STORE_FILE))
 }
