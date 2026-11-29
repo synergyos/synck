@@ -30,6 +30,8 @@ SQLite is the only container and protocol 2 the only transfer.
   verification streams events and checks parents as it replays.
 - Pull preserves accepted commits after an interrupted push, even when server
   commits are interleaved with them.
+- Pull replays conflicting server publications in order when they precede
+  a commit already accepted from the clone, even if its receipt was lost.
 - Full sync transfers validate historical content sizes and frames before
   installing history. On-demand clones validate content as they fetch it.
 - Clone and pull replay commits that move children out of a folder and trash it

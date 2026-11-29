@@ -875,22 +875,33 @@ impl<'a> Store<'a> {
         Ok(Ok(()))
     }
 
-    async fn copy(&self, remote: &Remote, start: Cursor) -> Result<Cursor> {
+    async fn copy(
+        &self,
+        remote: &Remote,
+        mut history: RemoteHistory,
+        through: Option<&Cursor>,
+        on_demand: bool,
+    ) -> Result<Cursor> {
         let _history = self.storage.open_readonly().map_err(integrity)?;
         let _objects = self
             .chunks
             .as_ref()
             .map(ChunkStore::open_readonly)
             .transpose()?;
-        let mut history = RemoteHistory::new(self.metadata(), start)?;
-        while let Some(header) = history.next(remote)? {
-            self.install(remote, &history, &header.commit, false, false)
+        while !through.is_some_and(|end| history.installed.repo_seq == end.repo_seq) {
+            let Some(header) = history.next(remote)? else {
+                break;
+            };
+            self.install(remote, &history, &header.commit, false, on_demand)
                 .await?
                 .map_err(|_| integrity("the server's history does not replay"))?;
             let cursor = history.cursor(header);
             history.installed(cursor)?;
         }
         let cursor = history.installed.clone();
+        if through.is_some_and(|end| *end != cursor) {
+            return Err(integrity("published history changed during replay"));
+        }
         history.finish()?;
         Ok(cursor)
     }
@@ -1101,7 +1112,8 @@ pub(crate) async fn copy_history(
         chunks,
     };
     let start = storage.history_head(identity).map_err(integrity)?;
-    let head = store.copy(remote, start).await?;
+    let history = RemoteHistory::new(store.metadata(), start)?;
+    let head = store.copy(remote, history, None, false).await?;
     // The same generation, positions, acceptance times and commits give the
     // same chain, so the copy ends at the server's own checkpoint.
     if storage.history_head(identity).map_err(integrity)? != head {
@@ -1534,6 +1546,151 @@ impl Repository {
             self.recover_current().await?;
         }
         fetched
+    }
+
+    /// A publication can conflict with a local copy of a commit the server
+    /// accepted later. Look through verified history before withdrawing work.
+    pub(crate) async fn repair_remote_order(&self) -> Result<Option<(Vec<String>, Vec<String>)>> {
+        let remote = self.remote_client()?;
+        let mut held = read_held(self.metadata_path())?;
+        let start = held
+            .remote
+            .clone()
+            .ok_or_else(|| integrity("held.json has no server cursor"))?;
+        let mut verifier = HistoryVerifier::new(start.clone()).map_err(integrity)?;
+        let mut publication = None;
+        let mut matched = false;
+        loop {
+            let page = remote.history(&HistoryRequest {
+                after: verifier.position().clone(),
+                limit: MAX_PAGE_RECORDS,
+            })?;
+            if let Some(cursor) = verifier.push(&page).map_err(integrity)? {
+                for fragment in &page.fragments {
+                    let commit = &fragment.header.commit;
+                    if commit.repo_seq.expect("verified publication") as u64 > cursor.repo_seq {
+                        break;
+                    }
+                    publication.get_or_insert_with(|| commit.commit_id.clone());
+                    if !matched {
+                        matched = self
+                            .storage()
+                            .get_commit_readonly(self.repository_id(), &commit.commit_id)
+                            .await?
+                            .is_some();
+                    }
+                }
+            }
+            if !page.has_more {
+                break;
+            }
+        }
+        let Some(publication) = publication.filter(|_| matched) else {
+            return Ok(None);
+        };
+        let end = verifier.position().completed.clone();
+
+        let directory = self
+            .metadata_path()
+            .join("tmp")
+            .join(format!("reorder-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).at("create", &directory)?;
+        let result = async {
+            let storage =
+                empty_history(directory.join("repository.sqlite3"), self.repository_id()).await?;
+            let store = Store::new(
+                self.root_path(),
+                storage.clone(),
+                self.repository_id(),
+                self.storage_mode(),
+            );
+            let genesis = Cursor::genesis(start.repository.clone(), false).map_err(integrity)?;
+            let history = RemoteHistory::new(directory.clone(), genesis)?;
+            // An older installed prefix can itself be interleaved. The end
+            // checkpoint also verifies that prefix against the installed cursor.
+            store
+                .copy(&remote, history, Some(&end), held.on_demand)
+                .await?;
+
+            let pending: BTreeSet<_> = self
+                .held_commits()
+                .await?
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let mut guards = BTreeMap::new();
+            let mut withdrawn = Vec::new();
+            let mut conflict = None;
+            let mut from = 1;
+            loop {
+                let commits = self
+                    .storage()
+                    .list_commits_by_repo_seq_readonly(self.repository_id(), from, None, 256)
+                    .await?;
+                if commits.is_empty() {
+                    break;
+                }
+                for commit in commits {
+                    from = commit
+                        .repo_seq
+                        .ok_or_else(|| integrity("unsequenced local commit"))?
+                        + 1;
+                    if storage
+                        .get_commit_readonly(self.repository_id(), &commit.commit_id)
+                        .await?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if !pending.contains(commit.commit_id.as_str()) {
+                        // A receipt can confirm an acceptance before it is published.
+                        return Err(integrity(
+                            "an accepted local commit is missing from published history",
+                        ));
+                    }
+                    let operation_id = self.commit_operation_id(&commit.commit_id)?;
+                    if conflict.is_none() {
+                        match crate::history_install::install(
+                            &storage,
+                            &commit,
+                            Some(operation_id.clone()),
+                            crate::history_install::stored_pages(self.storage(), &commit),
+                        )
+                        .await?
+                        {
+                            Ok(_) => {
+                                if let Some(guard) = held.subtree_guards.remove(&operation_id) {
+                                    guards.insert(operation_id, guard);
+                                }
+                                continue;
+                            }
+                            Err(items) => conflict = Some(items),
+                        }
+                    }
+                    withdrawn.push(commit.commit_id.to_string());
+                }
+            }
+            let (paths, labels) = if let Some(conflict) = conflict {
+                let paths = self.item_paths(conflict.items()).await?;
+                let labels = self
+                    .unwind_held(&withdrawn, pending.len() > withdrawn.len())
+                    .await?;
+                (paths, labels)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            held.origin_seq = end.repo_seq as i64;
+            held.pushed_seq = held.origin_seq;
+            held.confirmed.clear();
+            held.subtree_guards = guards;
+            held.remote = Some(end);
+            self.install_reordered_history(&storage, held, publication, start.repo_seq as i64)
+                .await?;
+            Ok(Some((paths, labels)))
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(&directory);
+        result
     }
 
     /// Send the held commits to the server, oldest first, after taking in

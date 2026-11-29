@@ -44,7 +44,7 @@ impl NodeKind {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CommittedNode {
     pub item_id: ItemId,
     pub kind: NodeKind,
@@ -238,6 +238,10 @@ impl Repository {
     pub(crate) async fn committed_tree(&self) -> Result<BTreeMap<String, CommittedNode>> {
         if self.at_head() {
             self.build_committed_tree(true).await
+        } else if self.remote().is_some()
+            && let Some(tree) = self.reordered_checkout_base()?
+        {
+            Ok(tree)
         } else {
             self.selected_tree_at(self.baseline()).await
         }

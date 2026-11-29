@@ -610,7 +610,13 @@ impl Repository {
                     "working tree is based on repository sequence {baseline}, past HEAD {head}"
                 )));
             }
-            Some(baseline) if baseline < head && self.files_changed_after(baseline)? => baseline,
+            Some(baseline)
+                if baseline < head
+                    && (self.files_changed_after(baseline)?
+                        || (self.remote().is_some() && self.has_reordered_checkout_base()?)) =>
+            {
+                baseline
+            }
             _ => head,
         };
         self.baseline
@@ -621,6 +627,9 @@ impl Repository {
         let on_disk_baseline = on_disk.as_ref().and_then(|checkout| checkout.baseline);
         if on_disk.is_some() && (on_disk_baseline != Some(baseline) || committing.is_some()) {
             self.record_baseline(baseline)?;
+        }
+        if baseline == head && self.remote().is_some() {
+            self.clear_reordered_checkout_base()?;
         }
         Ok(())
     }
@@ -703,16 +712,26 @@ impl Repository {
     /// Base the working tree on `repo_seq`: HEAD after a commit made at HEAD,
     /// a pull, or a restore of the whole tree.
     pub(crate) fn advance_baseline(&self, repo_seq: i64) -> Result<()> {
-        self.at_head.store(
-            repo_seq == self.head_repo_seq()?,
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        if self.baseline() == repo_seq {
-            return Ok(());
+        self.update_baseline(repo_seq, false)
+    }
+
+    /// An unwind can recover before the in-memory baseline has been loaded.
+    pub(crate) fn reset_baseline(&self, repo_seq: i64) -> Result<()> {
+        self.update_baseline(repo_seq, true)
+    }
+
+    fn update_baseline(&self, repo_seq: i64, reset: bool) -> Result<()> {
+        let at_head = repo_seq == self.head_repo_seq()?;
+        self.at_head
+            .store(at_head, std::sync::atomic::Ordering::SeqCst);
+        if reset || self.baseline() != repo_seq {
+            self.record_baseline(repo_seq)?;
+            self.baseline
+                .store(repo_seq, std::sync::atomic::Ordering::SeqCst);
         }
-        self.record_baseline(repo_seq)?;
-        self.baseline
-            .store(repo_seq, std::sync::atomic::Ordering::SeqCst);
+        if at_head && self.remote().is_some() {
+            self.clear_reordered_checkout_base()?;
+        }
         Ok(())
     }
 
