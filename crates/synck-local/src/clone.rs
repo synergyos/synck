@@ -94,6 +94,8 @@ pub async fn clone_repository(
             &crate::commands::Held {
                 origin_seq: head,
                 pushed_seq: head,
+                confirmed: Default::default(),
+                subtree_guards: Default::default(),
                 remote: None,
                 on_demand: false,
             },

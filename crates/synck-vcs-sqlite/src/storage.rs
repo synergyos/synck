@@ -1837,13 +1837,12 @@ impl SqliteTxn {
             "WITH RECURSIVE descendants(item_id, live) AS (
                 SELECT i.item_id, i.lifecycle_state = 'LIVE'
                 FROM replay_trashed t CROSS JOIN vcs_items i ON i.item_id = t.item_id
-                WHERE i.repo_id = ?1 AND i.item_type = 'FOLDER'
+                WHERE i.repo_id = ?1 AND i.item_type = 'FOLDER' AND i.lifecycle_state = 'TRASH'
                 UNION
                 SELECT child.item_id, child.live
                 FROM descendants parent JOIN replay_children child ON child.parent_id = parent.item_id
              )
-             SELECT item_id FROM descendants d WHERE live
-               AND NOT EXISTS (SELECT 1 FROM replay_trashed t WHERE t.item_id = d.item_id)
+             SELECT item_id FROM descendants WHERE live
              LIMIT 1",
             [repo_id.as_str()],
             |row| parse_item(row.get(0)?, 0),

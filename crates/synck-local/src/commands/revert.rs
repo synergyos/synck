@@ -948,6 +948,7 @@ impl Repository {
                 require_empty_live_descendants: false,
             })
             .collect::<Vec<_>>();
+        self.keep_remote_guards(&intent.operation_id, &subtree_guards)?;
         self.record_own_commit(&intent.operation_id)?;
         self.core()
             .append_file_folder_checked(
@@ -973,7 +974,11 @@ impl Repository {
     pub(super) fn validate_inverse_objects(&self, items: &[RevertIntentItem]) -> Result<()> {
         let targets = items.iter().filter_map(|item| {
             let target = item.before.as_ref().filter(|state| state.live)?;
-            Some((target.blob_id.as_ref()?, target.path.as_str()))
+            Some((
+                target.blob_id.as_ref()?,
+                target.path.as_str(),
+                target.size? as u64,
+            ))
         });
         self.ensure_content(targets)?;
         if items.iter().all(|item| !item.after.live) {

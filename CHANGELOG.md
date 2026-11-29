@@ -26,6 +26,13 @@ SQLite is the only container and protocol 2 the only transfer.
 - `synck serve init` creates a missing state directory on Windows.
 - `synck repository verify` accepts full and on-demand server clones. Full
   verification streams events and checks parents as it replays.
+- Pull preserves accepted commits after an interrupted push, even when server commits are interleaved with them.
+- Full sync transfers validate historical content sizes and frames before installing history. On-demand clones validate content as they fetch it.
+- Clone and pull replay commits that move children out of a folder and trash it together.
+- Pull withdraws a held folder move when replaying the server's move would create a cycle.
+- An interrupted clone can restart during initial setup, before it has downloaded history.
+- Push uses the generation installed by pull and verifies recovered receipts against the exact submission.
+- Push carries the original subtree guards for held folder changes.
 - Outlook `.msg` import reads identity and thread from MAPI properties and decodes
   RTF bodies with each font's charset.
 
