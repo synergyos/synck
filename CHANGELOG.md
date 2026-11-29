@@ -3,11 +3,6 @@
 Format numbers are listed with each release that changes one. Before 1.0 a release
 reads only its own repository format; see [Format and compatibility](docs/formats.md).
 
-## Unreleased
-
-- `synck clone --on-demand` keeps verified sync-server history and fetches
-  file content for checkout and historical reads when needed.
-
 ## 0.5.0
 
 Repository format 8, Core SQLite schema 8, object scheme 2 and sync protocol 2.
@@ -23,6 +18,8 @@ SQLite is the only container and protocol 2 the only transfer.
   `https://HOST/v2/repositories/REPO_ID`, with a read token in `SYNCK_TOKEN`.
   The copy is verified against the server's history before it is published; an
   encrypted repository is copied as stored, without keys.
+- `synck clone --on-demand` keeps verified sync-server history and fetches
+  file content for checkout and historical reads when needed.
 - Sync copies and pulls stage large commits on disk and resume interrupted
   transfers. Full verification streams events and checks parents as it replays.
 - Outlook `.msg` import reads identity and thread from MAPI properties and decodes
