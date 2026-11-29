@@ -588,9 +588,10 @@ impl Repository {
     /// sequences incoming commits now take.
     async fn finish_unwind(&self, unwind: &Unwind) -> Result<()> {
         write_held(self.metadata_path(), &unwind.held)?;
-        self.local_db()
-            .open_writable()?
-            .execute("DELETE FROM local_projection_state", [])?;
+        // The intent is cleared after this, so the reset must reach disk.
+        let projection = self.local_db().open_writable()?;
+        projection.pragma_update(None, "synchronous", "FULL")?;
+        projection.execute("DELETE FROM local_projection_state", [])?;
         self.storage()
             .state_index_store(self.repository_id().clone())
             .map_err(|error| LocalError::Integrity(error.to_string()))?
