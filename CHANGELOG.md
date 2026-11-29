@@ -24,8 +24,8 @@ SQLite is the only container and protocol 2 the only transfer.
   interrupted transfers. Repeat the same clone command to reuse verified
   history pages and objects already downloaded.
 - `synck serve init` creates a missing state directory on Windows.
-- `log` and `show` work after a pull withdraws held commits; the history
-  index no longer keeps the withdrawn commits' sequences.
+- Withdrawal durably resets the history index so `log` and `show` use the
+  rebuilt history after a restart.
 - `synck repository verify` accepts full and on-demand server clones. Full
   verification streams events and checks parents as it replays.
 - Pull preserves accepted commits after an interrupted push, even when server

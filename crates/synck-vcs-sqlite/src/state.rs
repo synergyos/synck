@@ -608,13 +608,23 @@ impl StateIndexStore for SqliteStateStore {
     }
 
     async fn remove_head(&mut self) -> Result<(), StateError> {
-        self.connection
-            .execute(
-                "DELETE FROM vcs_state_projection_heads WHERE repo_id = ?1",
-                [self.repo_id.as_str()],
-            )
+        // History replacement can retire its recovery intent after this call.
+        let synchronous: i64 = self
+            .connection
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
             .map_err(sql_error)?;
-        Ok(())
+        self.connection
+            .pragma_update(None, "synchronous", "FULL")
+            .map_err(sql_error)?;
+        let removed = self.connection.execute(
+            "DELETE FROM vcs_state_projection_heads WHERE repo_id = ?1",
+            [self.repo_id.as_str()],
+        );
+        let restored = self
+            .connection
+            .pragma_update(None, "synchronous", synchronous);
+        removed.map_err(sql_error)?;
+        restored.map_err(sql_error)
     }
 
     async fn delete_roots_batch(&mut self, limit: usize) -> Result<usize, StateError> {
