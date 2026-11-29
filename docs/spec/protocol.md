@@ -303,9 +303,9 @@ private. A commit has no transfer-size limit.
 Clients stage incomplete commits privately. After restart they rebuild the
 verifier from the last installed complete cursor and replay the staged prefix
 before resuming at the next index. The CLI stages history fragments on disk
-and replays them in event order with bounded page memory. Semantic replay, namespace checks,
-projections, history and the new complete cursor install atomically. Never
-expose a partial commit, promote a pending index to a cursor, or trust an
+and replays them in event order with bounded page memory. Semantic replay,
+namespace checks, projections, history and the new complete cursor install
+atomically. Never expose a partial commit, promote a pending index to a cursor, or trust an
 unverified persisted hash state. Failure leaves accepted state and unsent local
 work intact. An imported no-op installs at its original position with its
 published header. It advances the cursor with no item or ref changes.
