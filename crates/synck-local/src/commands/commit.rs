@@ -561,6 +561,7 @@ impl Repository {
             .as_ref()
             .map(crate::portable::stored_operation_id)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+        self.keep_remote_guards(&operation_id, &prepared.subtree_guards)?;
         self.record_own_commit(&operation_id)?;
         let accepted = self
             .core()

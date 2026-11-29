@@ -28,7 +28,21 @@ SQLite is the only container and protocol 2 the only transfer.
   index no longer keeps the withdrawn commits' sequences.
 - `synck repository verify` accepts full and on-demand server clones. Full
   verification streams events and checks parents as it replays.
-- Outlook `.msg` import reads identity and thread from MAPI properties and decodes
+- Pull preserves accepted commits after an interrupted push, even when server
+  commits are interleaved with them.
+- Full sync transfers validate historical content sizes and frames before
+  installing history. On-demand clones validate content as they fetch it.
+- Clone and pull replay commits that move children out of a folder and trash it
+  together.
+- Pull withdraws a held folder move when replaying the server's move would
+  create a cycle.
+- An interrupted clone can restart during initial setup, before it has
+  downloaded history.
+- Push uses the generation installed by pull and verifies recovered receipts
+  against the exact submission.
+- Push carries the original subtree guards for held folder changes.
+- Outlook `.msg` import reads identity and thread from MAPI properties and
+  decodes
   RTF bodies with each font's charset.
 
 ### Sync protocol 2
@@ -73,7 +87,8 @@ store version 2: 0.3.0 upgrades a version 1 store when it opens one, after which
 
 ### CLI
 
-- `init` and `commit` rename files and folders whose names break the portable rules,
+- `init` and `commit` rename files and folders whose names break the portable
+  rules,
   NFD names included, and report each rename; they no longer refuse them.
   `--fix-names` is no longer needed, and is accepted and ignored.
 - `--json` works with every command. `restore`, `restore-tree`, `export`,
@@ -176,34 +191,41 @@ store version 2: 0.3.0 upgrades a version 1 store when it opens one, after which
   longer repeat the repository ID, keyed tables are `WITHOUT ROWID`, and the
   unused object digest table is gone. Local schema 15; a version 14 database is
   migrated in place when the repository opens, keeping every row.
-- A commit flushes the drive about 6 times instead of 39, and importing 200 files
+- A commit flushes the drive about 6 times instead of 39, and importing 200
+  files
   about 55 times instead of 1063. Repository databases keep their WAL between
   commands instead of checkpointing on every close; object staging and the
   disposable local database no longer flush each transaction, and one checkpoint
   before the history transaction makes a commit's objects durable.
-- Importing 906 MB of files takes 2.9 s instead of 24.9 s. A commit captures files
+- Importing 906 MB of files takes 2.9 s instead of 24.9 s. A commit captures
+  files
   on two threads, compresses chunks at zstd level 1 instead of 6, and lets the
   object store's WAL reach 1 GiB before an automatic checkpoint. New object stores
   use 32 KiB pages, which 0.2.0 refuses to open; 4 KiB stores still open.
-- `export-tree` of 906 MB takes 1.7 s instead of 3.6 s. It hashes each byte while
+- `export-tree` of 906 MB takes 1.7 s instead of 3.6 s. It hashes each byte
+  while
   copying instead of again from disk afterwards, and on macOS flushes the drive
   twice instead of once per file and folder.
-- The historical-state cache uses WAL without a flush per transaction, so catching
+- The historical-state cache uses WAL without a flush per transaction, so
+  catching
   it up after 20 commits flushes the drive about 20 times instead of 280.
 - A command keeps an idle connection to the history and local databases, as it
   already did to the object store. A connection opened alone rebuilt the WAL index
   from the whole WAL and forgot what had been checkpointed, so past 1000 pages
   every transaction copied the whole WAL again and the WAL never restarted. A small
   commit flushes the drive 6 times instead of 14.
-- On macOS, `repository checkout`, `restore-tree`, `revert` and `recover` order each
+- On macOS, `repository checkout`, `restore-tree`, `revert` and `recover` order
+  each
   working file and folder they write with a barrier instead of a full flush, and
   the operation's last full flush makes them durable. Checking out 300 files
   flushes the drive 22 times instead of 789. `restore`, `export` and version
   restores end with one full flush.
-- A FILE's plaintext digest is its object ID. Checkout and status no longer reread
+- A FILE's plaintext digest is its object ID. Checkout and status no longer
+  reread
   and hash every object to learn it, and capture no longer writes it to the local
   database. The table that cached it is unused.
-- Office files are chunked per ZIP member, with a large member's local header apart
+- Office files are chunked per ZIP member, with a large member's local header
+  apart
   from its payload, so an edit stores only the members it changed.
 - A commit stores a changed chunk as a Zstd delta against the chunk in the same
   place in the file's previous version, with chains of at most 24 deltas.
@@ -267,25 +289,33 @@ Core SQLite schema 7. Repositories from 0.1 are refused. Copy files across with
 
 ### Format
 
-- Items are tree items or records. Tree items have a name and a parent; records have
+- Items are tree items or records. Tree items have a name and a parent; records
+  have
   neither, and may have a key and a link to a folder. EMAIL and CHAT are records.
-- Linear history with no parent links: a checkpoint chain gives the order and binds
+- Linear history with no parent links: a checkpoint chain gives the order and
+  binds
   the commit, its position and its acceptance time.
-- `create_item.derived_from` and `merged_from` record the item revision an item came
+- `create_item.derived_from` and `merged_from` record the item revision an item
+  came
   from or took in.
-- Metadata and content objects have PLAIN, SALTED and ENCRYPTED forms, and bytes can
+- Metadata and content objects have PLAIN, SALTED and ENCRYPTED forms, and bytes
+  can
   be erased without changing a hash.
 - Names are NFC, case folded and checked against Unicode 18.0.0, whatever the
   language's own tables say. `unicode-tables.json` ships the data.
-- Hashed JSON is a strict subset of RFC 8785, with a fixed integer range and depth.
-- History bundles end with a record count, tip and digest, so a truncated bundle is
+- Hashed JSON is a strict subset of RFC 8785, with a fixed integer range and
+  depth.
+- History bundles end with a record count, tip and digest, so a truncated bundle
+  is
   refused.
 - History may hold a commit with no events, which changes nothing and keeps its
   position. Its digest hashes that position, so two of them never share a commit ID.
   No writer adds one.
-- A FOLDER never federates. A link set in a commit must target a LIVE folder, even if
+- A FOLDER never federates. A link set in a commit must target a LIVE folder,
+  even if
   it names the folder the record already had.
-- A replica following a federation domain files through the domain: append refuses to
+- A replica following a federation domain files through the domain: append
+  refuses to
   set a link there, so a local write adds no link that refuses a partner's tombstone.
 - Language-neutral vectors now cover names, JSON, objects, encryption, metadata,
   events, replay, state digests, checkpoints, bundles, labels, the sync wire and a
@@ -293,18 +323,21 @@ Core SQLite schema 7. Repositories from 0.1 are refused. Copy files across with
 
 ### Engine
 
-- `item show` prints a ref's payload as `payload_json`, a string, not a byte array.
+- `item show` prints a ref's payload as `payload_json`, a string, not a byte
+  array.
 - `RESERVED_WORKTREE_PATH` is gone. `.synck` is a reserved name, so it reports
   `INVALID_NAME`.
 - Every write path goes through one set of admission rules.
-- macOS writes flush the drive cache. Every SQLite connection refuses schema tricks
+- macOS writes flush the drive cache. Every SQLite connection refuses schema
+  tricks
   from a repository it opens.
 - Repository text is escaped before it reaches a terminal.
 - A monitor exits when its repository disappears.
 
 ### Testing
 
-- A crash matrix kills a real `synck` at each filesystem mutation it makes through
+- A crash matrix kills a real `synck` at each filesystem mutation it makes
+  through
   libc, which on macOS is all of them.
 - Every format read from untrusted input has a fuzz target and a mutation test.
 

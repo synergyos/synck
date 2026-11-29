@@ -377,11 +377,13 @@ impl Repository {
             });
         }
         let items = plan.items;
-        self.ensure_content(
-            plan.merges
-                .iter()
-                .filter_map(|path| Some((head[path].blob_id.as_ref()?, path.as_str()))),
-        )?;
+        self.ensure_content(plan.merges.iter().filter_map(|path| {
+            Some((
+                head[path].blob_id.as_ref()?,
+                path.as_str(),
+                head[path].size? as u64,
+            ))
+        }))?;
         reject_ignored_restore_descendants(self.root(), &head, &items, &working)?;
         self.validate_inverse_objects(&items)?;
         self.validate_inverse_destinations(&items)?;

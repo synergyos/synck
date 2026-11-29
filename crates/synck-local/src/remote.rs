@@ -9,7 +9,7 @@
 //! `.synck/remote-token`; it never appears in a URL.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::{ErrorKind, Read, Write as _};
+use std::io::{ErrorKind, Read, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,15 +24,20 @@ use synck_sync::{
     PublishedHeader, Receipt, Refusal, Released, RepositoryIdentity, SubmitRequest, SubmitResult,
     Wire,
 };
-use synck_vcs::object::{Form, SaltedFrame, VerifyingWriter};
+use synck_vcs::object::{EncryptedFrameCheck, Form, SaltedFrame, VerifyingWriter, content_form};
 use synck_vcs::storage::StorageBackend as _;
-use synck_vcs::types::{CommitEventRow, CommitId, CommitRow, ItemId, ObjectId, RepoId};
+use synck_vcs::types::{
+    CommitEventRow, CommitId, CommitRow, ItemId, ObjectId, RepoId, SubtreeClosureGuard,
+    commit_id_from_digest_bytes,
+};
 use synck_vcs_sqlite::{SqliteStorage, open_connection, validate_database_family};
 use ureq::http::{Response, StatusCode, Uri};
 use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::chunk_store::{ChunkStore, OBJECT_STORE_FILE, StorageMode};
-use crate::commands::{Held, PushOutcome, empty_history, read_held, stored_proposal, write_held};
+use crate::commands::{
+    Held, PushOutcome, commit_operation_id, empty_history, read_held, stored_proposal, write_held,
+};
 use crate::error::{IoContext, LocalError, Result};
 use crate::repository::{Config, Repository};
 use crate::{AgentLease, AgentLock};
@@ -62,6 +67,40 @@ fn unreachable(error: ureq::Error) -> LocalError {
 
 fn integrity(error: impl std::fmt::Display) -> LocalError {
     LocalError::Integrity(format!("sync server: {error}"))
+}
+
+fn check_content_size(id: &ObjectId, declared: Option<u64>, actual: u64) -> Result<()> {
+    if let Some(declared) = declared
+        && declared != actual
+    {
+        return Err(integrity(format!(
+            "object {id} is {actual} bytes, not its declared size {declared}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_content_form(
+    id: &ObjectId,
+    form: Form,
+    copy: impl FnOnce(&mut dyn std::io::Write) -> Result<u64>,
+) -> Result<u64> {
+    let invalid = |error| integrity(format!("object {id}: {error}"));
+    match form {
+        Form::Plain | Form::Opaque => copy(&mut std::io::sink()),
+        Form::Salted => {
+            let mut frame = SaltedFrame::default();
+            let size = copy(&mut frame)?;
+            frame.finish().map_err(invalid)?;
+            Ok(size)
+        }
+        Form::Encrypted => {
+            let mut frame = EncryptedFrameCheck::default();
+            let size = copy(&mut frame)?;
+            frame.finish().map_err(invalid)?;
+            Ok(size)
+        }
+    }
 }
 
 /// `https://HOST/v2/repositories/REPO_ID`, or `http://` to a loopback host.
@@ -397,17 +436,21 @@ impl<'a> Store<'a> {
         self.root.join(".synck")
     }
 
-    fn has_object(&self, id: &ObjectId) -> Result<bool> {
+    fn stored_size(&self, id: &ObjectId) -> Result<Option<u64>> {
         if let Some(store) = &self.chunks {
-            return store.holds_blob(id);
+            return if store.holds_blob(id)? {
+                store.blob_size(id).map(Some)
+            } else {
+                Ok(None)
+            };
         }
         let path = self
             .metadata()
             .join("objects")
             .join(&id.as_str()["sha256:".len()..]);
         match std::fs::symlink_metadata(&path) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Ok(entry) => Ok(Some(entry.len())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).at("inspect object", &path),
         }
     }
@@ -426,10 +469,16 @@ impl<'a> Store<'a> {
         Ok((path, file))
     }
 
-    /// Download the content objects `ids`, storing each only if its bytes
-    /// hash to its ID.
-    fn download(&self, remote: &Remote, ids: &[ObjectId], form: Form) -> Result<()> {
+    /// Verify each downloaded object's size, digest and form before caching it.
+    fn download(
+        &self,
+        remote: &Remote,
+        ids: &[ObjectId],
+        reference: impl Fn(&ObjectId) -> (Option<u64>, Form),
+    ) -> Result<()> {
         let store = |id: &ObjectId, expected: u64, bytes: &mut dyn Read| {
+            let (size, form) = reference(id);
+            check_content_size(id, size, expected)?;
             let (path, mut file) = self.temporary("download")?;
             let result = (|| {
                 let mut verified = VerifyingWriter::new(id.clone(), &mut file);
@@ -442,16 +491,11 @@ impl<'a> Store<'a> {
                     .finish()
                     .map_err(|error| integrity(format!("object {id}: {error}")))?;
                 file.flush().at("write", &path)?;
-                if form == Form::Salted {
-                    let mut frame = SaltedFrame::default();
-                    std::io::copy(
-                        &mut std::fs::File::open(&path).at("open", &path)?,
-                        &mut frame,
-                    )
-                    .at("verify object frame", &path)?;
-                    frame
-                        .finish()
-                        .map_err(|error| integrity(format!("object {id}: {error}")))?;
+                if matches!(form, Form::Salted | Form::Encrypted) {
+                    file.rewind().at("rewind object", &path)?;
+                    check_content_form(id, form, |writer| {
+                        std::io::copy(&mut file, writer).at("verify object frame", &path)
+                    })?;
                 }
                 let metadata = self.metadata();
                 let objects = metadata.join("objects");
@@ -491,13 +535,20 @@ impl<'a> Store<'a> {
     pub(crate) fn ensure_content<'b>(
         &self,
         url: &str,
-        objects: impl IntoIterator<Item = (&'b ObjectId, &'b str)>,
+        objects: impl IntoIterator<Item = (&'b ObjectId, &'b str, Option<u64>)>,
         form: Form,
     ) -> Result<()> {
         let mut missing = BTreeMap::new();
-        for (id, path) in objects {
-            if !missing.contains_key(id) && !self.has_object(id)? {
-                missing.insert(id.clone(), path);
+        for (id, path, size) in objects {
+            if let Some(actual) = self.stored_size(id)? {
+                check_content_size(id, size, actual)?;
+                continue;
+            }
+            let (_, first) = missing.entry(id.clone()).or_insert((path, size));
+            if size != *first {
+                return Err(integrity(format!(
+                    "object {id} has conflicting declared sizes"
+                )));
             }
         }
         if missing.is_empty() {
@@ -515,15 +566,18 @@ impl<'a> Store<'a> {
             source: Box::new(source),
         };
         let remote = remote_client(&self.metadata(), url).map_err(|error| {
-            contextual(&[missing.values().next().expect("missing content")], error)
+            contextual(
+                &[missing.values().next().expect("missing content").0],
+                error,
+            )
         })?;
-        let missing: Vec<_> = missing.into_iter().collect();
-        let downloaded = missing.chunks(MAX_PACK_OBJECTS).try_for_each(|pack| {
-            let ids = pack.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
-            self.download(&remote, &ids, form).map_err(|error| {
-                let paths = pack.iter().map(|(_, path)| *path).collect::<BTreeSet<_>>();
-                contextual(&paths.into_iter().collect::<Vec<_>>(), error)
-            })
+        let ids: Vec<_> = missing.keys().cloned().collect();
+        let downloaded = ids.chunks(MAX_PACK_OBJECTS).try_for_each(|pack| {
+            self.download(&remote, pack, |id| (missing[id].1, form))
+                .map_err(|error| {
+                    let paths = pack.iter().map(|id| missing[id].0).collect::<BTreeSet<_>>();
+                    contextual(&paths.into_iter().collect::<Vec<_>>(), error)
+                })
         });
         // A refused or truncated later pack can leave verified objects behind.
         let synced = self.sync_content();
@@ -610,22 +664,60 @@ impl<'a> Store<'a> {
         on_demand: bool,
     ) -> Result<bool> {
         let mut metadata = BTreeSet::new();
-        let mut missing = BTreeSet::new();
+        let mut references = BTreeMap::new();
         for row in events {
-            let found = synck_items::references::commit_event_references(row).map_err(integrity)?;
-            if !on_demand {
-                missing.extend(found.objects);
+            let (content, meta) = match row {
+                CommitEventRow::Item(row) => {
+                    let proposal = row.proposal()?;
+                    (proposal.set_content, proposal.set_metadata)
+                }
+                CommitEventRow::Ref(row) => {
+                    let proposal = row.proposal()?;
+                    (proposal.set_content, proposal.set_metadata)
+                }
+            };
+            metadata.extend(meta.map(|meta| meta.id()));
+            if let Some(content) = content.filter(|_| !on_demand) {
+                for (role, entry) in content.roles() {
+                    let form = content_form(self.storage.encrypted(), role);
+                    let (size, required_form) = references
+                        .entry(entry.id.clone())
+                        .or_insert((entry.size, form));
+                    check_content_size(&entry.id, Some(*size), entry.size)?;
+                    // Within one repository only one framed form is possible.
+                    if matches!(form, Form::Salted | Form::Encrypted) {
+                        *required_form = form;
+                    }
+                }
             }
-            metadata.extend(found.metadata);
         }
-        let has_content = !missing.is_empty();
         let mut downloads = Vec::new();
-        for id in missing {
-            if !self.has_object(&id)? {
-                downloads.push(id);
+        if !references.is_empty() {
+            let path = self.metadata();
+            let metadata = cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority())
+                .at("open", &path)?;
+            for (id, &(declared, form)) in &references {
+                if let Some(actual) = self.stored_size(id)? {
+                    check_content_size(id, Some(declared), actual)?;
+                    let checked = check_content_form(id, form, |writer| {
+                        crate::portable::copy_stored(
+                            self.root,
+                            &metadata,
+                            self.chunks.as_ref(),
+                            id,
+                            writer,
+                        )
+                    })?;
+                    check_content_size(id, Some(declared), checked)?;
+                } else {
+                    downloads.push(id.clone());
+                }
             }
         }
-        self.download(remote, &downloads, Form::Opaque)?;
+        self.download(remote, &downloads, |id| {
+            let (size, form) = references[id];
+            (Some(size), form)
+        })?;
         let missing = self
             .storage
             .missing_metadata(self.repo_id, metadata)
@@ -659,7 +751,7 @@ impl<'a> Store<'a> {
                 .put_metadata_objects(self.repo_id, &downloaded)
                 .map_err(integrity)?;
         }
-        Ok(has_content)
+        Ok(!references.is_empty())
     }
 
     /// Install one staged commit. For an editable clone, the local tail can
@@ -671,7 +763,7 @@ impl<'a> Store<'a> {
         commit: &CommitRow,
         editable: bool,
         on_demand: bool,
-    ) -> Result<std::result::Result<i64, Vec<ItemId>>> {
+    ) -> Result<std::result::Result<(i64, bool), Vec<ItemId>>> {
         if let Some(existing) = self
             .storage
             .get_commit_readonly(self.repo_id, &commit.commit_id)
@@ -684,9 +776,10 @@ impl<'a> Store<'a> {
             {
                 return Err(integrity("commit has a different local publication"));
             }
-            return Ok(Ok(existing
+            let position = existing
                 .repo_seq
-                .ok_or_else(|| integrity("unsequenced local commit"))?));
+                .ok_or_else(|| integrity("unsequenced local commit"))?;
+            return Ok(Ok((position, true)));
         }
         let mut has_content = false;
         stage.visit(|events| {
@@ -707,6 +800,28 @@ impl<'a> Store<'a> {
             Ok(Some(page.events))
         })
         .await
+        .map(|result| result.map(|position| (position, false)))
+    }
+
+    // A matching older publication can close a gap in the confirmed prefix.
+    fn advance_confirmed_prefix(&self, held: &mut Held) -> Result<()> {
+        let connection = self.storage.open_readonly().map_err(integrity)?;
+        let mut scan = connection.prepare(
+            "SELECT repo_seq, commit_id, operation_id FROM vcs_commits
+             WHERE repo_id = ?1 AND repo_seq > ?2 ORDER BY repo_seq",
+        )?;
+        let mut rows = scan.query(rusqlite::params![self.repo_id.as_str(), held.pushed_seq])?;
+        while let Some(row) = rows.next()? {
+            let position = row.get(0)?;
+            let digest: [u8; 32] = row.get(1)?;
+            let id = commit_id_from_digest_bytes(&digest).map_err(integrity)?;
+            let operation_id: Option<String> = row.get(2)?;
+            if !held.confirmed.remove(&id) && operation_id.as_deref() != Some(id.as_str()) {
+                break;
+            }
+            held.pushed_seq = position;
+        }
+        Ok(())
     }
 
     /// Take in the server's commits after the installed cursor.
@@ -728,15 +843,26 @@ impl<'a> Store<'a> {
             .transpose()?;
         let mut history = RemoteHistory::new(self.metadata(), start)?;
         while let Some(header) = history.next(remote)? {
-            let local_position = match self
+            let (local_position, existing) = match self
                 .install(remote, &history, &header.commit, true, held.on_demand)
                 .await?
             {
                 Ok(position) => position,
                 Err(items) => return Ok(Err(items)),
             };
+            let id = &header.commit.commit_id;
+            if existing && !held.subtree_guards.is_empty() {
+                let operation_id = commit_operation_id(&self.storage, self.repo_id, id)?;
+                held.subtree_guards.remove(&operation_id);
+            }
             if held.pushed_seq.checked_add(1) == Some(local_position) {
                 held.pushed_seq = local_position;
+                held.confirmed.remove(id);
+                if existing {
+                    self.advance_confirmed_prefix(held)?;
+                }
+            } else if existing && local_position > held.pushed_seq {
+                held.confirmed.insert(id.clone());
             }
             let cursor = history.cursor(header);
             held.origin_seq = cursor.repo_seq as i64;
@@ -1094,57 +1220,29 @@ async fn clone_from_remote(
     let metadata = destination.join(".synck");
     let identity = capabilities.latest.repository;
     let storage_mode = StorageMode::default();
-    let (lock, mut held, storage) = if let Some((lock, held, published)) = resume {
-        if held.remote.as_ref().map(|cursor| &cursor.repository) != Some(&identity) {
-            return Err(LocalError::Invalid(format!(
-                "{} holds an unfinished clone of a different server repository generation",
-                destination.display()
-            )));
-        }
-        crate::repository::validate_store_layout(&metadata)?;
-        crate::repository::cleanup_tmp(&metadata.join("tmp"))?;
-        write_token(&metadata, token)?;
-        if published {
-            return Repository::open_clone_checkout(destination, lock).await;
-        }
-        (
-            lock,
-            held,
-            SqliteStorage::new(metadata.join("repository.sqlite3")),
-        )
+    let (lock, mut held, published) = if let Some(resume) = resume {
+        resume
     } else {
-        std::fs::create_dir(&metadata).at("create clone metadata", &metadata)?;
-        for name in ["lock", crate::repository::MONITOR_LOCK_FILE] {
-            let path = metadata.join(name);
-            std::fs::write(&path, b"").at("create", &path)?;
-        }
+        bootstrap_clone(&destination, &options, &identity, storage_mode).await?;
         let lock = crate::repository::acquire_lock(&metadata, false)?;
-        for name in ["objects", "tmp"] {
-            let path = metadata.join(name);
-            std::fs::create_dir(&path).at("create", &path)?;
-        }
-        write_token(&metadata, token)?;
-        let storage = empty_history(metadata.join("repository.sqlite3"), &identity.repo_id).await?;
-        if storage_mode == StorageMode::Chunked {
-            ChunkStore::create(&metadata.join(OBJECT_STORE_FILE), &identity.repo_id)?;
-        }
-        let held = Held {
-            origin_seq: 0,
-            pushed_seq: 0,
-            on_demand,
-            remote: Some(Cursor::genesis(identity.clone(), false).map_err(integrity)?),
-        };
-        write_held(&metadata, &held)?;
-        // Publish the request before fetching any history or objects.
-        let path = metadata.join("tmp").join(CLONE_INTENT_FILE);
-        std::fs::write(&path, serde_json::to_vec(&options)?).at("write clone intent", &path)?;
-        crate::repository::sync_file(&path)?;
-        crate::repository::rename_noreplace(&path, &metadata.join(CLONE_INTENT_FILE))
-            .at("publish clone intent", &path)?;
-        crate::repository::sync_directory(&metadata)?;
-        crate::repository::sync_directory(&destination)?;
-        (lock, held, storage)
+        let held = read_held(&metadata)?;
+        let path = metadata.join("config.json");
+        let published = path.try_exists().at("inspect clone config", &path)?;
+        (lock, held, published)
     };
+    if held.remote.as_ref().map(|cursor| &cursor.repository) != Some(&identity) {
+        return Err(LocalError::Invalid(format!(
+            "{} holds an unfinished clone of a different server repository generation",
+            destination.display()
+        )));
+    }
+    crate::repository::validate_store_layout(&metadata)?;
+    crate::repository::cleanup_tmp(&metadata.join("tmp"))?;
+    write_token(&metadata, token)?;
+    if published {
+        return Repository::open_clone_checkout(destination, lock).await;
+    }
+    let storage = SqliteStorage::new(metadata.join("repository.sqlite3"));
     let store = Store::new(
         &destination,
         storage.clone(),
@@ -1185,6 +1283,57 @@ async fn clone_from_remote(
         .at("publish clone config", &metadata)?;
     crate::repository::sync_directory(&metadata)?;
     Repository::open_clone_checkout(destination, lock).await
+}
+
+// Build beside the destination so that a kill before publication leaves the
+// destination empty. Credentials are installed only after publication.
+async fn bootstrap_clone(
+    destination: &Path,
+    options: &CloneOptions,
+    identity: &RepositoryIdentity,
+    storage_mode: StorageMode,
+) -> Result<()> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| LocalError::Invalid("the clone destination must name a directory".into()))?;
+    let staging = parent.join(format!(".synck-clone-{}", uuid::Uuid::new_v4()));
+    crate::portable::private_directory(&staging)?;
+    let result = async {
+        for name in ["lock", crate::repository::MONITOR_LOCK_FILE] {
+            let path = staging.join(name);
+            std::fs::write(&path, b"").at("create", &path)?;
+        }
+        for name in ["objects", "tmp"] {
+            let path = staging.join(name);
+            std::fs::create_dir(&path).at("create", &path)?;
+        }
+        empty_history(staging.join("repository.sqlite3"), &identity.repo_id).await?;
+        if storage_mode == StorageMode::Chunked {
+            ChunkStore::create(&staging.join(OBJECT_STORE_FILE), &identity.repo_id)?;
+        }
+        let held = Held {
+            origin_seq: 0,
+            pushed_seq: 0,
+            confirmed: Default::default(),
+            subtree_guards: Default::default(),
+            on_demand: options.on_demand,
+            remote: Some(Cursor::genesis(identity.clone(), false).map_err(integrity)?),
+        };
+        write_held(&staging, &held)?;
+        let intent = staging.join(CLONE_INTENT_FILE);
+        std::fs::write(&intent, serde_json::to_vec(options)?).at("write clone intent", &intent)?;
+        crate::repository::sync_file(&intent)?;
+        crate::repository::sync_directory(&staging)?;
+        let metadata = destination.join(".synck");
+        crate::repository::rename_noreplace(&staging, &metadata)
+            .at("publish clone metadata", &metadata)?;
+        crate::repository::sync_directory(destination)
+    }
+    .await;
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
 }
 
 /// A retry after publication can find files from the initial checkout.
@@ -1318,11 +1467,17 @@ impl Repository {
 
     pub(crate) fn ensure_content<'a>(
         &self,
-        objects: impl IntoIterator<Item = (&'a ObjectId, &'a str)>,
+        objects: impl IntoIterator<Item = (&'a ObjectId, &'a str, u64)>,
     ) -> Result<()> {
         if self.on_demand {
             let url = self.remote().expect("on-demand clones have a server URL");
-            self.store().ensure_content(url, objects, Form::Plain)?;
+            self.store().ensure_content(
+                url,
+                objects
+                    .into_iter()
+                    .map(|(id, path, size)| (id, path, Some(size))),
+                Form::Plain,
+            )?;
         }
         Ok(())
     }
@@ -1369,15 +1524,35 @@ impl Repository {
             return Ok(PushOutcome::default());
         }
         let remote = self.remote_client()?;
-        let repository = remote.capabilities()?.latest.repository;
-        for commit_id in &pushed {
+        let mut held = read_held(self.metadata_path())?;
+        let repository = held
+            .remote
+            .as_ref()
+            .ok_or_else(|| integrity("held.json has no server cursor"))?
+            .repository
+            .clone();
+        for (index, commit_id) in pushed.iter().enumerate() {
             let commit_id = CommitId::parse(commit_id)
                 .map_err(|error| LocalError::Integrity(error.to_string()))?;
-            self.send_commit(&remote, &repository, commit_id).await?;
+            let guards = if held.subtree_guards.is_empty() {
+                Vec::new()
+            } else {
+                let operation_id = self.commit_operation_id(&commit_id)?;
+                held.subtree_guards
+                    .remove(&operation_id)
+                    .unwrap_or_default()
+            };
+            self.send_commit(&remote, &repository, commit_id.clone(), guards)
+                .await?;
+            if index + 1 == pushed.len() {
+                held.pushed_seq = self.head_repo_seq()?;
+                held.confirmed.clear();
+                held.subtree_guards.clear();
+            } else {
+                held.confirmed.insert(commit_id);
+            }
+            write_held(self.metadata_path(), &held)?;
         }
-        let mut held = read_held(self.metadata_path())?;
-        held.pushed_seq = self.head_repo_seq()?;
-        write_held(self.metadata_path(), &held)?;
         Ok(PushOutcome { pushed })
     }
 
@@ -1386,6 +1561,7 @@ impl Repository {
         remote: &Remote,
         repository: &RepositoryIdentity,
         commit_id: CommitId,
+        mut guards: Vec<SubtreeClosureGuard>,
     ) -> Result<()> {
         let commit = self
             .core()
@@ -1393,23 +1569,18 @@ impl Repository {
             .await?
             .ok_or_else(|| LocalError::Integrity(format!("held commit {commit_id} is missing")))?;
         let operation_id = commit_id.to_string();
-        if let Some(receipt) = remote.receipt(&operation_id)? {
-            // Accepted before its receipt reached this clone.
-            if receipt.commit_id != commit_id {
-                return Err(integrity(format!(
-                    "operation {operation_id} was accepted as another commit"
-                )));
-            }
-            return Ok(());
-        }
         let (proposal, ref_events) =
             stored_proposal(self.core(), self.repository_id(), &commit).await?;
-        let records: Vec<ProposalRecord> = proposal
+        let mut records: Vec<ProposalRecord> = proposal
             .events
             .into_iter()
             .map(ProposalRecord::Item)
             .chain(ref_events.into_iter().map(ProposalRecord::Ref))
             .collect();
+        guards.sort_unstable_by(|left, right| left.root_item_id.cmp(&right.root_item_id));
+        for guard in guards {
+            records.extend(ProposalRecord::subtree_guard(guard).map_err(integrity)?);
+        }
         let metadata = CommitMetadata {
             author_id: commit.author_id.clone(),
             committer_id: commit.committer_id.clone(),
@@ -1425,6 +1596,10 @@ impl Repository {
             return Err(LocalError::Integrity(format!(
                 "held commit {commit_id} does not rebuild its ID"
             )));
+        }
+        if let Some(receipt) = remote.receipt(&operation_id)? {
+            receipt.validate_for(&request).map_err(integrity)?;
+            return Ok(());
         }
         let store = self.store();
         // Pages expire a day after the first; one expiry starts them over.

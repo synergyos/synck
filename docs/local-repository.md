@@ -281,8 +281,11 @@ synck pull                           # take in everyone else's commits
 ```
 
 If the transfer is interrupted, repeat the same clone command in the same
-destination. The clone keeps verified history pages and complete objects.
-The object that was downloading starts again from the beginning.
+destination. The clone publishes its metadata from a private sibling
+directory once it can resume. A process killed sooner may leave a
+`.synck-clone-*` directory beside the destination with partial bootstrap files.
+The clone keeps verified history pages and complete objects. The object that
+was downloading starts again from the beginning.
 The server URL, repository generation, author and checkout options must match.
 
 Add `--on-demand` to verify and retain the same history and metadata while
@@ -305,10 +308,13 @@ To obtain a complete copy directly from the server, use
   `push`, as in a held clone.
 - A commit keeps its ID on the server. Its operation ID there is its commit ID,
   so a push repeated after a lost reply finds the accepted commit instead of
-  adding it again.
+  adding it again. The submission uses the installed cursor's generation and
+  carries any subtree guards prepared with the local commit.
 - A held commit that changes an item the server changed too is withdrawn at
-  `pull` or `push`, with every later one, and its changes stay in the working
-  files, merged, as in a held clone. Until then `commit` stops with `CONFLICT`.
+  `pull` or `push`, with every later unaccepted commit. A conflicting folder
+  move can require the user to align the working tree with the server's move
+  before retrying. Withdrawn changes stay in the working files and can be merged
+  as in a held clone. Until then `commit` stops with `CONFLICT`.
 - `lock` commands take, list, renew, release and break the server's leases,
   after the same local check that the paths are clean. Local commands do not
   check leases in an HTTPS clone: the server checks them when a commit arrives,

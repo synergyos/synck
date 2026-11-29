@@ -367,3 +367,152 @@ async fn full_verification_streams_a_large_commit_on_one_item() {
     assert_eq!(item.head_seq, count as i64 + 1);
     assert_eq!(item.name.as_deref(), Some("renamed"));
 }
+
+// The authority publishes a bad size for a historical object, then replaces it.
+async fn wrong_historical_size() -> super::clients::Fixture {
+    let fixture = fixture().await;
+    let repo_id = RepoId::parse(fixture.url.rsplit('/').next().unwrap()).unwrap();
+    let storage = storage(&fixture.origin, false);
+    let item_id: String = rusqlite::Connection::open(storage.path())
+        .unwrap()
+        .query_row(
+            "SELECT item_id FROM vcs_items WHERE name = 'brief.txt'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let core = Repo::new(Storage::new(Arc::new(storage)), CoreConfig::default());
+    let bytes = b"first draft\n";
+    let updated = b"correct head";
+    let updated_id = object_id(updated);
+    std::fs::write(fixture.origin.join("carrier"), updated).unwrap();
+    ok(
+        &fixture.origin,
+        "",
+        &["commit", "-m", "Store the later bytes"],
+    );
+    for (base_seq, id, size) in [
+        (1, object_id(bytes), bytes.len() + 1),
+        (2, updated_id, updated.len()),
+    ] {
+        core.append(
+            repo_id.clone(),
+            CommitProposal {
+                author_id: "owner".into(),
+                committer_id: "owner".into(),
+                message: None,
+                occurred_at: None,
+                operation_id: Some(format!("revision-{base_seq}")),
+                events: vec![
+                    EventProposal::from_fields(json!({
+                        "item_id": item_id, "event_type": "FILE::SET_CONTENT", "base_seq": base_seq,
+                        "set_content": {"bytes": {"id": id, "size": size}},
+                    }))
+                    .unwrap(),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    }
+    fixture
+}
+
+#[tokio::test]
+async fn full_clone_rejects_wrong_sizes_in_historical_content() {
+    let fixture = wrong_historical_size().await;
+    let clone = synck(
+        fixture.parent.path(),
+        &fixture.writer,
+        &["clone", &fixture.url, "laptop", "--author", "laptop"],
+    );
+    let error = String::from_utf8_lossy(&clone.stderr);
+    assert!(
+        !clone.status.success() && error.contains("declared size"),
+        "clone status {}, stderr {error}",
+        clone.status
+    );
+    assert!(
+        !fixture
+            .parent
+            .path()
+            .join("laptop/.synck/config.json")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn on_demand_clone_checks_size_before_caching_historical_content() {
+    let fixture = wrong_historical_size().await;
+    ok(
+        fixture.parent.path(),
+        &fixture.writer,
+        &[
+            "clone",
+            &fixture.url,
+            "laptop",
+            "--author",
+            "laptop",
+            "--on-demand",
+        ],
+    );
+    let clone = fixture.parent.path().join("laptop");
+    let restored = synck(
+        &clone,
+        &fixture.writer,
+        &["restore", "brief.txt", "--item-seq", "2"],
+    );
+    assert!(!restored.status.success());
+    let id = object_id(b"first draft\n");
+    let cached = clone.join(".synck/objects").join(&id.as_str()[7..]);
+    assert!(
+        !cached.exists(),
+        "wrong-size object was cached at {}",
+        cached.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(clone.join("brief.txt")).unwrap(),
+        "correct head"
+    );
+}
+
+#[tokio::test]
+async fn full_clone_rejects_plain_bytes_in_a_framed_content_role() {
+    let fixture = fixture().await;
+    let repo_id = RepoId::parse(fixture.url.rsplit('/').next().unwrap()).unwrap();
+    let storage = storage(&fixture.origin, false);
+    let core = Repo::new(Storage::new(Arc::new(storage)), CoreConfig::default());
+    let bytes = b"first draft\n";
+    core.append(
+        repo_id,
+        CommitProposal {
+            author_id: "owner".into(),
+            committer_id: "owner".into(),
+            message: None,
+            occurred_at: None,
+            operation_id: Some("invalid-frame".into()),
+            events: vec![
+                EventProposal::from_fields(json!({
+                    "item_id": ItemId::new(), "event_type": "CHAT::CREATE",
+                    "create_item": {"item_type": "CHAT", "key": "chat"},
+                    "set_content": {"body": {"id": object_id(bytes), "size": bytes.len()}},
+                }))
+                .unwrap(),
+            ],
+        },
+    )
+    .await
+    .unwrap();
+
+    let cloned = synck(
+        fixture.parent.path(),
+        &fixture.writer,
+        &["clone", &fixture.url, "laptop", "--author", "laptop"],
+    );
+    let error = String::from_utf8_lossy(&cloned.stderr);
+    assert!(
+        !cloned.status.success() && error.contains("invalid object framing"),
+        "clone status {}, stderr {error}",
+        cloned.status
+    );
+}

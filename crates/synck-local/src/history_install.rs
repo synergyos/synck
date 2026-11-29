@@ -120,16 +120,7 @@ pub(crate) async fn install(
         return Err(integrity(finding));
     }
     let items = verifier.item_rows(repo_id);
-    if editable
-        && changes
-            .trashed
-            .iter()
-            .any(|id| items[id].item_type == "FOLDER")
-        && let Some(item) = txn.live_descendant_outside(repo_id, &changes.trashed)?
-    {
-        return Ok(Err(vec![item]));
-    }
-    synck_vcs::repo::check_replayed_items(
+    match synck_vcs::repo::check_replayed_items(
         &mut txn,
         repo_id,
         &items,
@@ -137,7 +128,13 @@ pub(crate) async fn install(
         &changes.changed_parents,
         editable,
     )
-    .await?;
+    .await
+    {
+        Err(synck_vcs::errors::CoreError::CycleDetected { item_id, .. }) if editable => {
+            return Ok(Err(vec![item_id]));
+        }
+        result => result?,
+    }
 
     // Free previous unique slots before any final item claims one. This
     // allows swaps and is private to this transaction.
@@ -164,10 +161,19 @@ pub(crate) async fn install(
     for item in items.values() {
         match txn.put_item(item).await {
             Err(synck_vcs::errors::StorageError::UniqueViolation { .. }) if editable => {
-                return Ok(Err(items.into_keys().collect()));
+                return Ok(Err(items.keys().cloned().collect()));
             }
             result => result?,
         }
+    }
+    // Check the final tree, including moves and lifecycle changes made by this commit.
+    if editable
+        && changes.trashed.iter().any(|id| {
+            items[id].item_type == "FOLDER" && items[id].lifecycle_state == LifecycleState::Trash
+        })
+        && let Some(item) = txn.live_descendant_outside(repo_id, &changes.trashed)?
+    {
+        return Ok(Err(vec![item]));
     }
     Box::new(txn).commit().await?;
     Ok(Ok(local_position))

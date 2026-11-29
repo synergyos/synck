@@ -722,3 +722,64 @@ fn held_pull_survives_a_kill_at_every_mutation() {
     );
     eprintln!("held pull: {} mutations", point - 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_clone_retries_after_death_during_metadata_bootstrap() {
+    use std::sync::Arc;
+    use synck_local::server::{Server, router, tokens};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let origin = root.join("origin");
+    let repo_id = synck_local::init(&origin, "owner").await.unwrap();
+    let state = root.join("state");
+    synck_local::server::init(&state).unwrap();
+    let token = tokens::add(&state, "laptop", tokens::Access::Read, &[repo_id.clone()]).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v2/repositories/{repo_id}",
+        listener.local_addr().unwrap()
+    );
+    let server = Server::open(&state, &[origin]).unwrap();
+    let running = tokio::spawn(async move {
+        axum::serve(listener, router(Arc::new(server)))
+            .await
+            .unwrap()
+    });
+    let variable = if cfg!(target_os = "macos") {
+        "DYLD_INSERT_LIBRARIES"
+    } else {
+        "LD_PRELOAD"
+    };
+    let destination = root.join("clone");
+    let clone = |crash_at: Option<usize>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_synck"));
+        command
+            .current_dir(root)
+            .env("SYNCK_TOKEN", &token)
+            .args(["clone", &url, "clone", "--author", "laptop"]);
+        if let Some(crash_at) = crash_at {
+            command
+                .env(variable, interposer())
+                .env("SYNCK_CRASH_AT", crash_at.to_string());
+        }
+        command.output().unwrap()
+    };
+    for point in 1..=16 {
+        let killed = clone(Some(point));
+        assert_eq!(
+            killed.status.signal(),
+            Some(SIGKILL),
+            "point {point}: {}",
+            String::from_utf8_lossy(&killed.stderr)
+        );
+        let retried = clone(None);
+        assert!(
+            retried.status.success(),
+            "retry after point {point}: {}",
+            String::from_utf8_lossy(&retried.stderr)
+        );
+        fs::remove_dir_all(&destination).unwrap();
+    }
+    running.abort();
+}
