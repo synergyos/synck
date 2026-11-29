@@ -656,7 +656,8 @@ impl<'a> Store<'a> {
 
     // Objects become durable before any history can reference them. Flush
     // metadata as bytes accumulate: IDs in a small history page can name a
-    // much larger pack of objects.
+    // much larger pack of objects. An on-demand clone checks the content it
+    // holds and fetches the rest when it reads it.
     fn take_objects(
         &self,
         remote: &Remote,
@@ -677,7 +678,7 @@ impl<'a> Store<'a> {
                 }
             };
             metadata.extend(meta.map(|meta| meta.id()));
-            if let Some(content) = content.filter(|_| !on_demand) {
+            if let Some(content) = content {
                 for (role, entry) in content.roles() {
                     let form = content_form(self.storage.encrypted(), role);
                     let (size, required_form) = references
@@ -709,7 +710,7 @@ impl<'a> Store<'a> {
                         )
                     })?;
                     check_content_size(id, Some(declared), checked)?;
-                } else {
+                } else if !on_demand {
                     downloads.push(id.clone());
                 }
             }
@@ -751,7 +752,7 @@ impl<'a> Store<'a> {
                 .put_metadata_objects(self.repo_id, &downloaded)
                 .map_err(integrity)?;
         }
-        Ok(!references.is_empty())
+        Ok(!on_demand && !references.is_empty())
     }
 
     /// Install one staged commit. For an editable clone, the local tail can

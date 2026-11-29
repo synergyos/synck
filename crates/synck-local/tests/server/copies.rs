@@ -371,6 +371,11 @@ async fn full_verification_streams_a_large_commit_on_one_item() {
 // The authority publishes a bad size for a historical object, then replaces it.
 async fn wrong_historical_size() -> super::clients::Fixture {
     let fixture = fixture().await;
+    publish_wrong_historical_size(&fixture).await;
+    fixture
+}
+
+async fn publish_wrong_historical_size(fixture: &super::clients::Fixture) {
     let repo_id = RepoId::parse(fixture.url.rsplit('/').next().unwrap()).unwrap();
     let storage = storage(&fixture.origin, false);
     let item_id: String = rusqlite::Connection::open(storage.path())
@@ -415,7 +420,6 @@ async fn wrong_historical_size() -> super::clients::Fixture {
         .await
         .unwrap();
     }
-    fixture
 }
 
 #[tokio::test]
@@ -473,6 +477,37 @@ async fn on_demand_clone_checks_size_before_caching_historical_content() {
     assert_eq!(
         std::fs::read_to_string(clone.join("brief.txt")).unwrap(),
         "correct head"
+    );
+}
+
+#[tokio::test]
+async fn on_demand_pull_checks_the_size_of_cached_historical_content() {
+    let fixture = fixture().await;
+    ok(
+        fixture.parent.path(),
+        &fixture.writer,
+        &[
+            "clone",
+            &fixture.url,
+            "laptop",
+            "--author",
+            "laptop",
+            "--on-demand",
+        ],
+    );
+    let clone = fixture.parent.path().join("laptop");
+    let cached = clone
+        .join(".synck/objects")
+        .join(&object_id(b"first draft\n").as_str()[7..]);
+    assert!(cached.is_file());
+    publish_wrong_historical_size(&fixture).await;
+
+    let pull = synck(&clone, &fixture.writer, &["pull"]);
+    let error = String::from_utf8_lossy(&pull.stderr);
+    assert!(
+        !pull.status.success() && error.contains("declared size"),
+        "pull status {}, stderr {error}",
+        pull.status
     );
 }
 
