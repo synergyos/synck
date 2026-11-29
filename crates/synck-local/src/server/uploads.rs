@@ -3,7 +3,9 @@
 //! their commit is accepted or the upload expires. Each upload's streaming
 //! summary is kept in memory and rebuilt from its pages after a restart; the
 //! submission is verified again from the pages themselves. Expiry is set when
-//! an upload starts and never extended.
+//! an upload starts and never extended. Uploads and submissions are keyed by
+//! `portable::operation_key`, which scopes an operation ID to its writer and
+//! history generation; the `operation_id` columns hold that key.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,11 +20,14 @@ use synck_sync::{
 use synck_vcs::codec::Decoder;
 use synck_vcs::types::{RepoId, Sha256Digest, Timestamp};
 
+use crate::portable::operation_key;
+
 use super::state::open_existing;
 use super::{Error, Result};
 
 const LIFETIME: TimeDelta = TimeDelta::hours(24);
 
+/// A repository and an operation key.
 type Key = (RepoId, String);
 
 pub(crate) struct Uploads {
@@ -58,10 +63,12 @@ fn timestamp(seconds: i64) -> Result<Timestamp> {
         .ok_or_else(|| Error::State("upload expiry out of range".into()))
 }
 
-/// Every page of an upload in order, checked by a fresh verifier.
+/// Every page of the upload under `key` in order, checked by a fresh
+/// verifier.
 fn replay(
     conn: &Connection,
     repository: &RepositoryIdentity,
+    key: &str,
     operation_id: &str,
     expires_at: Timestamp,
     now: Timestamp,
@@ -72,7 +79,7 @@ fn replay(
     let mut pages = conn.prepare(
         "SELECT first, records FROM upload_pages WHERE repo_id = ?1 AND operation_id = ?2 ORDER BY first",
     )?;
-    let rows = pages.query_map(params![repository.repo_id.as_str(), operation_id], |row| {
+    let rows = pages.query_map(params![repository.repo_id.as_str(), key], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
     })?;
     for row in rows {
@@ -97,11 +104,13 @@ impl Uploads {
         }
     }
 
-    /// Install one page durably before acknowledging it. A retry of an
-    /// installed page gets its original acknowledgement only if identical.
+    /// Install one of `writer`'s pages durably before acknowledging it. A
+    /// retry of an installed page gets its original acknowledgement only if
+    /// identical.
     pub(crate) fn put_page(
         &self,
         repository: &RepositoryIdentity,
+        writer: &str,
         page: &ProposalPage,
     ) -> Result<PageAck> {
         if page.repository != *repository {
@@ -116,12 +125,15 @@ impl Uploads {
             [now.timestamp()],
         )?;
         verifiers.retain(|_, (_, expires_at)| *expires_at > now);
-        let key = (repository.repo_id.clone(), page.operation_id.clone());
-        let upload: Option<(String, i64)> = conn
+        let key = (
+            repository.repo_id.clone(),
+            operation_key(&repository.generation, writer, &page.operation_id),
+        );
+        let upload: Option<i64> = conn
             .query_row(
-                "SELECT generation, expires_at FROM uploads WHERE repo_id = ?1 AND operation_id = ?2",
+                "SELECT expires_at FROM uploads WHERE repo_id = ?1 AND operation_id = ?2",
                 params![key.0.as_str(), key.1],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()?;
         let (verifier, expires_at, started) = match upload {
@@ -135,14 +147,19 @@ impl Uploads {
                 )?;
                 (verifier, expires_at, false)
             }
-            Some((generation, _)) if generation != repository.generation.to_string() => {
-                return Err(ProtocolError::Generation.into());
-            }
-            Some((_, expires_at)) => {
+            Some(expires_at) => {
                 let expires_at = timestamp(expires_at)?;
                 let verifier = match verifiers.get(&key) {
                     Some((verifier, _)) => verifier.clone(),
-                    None => replay(&conn, repository, &key.1, expires_at, now, |_| {})?,
+                    None => replay(
+                        &conn,
+                        repository,
+                        &key.1,
+                        &page.operation_id,
+                        expires_at,
+                        now,
+                        |_| {},
+                    )?,
                 };
                 (verifier, expires_at, true)
             }
@@ -188,22 +205,20 @@ impl Uploads {
         Ok(ack)
     }
 
-    /// Replay the staged records of `request`, then verify the request.
+    /// Replay the records staged under `key` for `request`, then verify the
+    /// request.
     pub(crate) fn staged(
         &self,
         request: &SubmitRequest,
+        key: &str,
         each: impl FnMut(Vec<ProposalRecord>),
     ) -> Result<()> {
         let now = Utc::now();
         let conn = open_existing(&self.state_root)?;
         let expires_at: i64 = conn
             .query_row(
-                "SELECT expires_at FROM uploads WHERE repo_id = ?1 AND operation_id = ?2 AND generation = ?3",
-                params![
-                    request.repository.repo_id.as_str(),
-                    request.operation_id,
-                    request.repository.generation.to_string()
-                ],
+                "SELECT expires_at FROM uploads WHERE repo_id = ?1 AND operation_id = ?2",
+                params![request.repository.repo_id.as_str(), key],
                 |row| row.get(0),
             )
             .optional()?
@@ -211,6 +226,7 @@ impl Uploads {
         let verifier = replay(
             &conn,
             &request.repository,
+            key,
             &request.operation_id,
             timestamp(expires_at)?,
             now,
@@ -221,48 +237,40 @@ impl Uploads {
     }
 
     /// Drop an accepted upload's pages.
-    pub(crate) fn remove(&self, repo_id: &RepoId, operation_id: &str) -> Result<()> {
+    pub(crate) fn remove(&self, repo_id: &RepoId, key: &str) -> Result<()> {
         let mut verifiers = self.verifiers.lock().expect("upload verifiers");
         open_existing(&self.state_root)?.execute(
             "DELETE FROM uploads WHERE repo_id = ?1 AND operation_id = ?2",
-            params![repo_id.as_str(), operation_id],
+            params![repo_id.as_str(), key],
         )?;
-        verifiers.remove(&(repo_id.clone(), operation_id.to_string()));
+        verifiers.remove(&(repo_id.clone(), key.to_string()));
         Ok(())
     }
 
-    /// Recorded before acceptance, so a receipt always has its digest.
+    /// Record the digest of the request about to be accepted under `key`,
+    /// before acceptance, so a receipt always has its digest. The caller
+    /// holds the one submission lock and has found no commit for `key`, so
+    /// a digest recorded for an earlier, unaccepted request is replaced:
+    /// only acceptance reserves an operation.
     pub(crate) fn submit(
         &self,
         repo_id: &RepoId,
-        operation_id: &str,
+        key: &str,
         request_digest: &Sha256Digest,
     ) -> Result<()> {
-        let connection = open_existing(&self.state_root)?;
-        connection.execute(
-            "INSERT OR IGNORE INTO submissions (repo_id, operation_id, request_digest) VALUES (?1, ?2, ?3)",
-            params![repo_id.as_str(), operation_id, request_digest.as_str()],
+        open_existing(&self.state_root)?.execute(
+            "INSERT INTO submissions (repo_id, operation_id, request_digest) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (repo_id, operation_id) DO UPDATE SET request_digest = excluded.request_digest",
+            params![repo_id.as_str(), key, request_digest.as_str()],
         )?;
-        let stored: String = connection.query_row(
-            "SELECT request_digest FROM submissions WHERE repo_id=?1 AND operation_id=?2",
-            params![repo_id.as_str(), operation_id],
-            |row| row.get(0),
-        )?;
-        if stored != request_digest.as_str() {
-            return Err(Error::OperationReused);
-        }
         Ok(())
     }
 
-    pub(crate) fn submitted(
-        &self,
-        repo_id: &RepoId,
-        operation_id: &str,
-    ) -> Result<Option<Sha256Digest>> {
+    pub(crate) fn submitted(&self, repo_id: &RepoId, key: &str) -> Result<Option<Sha256Digest>> {
         let digest: Option<String> = open_existing(&self.state_root)?
             .query_row(
                 "SELECT request_digest FROM submissions WHERE repo_id = ?1 AND operation_id = ?2",
-                params![repo_id.as_str(), operation_id],
+                params![repo_id.as_str(), key],
                 |row| row.get(0),
             )
             .optional()?;

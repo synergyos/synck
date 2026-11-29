@@ -7,9 +7,10 @@ use synck_local::server::Server;
 use synck_local::server::tokens::{self, Access};
 use synck_sync::{
     Capabilities, ItemHead, ObjectRequest, PageAck, ProposalPage, ProposalRecord, Receipt, Refusal,
-    SubmitResult, decode,
+    SubmitRequest, SubmitResult, decode,
 };
-use synck_vcs::types::ItemId;
+use synck_vcs::content::EventContent;
+use synck_vcs::types::{EventProposal, ItemId, ObjectId, RefEventProposal};
 
 use super::common::{
     create_file, object_id, pack, refusal, send, submit_result, upload, wire, with_metadata,
@@ -214,7 +215,7 @@ async fn proposals_stage_check_objects_and_return_one_receipt() {
         &router,
         Method::GET,
         &format!("{sync}/receipts/op-1"),
-        &reader,
+        &writer,
         vec![],
     )
     .await;
@@ -222,18 +223,12 @@ async fn proposals_stage_check_objects_and_return_one_receipt() {
     let stored: Receipt = decode(&body).unwrap();
     stored.validate_for(&request).unwrap();
     assert_eq!(stored.accepted_at, receipt.accepted_at);
-    assert_eq!(
-        send(
-            &router,
-            Method::GET,
-            &format!("{sync}/receipts/op-2"),
-            &reader,
-            vec![]
-        )
-        .await
-        .0,
-        StatusCode::NOT_FOUND
-    );
+    // Operations belong to their writer.
+    for (token, operation) in [(&reader, "op-1"), (&writer, "op-2")] {
+        let uri = format!("{sync}/receipts/{operation}");
+        let (status, _) = send(&router, Method::GET, &uri, token, vec![]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
     let (_, body) = send(
         &router,
         Method::GET,
@@ -460,18 +455,12 @@ async fn repository_head_fences_new_child_phantoms_and_replays_accepted_requests
     ));
     let mut rebound = stale.clone();
     rebound.repository_head = Some(child_receipt.published.as_ref().unwrap().repo_seq);
-    let (status, body) = send(
-        &router,
-        Method::POST,
-        &format!("{sync}/proposals"),
-        &writer,
-        wire(&rebound),
-    )
-    .await;
-    assert_eq!(
-        (status, refusal(&body)),
-        (StatusCode::CONFLICT, Refusal::OperationReused)
-    );
+    let SubmitResult::Accepted {
+        receipt: rebound_receipt,
+    } = submit(&router, &sync, &writer, &rebound).await
+    else {
+        panic!("an unaccepted request reserved its operation")
+    };
     let guarded = stage(
         &router,
         &sync,
@@ -479,12 +468,26 @@ async fn repository_head_fences_new_child_phantoms_and_replays_accepted_requests
         &repository,
         "guarded",
         "guarded",
-        Some(child_receipt.published.unwrap().repo_seq),
+        Some(rebound_receipt.published.unwrap().repo_seq),
     )
     .await;
     let SubmitResult::Accepted { receipt } = submit(&router, &sync, &writer, &guarded).await else {
         panic!("guarded request rejected")
     };
+    let mut different = guarded.clone();
+    different.repository_head = None;
+    let (status, body) = send(
+        &router,
+        Method::POST,
+        &format!("{sync}/proposals"),
+        &writer,
+        wire(&different),
+    )
+    .await;
+    assert_eq!(
+        (status, refusal(&body)),
+        (StatusCode::CONFLICT, Refusal::OperationReused)
+    );
     let next = stage(&router, &sync, &writer, &repository, "later", "later", None).await;
     assert!(matches!(
         submit(&router, &sync, &writer, &next).await,
@@ -497,4 +500,302 @@ async fn repository_head_fences_new_child_phantoms_and_replays_accepted_requests
     };
     assert_eq!(replay.commit_id, receipt.commit_id);
     assert_eq!(replay.accepted_at, receipt.accepted_at);
+}
+
+struct WriteFixture {
+    _parent: tempfile::TempDir,
+    state: std::path::PathBuf,
+    root: std::path::PathBuf,
+    router: Router,
+    sync: String,
+    writer: String,
+    repository: synck_sync::RepositoryIdentity,
+}
+
+impl WriteFixture {
+    async fn new() -> Self {
+        let parent = tempfile::tempdir().unwrap();
+        let state = parent.path().join("state");
+        synck_local::server::init(&state).unwrap();
+        let root = parent.path().join("repository");
+        let repo_id = synck_local::init(&root, "owner").await.unwrap();
+        let writer = tokens::add(&state, "writer", Access::Write, &[repo_id.clone()]).unwrap();
+        let server = Server::open(&state, &[root.clone()]).unwrap();
+        let repository = server.repositories().next().unwrap().identity().unwrap();
+        Self {
+            _parent: parent,
+            state,
+            root,
+            router: synck_local::server::router(Arc::new(server)),
+            sync: format!("/v2/repositories/{repo_id}/sync"),
+            writer,
+            repository,
+        }
+    }
+
+    async fn send(&self, method: Method, suffix: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+        send(
+            &self.router,
+            method,
+            &format!("{}{suffix}", self.sync),
+            &self.writer,
+            body,
+        )
+        .await
+    }
+
+    async fn put_objects(&self, objects: &[(ObjectId, &[u8])]) {
+        assert_eq!(
+            self.send(Method::PUT, "/objects", pack(objects)).await.0,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    async fn stage(&self, operation: &str, records: Vec<ProposalRecord>) -> SubmitRequest {
+        let (pages, request) = upload(&self.repository, operation, records);
+        for page in pages {
+            let path = format!("/uploads/{operation}/pages/{}", page.offset);
+            assert_eq!(
+                self.send(Method::PUT, &path, wire(&page)).await.0,
+                StatusCode::OK
+            );
+        }
+        request
+    }
+
+    async fn submit(&self, request: &SubmitRequest) -> (StatusCode, Vec<u8>) {
+        self.send(Method::POST, "/proposals", wire(request)).await
+    }
+
+    async fn commit(&self, operation: &str, events: Vec<EventProposal>) -> SubmitResult {
+        let request = self
+            .stage(
+                operation,
+                events.into_iter().map(ProposalRecord::Item).collect(),
+            )
+            .await;
+        let (status, body) = self.submit(&request).await;
+        assert_eq!(status, StatusCode::OK);
+        submit_result(&body)
+    }
+}
+
+/// An event from its JSON fields.
+fn event(fields: serde_json::Value) -> EventProposal {
+    serde_json::from_value(fields).unwrap()
+}
+
+#[tokio::test]
+async fn content_objects_are_checked_in_every_form_they_are_named() {
+    let fixture = WriteFixture::new().await;
+    // Plain bytes, not a salted frame: valid only where a role selects PLAIN.
+    let bytes = b"plain file contents";
+    let id = object_id(bytes);
+    fixture.put_objects(&[(id.clone(), bytes)]).await;
+    let (file, create) = create_file(&fixture.repository.repo_id, "file", bytes);
+    let (_, other) = create_file(&fixture.repository.repo_id, "other", bytes);
+    let body = EventContent::body(id, bytes.len() as u64);
+    let reference = RefEventProposal {
+        owner_item_id: file,
+        event_type: "FILE_VERSION::CREATE".into(),
+        set_metadata: None,
+        set_content: Some(body.clone()),
+        base_ref_seq: 0,
+    };
+    let note = event(serde_json::json!({
+        "item_id": ItemId::new(),
+        "event_type": "NOTE::CREATE",
+        "create_item": {"item_type": "NOTE"},
+        "set_content": body,
+    }));
+    let mut statuses = Vec::new();
+    for (operation, records) in [
+        (
+            "ref-form",
+            vec![ProposalRecord::Item(create), ProposalRecord::Ref(reference)],
+        ),
+        (
+            "item-forms",
+            vec![ProposalRecord::Item(note), ProposalRecord::Item(other)],
+        ),
+    ] {
+        let request = fixture.stage(operation, records).await;
+        statuses.push(fixture.submit(&request).await.0);
+    }
+    assert_eq!(statuses, [StatusCode::BAD_REQUEST; 2]);
+    synck_local::portable::PortableRepository::open_for_read(&fixture.root)
+        .unwrap()
+        .verify()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn folder_trash_conflicts_with_a_child_added_since() {
+    let fixture = WriteFixture::new().await;
+    let folder = ItemId::new();
+    let created = fixture
+        .commit(
+            "folder",
+            vec![event(serde_json::json!({
+                "item_id": folder,
+                "event_type": "FOLDER::CREATE",
+                "create_item": {"item_type": "FOLDER", "name": "folder"},
+            }))],
+        )
+        .await;
+    assert!(matches!(created, SubmitResult::Accepted { .. }));
+    let trash = event(serde_json::json!({
+        "item_id": folder,
+        "event_type": "FOLDER::TRASH",
+        "set_in_trash": true,
+        "base_seq": 1,
+    }));
+    // The trash was planned before another writer added a file to the folder.
+    fixture.put_objects(&[(object_id(b""), b"")]).await;
+    let (child, mut create) = create_file(&fixture.repository.repo_id, "child", b"");
+    create.create_item.as_mut().unwrap().parent_folder_id = Some(folder.clone());
+    let added = fixture.commit("child", vec![create]).await;
+    assert!(matches!(added, SubmitResult::Accepted { .. }));
+    let SubmitResult::Conflict { items } = fixture.commit("trash", vec![trash.clone()]).await
+    else {
+        panic!("a trash left a live file in a trashed folder")
+    };
+    let heads: Vec<_> = items
+        .into_iter()
+        .map(|head| (head.item_id, head.head_seq))
+        .collect();
+    assert_eq!(heads, [(folder.clone(), 1)]);
+    // A file moved out leaves with the trash.
+    let moved = event(serde_json::json!({
+        "item_id": child,
+        "event_type": "FILE::SET_PARENT",
+        "set_parent": null,
+        "base_seq": 1,
+    }));
+    assert!(moved.set_parent == Some(None));
+    let together = fixture.commit("move-and-trash", vec![moved, trash]).await;
+    assert!(matches!(together, SubmitResult::Accepted { .. }));
+}
+
+#[tokio::test]
+async fn proposal_operations_are_scoped_to_the_writer() {
+    let fixture = WriteFixture::new().await;
+    let second = tokens::add(
+        &fixture.state,
+        "second",
+        Access::Write,
+        &[fixture.repository.repo_id.clone()],
+    )
+    .unwrap();
+    fixture.put_objects(&[(object_id(b""), b"")]).await;
+    let page = format!("{}/uploads/same/pages/0", fixture.sync);
+    let proposals = format!("{}/proposals", fixture.sync);
+    let receipts = format!("{}/receipts/same", fixture.sync);
+    let mut requests = Vec::new();
+    for (writer, name) in [(&fixture.writer, "first"), (&second, "second")] {
+        let (_, create) = create_file(&fixture.repository.repo_id, name, b"");
+        let (pages, request) = upload(
+            &fixture.repository,
+            "same",
+            vec![ProposalRecord::Item(create)],
+        );
+        let (status, _) = send(&fixture.router, Method::PUT, &page, writer, wire(&pages[0])).await;
+        assert_eq!(status, StatusCode::OK);
+        requests.push((writer, request));
+    }
+    for (writer, request) in &requests {
+        let (status, body) = send(
+            &fixture.router,
+            Method::POST,
+            &proposals,
+            writer,
+            wire(request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let SubmitResult::Accepted { receipt } = submit_result(&body) else {
+            panic!("proposal refused")
+        };
+        receipt.validate_for(request).unwrap();
+    }
+    for (writer, request) in &requests {
+        let (status, body) = send(&fixture.router, Method::GET, &receipts, writer, vec![]).await;
+        assert_eq!(status, StatusCode::OK);
+        decode::<Receipt>(&body)
+            .unwrap()
+            .validate_for(request)
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn proposal_operations_are_scoped_to_the_history_generation() {
+    let mut fixture = WriteFixture::new().await;
+    fixture.put_objects(&[(object_id(b""), b"")]).await;
+    let (_, create) = create_file(&fixture.repository.repo_id, "old", b"");
+    let accepted = fixture.commit("accepted", vec![create.clone()]).await;
+    assert!(matches!(accepted, SubmitResult::Accepted { .. }));
+    fixture
+        .stage("pending", vec![ProposalRecord::Item(create)])
+        .await;
+
+    // Replace the history's generation in place; the old commits stay.
+    fixture.repository.generation = uuid::Uuid::now_v7();
+    synck_vcs_sqlite::SqliteStorage::new(fixture.root.join(".synck/repository.sqlite3"))
+        .open_writable()
+        .unwrap()
+        .execute(
+            "UPDATE vcs_history_generations SET generation = ?1 WHERE repo_id = ?2",
+            rusqlite::params![
+                fixture.repository.generation.to_string(),
+                fixture.repository.repo_id.as_str()
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        fixture
+            .send(Method::GET, "/receipts/accepted", vec![])
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    for operation in ["pending", "accepted"] {
+        let (_, create) = create_file(&fixture.repository.repo_id, operation, b"");
+        let request = fixture
+            .stage(operation, vec![ProposalRecord::Item(create)])
+            .await;
+        let (status, body) = fixture.submit(&request).await;
+        assert_eq!(status, StatusCode::OK);
+        let SubmitResult::Accepted { receipt } = submit_result(&body) else {
+            panic!("proposal refused")
+        };
+        receipt.validate_for(&request).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn object_upload_requires_its_declared_length() {
+    let fixture = WriteFixture::new().await;
+    let bytes = b"file";
+    let mut short = pack(&[(object_id(bytes), bytes)]);
+    // Declare five bytes and send four that hash to the ID.
+    short[39] += 1;
+    assert_eq!(
+        fixture.send(Method::PUT, "/objects", short).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, body) = fixture
+        .send(
+            Method::POST,
+            "/objects",
+            wire(&ObjectRequest {
+                objects: vec![object_id(bytes)],
+            }),
+        )
+        .await;
+    assert_eq!(
+        (status, refusal(&body)),
+        (StatusCode::NOT_FOUND, Refusal::ObjectMissing)
+    );
 }

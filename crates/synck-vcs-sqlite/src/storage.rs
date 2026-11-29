@@ -1792,9 +1792,94 @@ fn checkpoint_at(
     )
 }
 
+impl SqliteStorage {
+    /// Find a live item that trashing or tombstoning `removed` would leave
+    /// in a folder, other than one that leaves it with an item of `moved`.
+    /// A sync server checks a replayed commit with it under its repository
+    /// lock, since the commit carries no subtree guard.
+    pub fn live_descendant_left(
+        &self,
+        repo_id: &RepoId,
+        removed: &std::collections::HashSet<ItemId>,
+        moved: &std::collections::HashSet<ItemId>,
+    ) -> Result<Option<ItemId>, StorageError> {
+        if removed.is_empty() {
+            return Ok(None);
+        }
+        live_descendant_left(&self.open_readonly()?, repo_id, removed, moved)
+    }
+}
+
+/// Walk the union of roots once, deduplicating descendants of nested roots
+/// on disk. A moved item takes its subtree out of the walk.
+fn live_descendant_left(
+    conn: &Connection,
+    repo_id: &RepoId,
+    removed: &std::collections::HashSet<ItemId>,
+    moved: &std::collections::HashSet<ItemId>,
+) -> Result<Option<ItemId>, StorageError> {
+    for (table, ids) in [("replay_trashed", removed), ("replay_moved", moved)] {
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE {table} (item_id TEXT PRIMARY KEY) WITHOUT ROWID"
+        ))
+        .map_err(map_sqlite_error)?;
+        let mut insert = conn
+            .prepare(&format!("INSERT INTO {table} VALUES (?1)"))
+            .map_err(map_sqlite_error)?;
+        for id in ids {
+            insert.execute([id.as_str()]).map_err(map_sqlite_error)?;
+        }
+    }
+    let folders: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM replay_trashed t CROSS JOIN vcs_items i
+                 ON i.item_id = t.item_id WHERE i.repo_id = ?1 AND i.item_type = 'FOLDER')",
+            [repo_id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(map_sqlite_error)?;
+    if !folders {
+        return Ok(None);
+    }
+    // The canonical schema indexes live names. Walking through trash
+    // also needs a parent lookup, so build this index only for this check.
+    conn.execute_batch(
+        "CREATE TEMP TABLE replay_children (
+             parent_id TEXT NOT NULL, item_id TEXT NOT NULL, live INTEGER NOT NULL,
+             PRIMARY KEY (parent_id, item_id)
+         ) WITHOUT ROWID",
+    )
+    .map_err(map_sqlite_error)?;
+    conn.execute(
+        "INSERT INTO replay_children
+         SELECT parent_folder_id, item_id, lifecycle_state = 'LIVE'
+         FROM vcs_items WHERE repo_id = ?1 AND parent_folder_id IS NOT NULL
+           AND lifecycle_state <> 'TOMBSTONED'",
+        [repo_id.as_str()],
+    )
+    .map_err(map_sqlite_error)?;
+    conn.query_row(
+        "WITH RECURSIVE descendants(item_id, live) AS (
+            SELECT i.item_id, i.lifecycle_state = 'LIVE'
+            FROM replay_trashed t CROSS JOIN vcs_items i ON i.item_id = t.item_id
+            WHERE i.repo_id = ?1 AND i.item_type = 'FOLDER'
+            UNION
+            SELECT child.item_id, child.live
+            FROM descendants parent JOIN replay_children child ON child.parent_id = parent.item_id
+            WHERE NOT EXISTS (SELECT 1 FROM replay_moved m WHERE m.item_id = child.item_id)
+         )
+         SELECT item_id FROM descendants d WHERE live
+           AND NOT EXISTS (SELECT 1 FROM replay_trashed t WHERE t.item_id = d.item_id)
+         LIMIT 1",
+        [repo_id.as_str()],
+        |row| parse_item(row.get(0)?, 0),
+    )
+    .optional()
+    .map_err(map_sqlite_error)
+}
+
 impl SqliteTxn {
-    /// Find a live item a subtree trash would leave behind. Walk the union
-    /// of roots once, deduplicating descendants of nested roots on disk.
+    /// Find a live item a subtree trash would leave behind.
     pub fn live_descendant_outside(
         &self,
         repo_id: &RepoId,
@@ -1803,51 +1888,12 @@ impl SqliteTxn {
         if trashed.is_empty() {
             return Ok(None);
         }
-        let conn = self.conn()?;
-        conn.execute_batch(
-            "CREATE TEMP TABLE replay_trashed (item_id TEXT PRIMARY KEY) WITHOUT ROWID",
+        live_descendant_left(
+            self.conn()?,
+            repo_id,
+            trashed,
+            &std::collections::HashSet::new(),
         )
-        .map_err(map_sqlite_error)?;
-        {
-            let mut insert = conn
-                .prepare("INSERT INTO replay_trashed VALUES (?1)")
-                .map_err(map_sqlite_error)?;
-            for id in trashed {
-                insert.execute([id.as_str()]).map_err(map_sqlite_error)?;
-            }
-        }
-        // The canonical schema indexes live names. Walking through trash
-        // also needs a parent lookup, so build this index only for this check.
-        conn.execute_batch(
-            "CREATE TEMP TABLE replay_children (
-                 parent_id TEXT NOT NULL, item_id TEXT NOT NULL, live INTEGER NOT NULL,
-                 PRIMARY KEY (parent_id, item_id)
-             ) WITHOUT ROWID",
-        )
-        .map_err(map_sqlite_error)?;
-        conn.execute(
-            "INSERT INTO replay_children
-             SELECT parent_folder_id, item_id, lifecycle_state = 'LIVE'
-             FROM vcs_items WHERE repo_id = ?1 AND parent_folder_id IS NOT NULL
-               AND lifecycle_state <> 'TOMBSTONED'",
-            [repo_id.as_str()],
-        )
-        .map_err(map_sqlite_error)?;
-        conn.query_row(
-            "WITH RECURSIVE descendants(item_id, live) AS (
-                SELECT i.item_id, i.lifecycle_state = 'LIVE'
-                FROM replay_trashed t CROSS JOIN vcs_items i ON i.item_id = t.item_id
-                WHERE i.repo_id = ?1 AND i.item_type = 'FOLDER'
-                UNION
-                SELECT child.item_id, child.live
-                FROM descendants parent JOIN replay_children child ON child.parent_id = parent.item_id
-             )
-             SELECT item_id FROM descendants d WHERE live
-               AND NOT EXISTS (SELECT 1 FROM replay_trashed t WHERE t.item_id = d.item_id)
-             LIMIT 1",
-            [repo_id.as_str()],
-            |row| parse_item(row.get(0)?, 0),
-        ).optional().map_err(map_sqlite_error)
     }
 
     pub fn replay_item(
