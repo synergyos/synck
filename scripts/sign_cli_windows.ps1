@@ -20,8 +20,11 @@ Install-PSResource -Name TrustedSigning -Version 0.5.8 -Repository PSGallery `
     -Scope CurrentUser -TrustRepository -AcceptLicense
 Import-Module TrustedSigning -RequiredVersion 0.5.8
 
-$catalog = Join-Path $env:RUNNER_TEMP 'synck-signing-catalog.txt'
-(Resolve-Path -LiteralPath $Binary).Path | Set-Content -LiteralPath $catalog -Encoding ascii
+# TrustedSigning resolves catalog entries against the catalog's folder, so the
+# catalog sits beside the executable and names it alone.
+$file = Get-Item -LiteralPath $Binary
+$catalog = Join-Path $file.DirectoryName 'synck-signing-catalog.txt'
+[IO.File]::WriteAllText($catalog, $file.Name + [Environment]::NewLine)
 $signing = @{
     Endpoint = $env:SIGNING_ENDPOINT
     CodeSigningAccountName = $env:SIGNING_ACCOUNT_NAME
@@ -41,7 +44,11 @@ $signing = @{
     ExcludeAzureDeveloperCliCredential = $true
     ExcludeInteractiveBrowserCredential = $true
 }
-Invoke-TrustedSigning @signing
+try {
+    Invoke-TrustedSigning @signing
+} finally {
+    Remove-Item -LiteralPath $catalog -ErrorAction SilentlyContinue
+}
 
 $signature = Get-AuthenticodeSignature -LiteralPath $Binary
 if ($signature.Status -ne 'Valid' -or $null -eq $signature.TimeStamperCertificate) {
