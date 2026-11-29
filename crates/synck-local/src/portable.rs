@@ -12,7 +12,7 @@ use std::sync::Arc;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions as CapOptions};
-use rusqlite::params;
+use rusqlite::{OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -301,17 +301,18 @@ pub(crate) fn copy_stored(
 fn entries(dir: &Dir) -> Result<BTreeSet<String>> {
     dir.entries()
         .map_err(invalid)?
-        .map(|entry| {
-            let entry = entry.map_err(invalid)?;
-            if entry.file_type().map_err(invalid)?.is_symlink() {
-                return Err(corrupt("linked portable entry"));
-            }
-            entry
-                .file_name()
-                .into_string()
-                .map_err(|_| corrupt("non-UTF-8 portable entry name"))
-        })
+        .map(|entry| portable_entry_name(entry.map_err(invalid)?))
         .collect()
+}
+
+fn portable_entry_name(entry: cap_std::fs::DirEntry) -> Result<String> {
+    if entry.file_type().map_err(invalid)?.is_symlink() {
+        return Err(corrupt("linked portable entry"));
+    }
+    entry
+        .file_name()
+        .into_string()
+        .map_err(|_| corrupt("non-UTF-8 portable entry name"))
 }
 
 fn digest_name(value: &str) -> Result<&str> {
@@ -364,6 +365,18 @@ fn private_directory(path: &Path) -> Result<()> {
     builder
         .create(path)
         .at("create private portable directory", path)
+}
+
+fn ensure_private_directory(path: &Path) -> Result<()> {
+    match private_directory(path) {
+        Ok(()) => Ok(()),
+        Err(LocalError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::AlreadyExists =>
+        {
+            directory(path).map(|_| ())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1880,8 +1893,24 @@ impl PortableRepository {
         }
         let mut expected_heads = HashMap::new();
         let mut verifier = SemanticVerifier::new(self.config.encrypted);
-        let mut forms = BTreeMap::new();
-        let mut sizes = BTreeMap::new();
+        // The same item can name a different object in every revision. Keep
+        // closure indexes on disk, independent of the number of event rows.
+        let closure = rusqlite::Connection::open("")?;
+        closure.execute_batch(
+            "PRAGMA temp_store=FILE;
+             CREATE TABLE objects (
+                 id BLOB PRIMARY KEY, declared_size BLOB NOT NULL, forms INTEGER NOT NULL,
+                 stored_size BLOB
+             ) WITHOUT ROWID;
+             CREATE TABLE metadata (id BLOB PRIMARY KEY) WITHOUT ROWID;
+             BEGIN",
+        )?;
+        let mut add_object = closure.prepare(
+            "INSERT INTO objects(id, declared_size, forms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET forms = forms | excluded.forms
+             WHERE declared_size = excluded.declared_size",
+        )?;
+        let mut add_metadata = closure.prepare("INSERT OR IGNORE INTO metadata VALUES (?1)")?;
         let mut from = 1;
         let mut count = 0;
         let mut terminal = 0;
@@ -1896,80 +1925,74 @@ impl PortableRepository {
             }
             let done = page.len() < PAGE;
             for commit in page {
-                let rows = self
-                    .storage
-                    .list_commit_events_readonly(
-                        self.repo_id(),
-                        &commit.commit_id,
-                        commit.event_count as usize + 1,
-                    )
-                    .await
-                    .map_err(corrupt)?;
-                if self.config.checkout.is_some() {
-                    for row in &rows {
-                        if let CommitEventRow::Item(event) = row
-                            && synck_file_folder::is_file_content_event(&event.event_type)
-                        {
-                            let proposal: EventProposal = event.proposal()?;
-                            let (blob, size) =
-                                crate::event_profile::parse_content(&proposal).map_err(corrupt)?;
-                            expected_heads.insert(
-                                event.item_id.to_string(),
-                                (event.item_seq, blob.to_string(), size),
-                            );
+                let header = VerifyCommit::from(&commit);
+                let mut replay = verifier.begin_commit(&header);
+                self.storage.visit_commit_events(
+                    self.repo_id(),
+                    &commit.commit_id,
+                    0,
+                    usize::try_from(commit.event_count).map_err(corrupt)? + 1,
+                    false,
+                    |row| {
+                        let (content, metadata, parent) = match &row {
+                            CommitEventRow::Item(event) => {
+                                let proposal = event.proposal()?;
+                                if self.config.checkout.is_some()
+                                    && synck_file_folder::is_file_content_event(&event.event_type)
+                                {
+                                    let (blob, size) =
+                                        crate::event_profile::parse_content(&proposal)
+                                            .map_err(corrupt)?;
+                                    expected_heads.insert(
+                                        event.item_id.to_string(),
+                                        (event.item_seq, blob.to_string(), size),
+                                    );
+                                }
+                                (
+                                    proposal.set_content,
+                                    proposal.set_metadata,
+                                    event.parent_folder_id.clone(),
+                                )
+                            }
+                            CommitEventRow::Ref(event) => {
+                                let proposal = event.proposal()?;
+                                (proposal.set_content, proposal.set_metadata, None)
+                            }
+                        };
+                        if let Some(metadata) = metadata {
+                            add_metadata.execute([metadata.id().as_bytes().as_slice()])?;
                         }
-                    }
-                }
-                for row in &rows {
-                    let content = match row {
-                        CommitEventRow::Item(event) => event.proposal()?.set_content,
-                        CommitEventRow::Ref(event) => event.proposal()?.set_content,
-                    };
-                    let Some(content) = content else {
-                        continue;
-                    };
-                    for (role, entry) in content.roles() {
-                        let name = entry.id.as_str()[7..].to_string();
-                        let size = sizes.entry(name.clone()).or_insert(entry.size);
-                        if *size != entry.size {
+                        if let Some(content) = content {
+                            for (role, entry) in content.roles() {
+                                let form = content_form(self.config.encrypted, role);
+                                if add_object.execute(params![
+                                    entry.id.as_bytes().as_slice(),
+                                    entry.size.to_be_bytes().as_slice(),
+                                    1 << form as u32,
+                                ])? == 0
+                                {
+                                    return Err(corrupt(format!(
+                                        "object {} has conflicting declared sizes",
+                                        entry.id
+                                    )));
+                                }
+                            }
+                        }
+                        let replayed_parent = replay.push(VerifyOwned::from(row).borrowed());
+                        if let Some(finding) = replay.finding() {
+                            return Err(corrupt(finding));
+                        }
+                        if parent != replayed_parent {
                             return Err(corrupt(format!(
-                                "object {} has conflicting declared sizes: {size} and {}",
-                                entry.id, entry.size
+                                "commit {} stores a parent replay does not give",
+                                commit.commit_id
                             )));
                         }
-                        let form = content_form(self.config.encrypted, role);
-                        forms.entry(name).or_insert_with(BTreeSet::new).insert(form);
-                    }
-                }
-                let parents = rows
-                    .iter()
-                    .filter_map(|row| match row {
-                        CommitEventRow::Item(event) => Some(event.parent_folder_id.clone()),
-                        CommitEventRow::Ref(_) => None,
-                    })
-                    .collect::<Vec<_>>();
-                let owned = rows.into_iter().map(VerifyOwned::from).collect::<Vec<_>>();
-                let findings = verifier.verify_commit_events(
-                    &VerifyCommit {
-                        commit_id: Some(commit.commit_id.clone()),
-                        repo_seq: commit.repo_seq,
-                        committer_id: commit.committer_id,
-                        occurred_at: commit.occurred_at,
-                        created_at: commit.created_at,
-                        author_id: commit.author_id,
-                        message: commit.message,
-                        event_count: Some(commit.event_count),
+                        Ok(true)
                     },
-                    owned.iter().map(VerifyOwned::borrowed),
-                );
-                if let Some(finding) = findings.into_iter().next() {
+                )?;
+                if let Some(finding) = replay.finish().into_iter().next() {
                     return Err(corrupt(finding));
-                }
-                if parents != verifier.event_parents() {
-                    return Err(corrupt(format!(
-                        "commit {} stores a parent replay does not give",
-                        commit.commit_id
-                    )));
                 }
                 terminal = commit
                     .repo_seq
@@ -2037,66 +2060,102 @@ impl PortableRepository {
         if let Some(finding) = verifier.finish(&items).into_iter().next() {
             return Err(corrupt(finding));
         }
-        let (objects, metadata) = self.references().await?;
-        let inventory = if self.storage_mode() == StorageMode::Chunked {
-            Some(self.object_store().verify_all()?)
+        drop((add_object, add_metadata));
+        let chunked = self.storage_mode() == StorageMode::Chunked;
+        if chunked {
+            let mut mark = closure.prepare("UPDATE objects SET stored_size=?2 WHERE id=?1")?;
+            self.object_store().visit_verified(|id, size| {
+                mark.execute(params![
+                    id.as_bytes().as_slice(),
+                    size.to_be_bytes().as_slice()
+                ])?;
+                Ok(())
+            })?;
         } else {
             let directory = self
                 .metadata
                 .open_dir_nofollow("objects")
                 .map_err(corrupt)?;
-            for name in entries(&directory)? {
-                if digest_name(&name).is_ok() && !objects.contains(&name) {
+            let mut seen = closure.prepare("SELECT 1 FROM objects WHERE id=?1")?;
+            for entry in directory.entries().map_err(invalid)? {
+                let name = portable_entry_name(entry.map_err(invalid)?)?;
+                if digest_name(&name).is_ok() {
                     let id = ObjectId::parse(format!("sha256:{name}")).map_err(corrupt)?;
-                    self.verify_object(&id, Form::Opaque, true)?;
+                    if seen
+                        .query_row([id.as_bytes().as_slice()], |_| Ok(()))
+                        .optional()?
+                        .is_none()
+                    {
+                        self.verify_object(&id, Form::Opaque, true)?;
+                    }
                 }
             }
-            None
-        };
+        }
         let mut missing_objects = Vec::new();
-        for name in &objects {
-            let id = ObjectId::parse(format!("sha256:{name}")).map_err(corrupt)?;
-            let stored = match &inventory {
-                Some(inventory) => inventory.get(name).copied(),
-                None => match self.metadata.symlink_metadata(format!("objects/{name}")) {
+        let mut object_count = 0;
+        let mut objects = closure
+            .prepare("SELECT id, declared_size, forms, stored_size FROM objects ORDER BY id")?;
+        let mut rows = objects.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = ObjectId::from_digest(row.get(0)?);
+            let declared = u64::from_be_bytes(row.get(1)?);
+            let forms: u32 = row.get(2)?;
+            let stored = if chunked {
+                row.get::<_, Option<[u8; 8]>>(3)?.map(u64::from_be_bytes)
+            } else {
+                match self
+                    .metadata
+                    .symlink_metadata(format!("objects/{}", &id.as_str()[7..]))
+                {
                     Ok(entry) => Some(entry.len()),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                     Err(error) => return Err(corrupt(error)),
-                },
+                }
             };
+            object_count += 1;
             let Some(stored) = stored else {
                 missing_objects.push(id);
                 continue;
             };
-            if sizes.get(name).is_some_and(|size| *size != stored) {
+            if stored != declared {
                 return Err(corrupt(format!(
                     "object {id} is {stored} bytes, not its declared size"
                 )));
             }
-            match forms.get(name) {
-                Some(forms) => {
-                    for form in forms {
-                        self.verify_object(&id, *form, inventory.is_none())?;
-                    }
+            for form in [Form::Plain, Form::Salted, Form::Encrypted, Form::Opaque] {
+                if forms & (1 << form as u32) != 0 {
+                    self.verify_object(&id, form, !chunked)?;
                 }
-                None => self.verify_object(&id, Form::Opaque, inventory.is_none())?,
             }
         }
-        let ids = metadata
-            .iter()
-            .map(|name| ObjectId::parse(format!("sha256:{name}")).map_err(corrupt))
-            .collect::<Result<Vec<_>>>()?;
-        let missing_metadata = self
-            .storage
-            .missing_metadata(self.repo_id(), ids)
-            .map_err(corrupt)?;
+        let mut metadata = closure.prepare("SELECT id FROM metadata ORDER BY id")?;
+        let mut rows = metadata.query([])?;
+        let mut ids = Vec::with_capacity(PAGE);
+        let mut metadata_count = 0;
+        let mut missing_metadata = Vec::new();
+        while let Some(row) = rows.next()? {
+            ids.push(ObjectId::from_digest(row.get(0)?));
+            metadata_count += 1;
+            if ids.len() == PAGE {
+                missing_metadata.extend(
+                    self.storage
+                        .missing_metadata(self.repo_id(), ids.drain(..))
+                        .map_err(corrupt)?,
+                );
+            }
+        }
+        missing_metadata.extend(
+            self.storage
+                .missing_metadata(self.repo_id(), ids)
+                .map_err(corrupt)?,
+        );
         Ok(VerificationReport {
             repo_id: self.repo_id().clone(),
             terminal_repo_seq: terminal,
             commits: count,
             items: item_count,
-            objects: objects.len(),
-            metadata: metadata.len(),
+            objects: object_count,
+            metadata: metadata_count,
             missing_objects,
             missing_metadata,
             state_digest,
@@ -3061,7 +3120,7 @@ impl VerifyOwned {
     }
 }
 
-fn staging(destination: &Path) -> Result<(Dir, PathBuf, String, PathBuf)> {
+fn destination_parent(destination: &Path) -> Result<(Dir, PathBuf, String)> {
     let name = destination
         .file_name()
         .and_then(|s| s.to_str())
@@ -3080,6 +3139,11 @@ fn staging(destination: &Path) -> Result<(Dir, PathBuf, String, PathBuf)> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(invalid(error)),
     }
+    Ok((parent, parent_path, name))
+}
+
+fn staging(destination: &Path) -> Result<(Dir, PathBuf, String, PathBuf)> {
+    let (parent, parent_path, name) = destination_parent(destination)?;
     let staging_name = format!(".synck-portable-{}", Uuid::new_v4());
     parent
         .create_dir(&staging_name)
@@ -3197,65 +3261,107 @@ pub async fn import_remote_repository(
 ) -> Result<()> {
     let (_, remote, capabilities) = crate::remote::connect(url, token)?;
     let identity = capabilities.latest.repository.clone();
-    let (parent, parent_path, name, staging) = staging(destination)?;
-    let result = async {
-        let metadata = staging.join(".synck");
-        private_directory(&metadata)?;
-        let objects = metadata.join("objects");
-        private_directory(&objects)?;
-        // Downloads stage here.
-        private_directory(&metadata.join("tmp"))?;
-        write_new(&metadata.join("lock"), &[])?;
-        let database = metadata.join("repository.sqlite3");
-        let storage = SqliteStorage::new(database.clone()).with_encrypted(capabilities.encrypted);
-        storage.init_schema().await.map_err(corrupt)?;
-        storage.create_history(&identity).map_err(corrupt)?;
-        let chunks = match mode {
-            StorageMode::Chunked => {
-                let path = metadata.join(OBJECT_STORE_FILE);
-                ChunkStore::create(&path, &identity.repo_id)?;
-                Some(ChunkStore::new(path, &identity.repo_id))
+    let (parent, parent_path, name) = destination_parent(destination)?;
+    // One private staging directory for retries of the same import. A
+    // different source generation or storage mode starts a different copy.
+    let key = Sha256::digest(serde_json::to_vec(&(&name, &identity, mode))?);
+    let staging = parent_path.join(format!(".synck-copy-{}", hex::encode(key)));
+    ensure_private_directory(&staging)?;
+    let metadata = staging.join(".synck");
+    ensure_private_directory(&metadata)?;
+    let lock_path = metadata.join("lock");
+    match write_new(&lock_path, &[]) {
+        Ok(()) => {}
+        Err(LocalError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let lock = crate::repository::acquire_lock(&metadata, false)?;
+    let objects = metadata.join("objects");
+    ensure_private_directory(&objects)?;
+    ensure_private_directory(&metadata.join("tmp"))?;
+    let database = metadata.join("repository.sqlite3");
+    let storage = SqliteStorage::new(database.clone()).with_encrypted(capabilities.encrypted);
+    storage.init_schema().await.map_err(corrupt)?;
+    match storage
+        .history_identity(&identity.repo_id)
+        .map_err(corrupt)?
+    {
+        None => storage.create_history(&identity).map_err(corrupt)?,
+        Some(existing) if existing == identity => {}
+        Some(_) => return Err(corrupt("staging history belongs to another generation")),
+    }
+    let chunks = match mode {
+        StorageMode::Chunked => {
+            let path = metadata.join(OBJECT_STORE_FILE);
+            if !path
+                .try_exists()
+                .at("inspect staged content store", &path)?
+            {
+                let temporary = metadata.join("tmp").join(OBJECT_STORE_FILE);
+                // An interrupted initialization has no accepted content.
+                for suffix in ["", "-wal", "-shm", "-journal"] {
+                    let file = temporary.with_file_name(format!("{OBJECT_STORE_FILE}{suffix}"));
+                    match fs::remove_file(&file) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(invalid(error)),
+                    }
+                }
+                ChunkStore::create(&temporary, &identity.repo_id)?;
+                rename_noreplace(&temporary, &path).at("install staged content store", &path)?;
+                sync_directory(&metadata)?;
             }
-            StorageMode::WholeFile => None,
-        };
-        crate::remote::copy_history(&remote, &capabilities, &staging, storage.clone(), chunks)
-            .await?;
-        fs::remove_dir(metadata.join("tmp")).at("remove download staging", &metadata)?;
-        storage
-            .catch_up_state_index(&identity.repo_id)
-            .await
-            .map_err(corrupt)?;
-        write_new(
-            &metadata.join("config.json"),
-            &serde_json::to_vec(&Config {
-                format_version: FORMAT_VERSION,
-                storage_mode: mode,
-                repo_id: identity.repo_id.clone(),
-                author: None,
-                authority: Authority::Follower,
-                encrypted: capabilities.encrypted,
-                checkout: None,
-            })?,
-        )?;
-        let repository = PortableRepository::open(&staging)?;
-        let report = repository.verify().await?;
-        if !report.missing_objects.is_empty() || !report.missing_metadata.is_empty() {
-            return Err(corrupt("the copy lacks objects its history names"));
+            Some(ChunkStore::new(path, &identity.repo_id))
         }
-        drop(repository);
-        let connection = storage.open_writable().map_err(corrupt)?;
-        connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
-        drop(connection);
-        sync_file(&database)?;
-        sync_directory(&objects)?;
-        sync_directory(&metadata)?;
-        sync_directory(&staging)
+        StorageMode::WholeFile => None,
+    };
+    crate::remote::copy_history(&remote, &capabilities, &staging, storage.clone(), chunks).await?;
+    storage
+        .catch_up_state_index(&identity.repo_id)
+        .await
+        .map_err(corrupt)?;
+    let config = Config {
+        format_version: FORMAT_VERSION,
+        storage_mode: mode,
+        repo_id: identity.repo_id.clone(),
+        author: None,
+        authority: Authority::Follower,
+        encrypted: capabilities.encrypted,
+        checkout: None,
+    };
+    let repository = PortableRepository {
+        agent_lock_tokens: Vec::new(),
+        root: staging.clone(),
+        metadata: directory(&metadata)?,
+        config,
+        storage: storage.clone(),
+        _lock: lock.clone(),
+        origin_view: false,
+    };
+    let report = repository.verify().await?;
+    if !report.missing_objects.is_empty() || !report.missing_metadata.is_empty() {
+        return Err(corrupt("the copy lacks objects its history names"));
     }
-    .await;
-    if let Err(error) = result {
-        let _ = remove_tree_nofollow(&staging);
-        return Err(error);
+    let pending_config = metadata.join("tmp").join("config.json");
+    match fs::remove_file(&pending_config) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(invalid(error)),
     }
+    write_new(&pending_config, &serde_json::to_vec(&repository.config)?)?;
+    replace_file(&pending_config, &metadata.join("config.json"))
+        .at("publish copied configuration", &metadata)?;
+    // An interrupted object download can leave a private temporary file.
+    remove_tree_nofollow(&metadata.join("tmp"))?;
+    drop(repository);
+    let connection = storage.open_writable().map_err(corrupt)?;
+    connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    drop(connection);
+    sync_file(&database)?;
+    sync_directory(&objects)?;
+    sync_directory(&metadata)?;
+    sync_directory(&staging)?;
     publish(
         &parent,
         &parent_path,

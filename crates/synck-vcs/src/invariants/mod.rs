@@ -9,7 +9,7 @@
 //! only enforced on commits that can affect structure. Content-only commits
 //! should not pay a tree-walk tax.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use crate::errors::CoreError;
 use crate::storage::StorageTxn;
@@ -158,10 +158,14 @@ where
         }
     }
 
+    let mut acyclic = HashSet::new();
+    let mut seen = HashSet::new();
     for start_id in items.keys() {
-        let mut seen = BTreeSet::new();
         let mut current = Some(start_id.clone());
         while let Some(curr) = current {
+            if acyclic.contains(&curr) {
+                break;
+            }
             if !seen.insert(curr.clone()) {
                 return Err(CoreError::CycleDetected {
                     repo_id: ctx.repo_id.clone(),
@@ -175,6 +179,7 @@ where
 
             current = parent;
         }
+        acyclic.extend(seen.drain());
     }
 
     Ok(cache)
@@ -185,12 +190,14 @@ where
 ///
 /// `ancestor_items` is the exact final-view cache returned by
 /// `check_folder_acyclicity`, so this check performs no second storage walk.
-pub fn check_file_folder_live_parent_closure(
+pub fn check_file_folder_live_parent_closure<'a>(
     ctx: &InvariantContext<'_>,
     items: &HashMap<ItemId, ItemRow>,
     ancestor_items: &HashMap<ItemId, ItemRow>,
-    affected_item_ids: &BTreeSet<ItemId>,
+    affected_item_ids: impl IntoIterator<Item = &'a ItemId>,
 ) -> Result<(), CoreError> {
+    let mut live_chains = HashSet::new();
+    let mut path = Vec::new();
     for item_id in affected_item_ids {
         let Some(item) = items.get(item_id) else {
             continue;
@@ -203,6 +210,9 @@ pub fn check_file_folder_live_parent_closure(
 
         let mut parent_id = item.parent_folder_id.clone();
         while let Some(current_parent_id) = parent_id {
+            if live_chains.contains(&current_parent_id) {
+                break;
+            }
             let parent = items
                 .get(&current_parent_id)
                 .or_else(|| ancestor_items.get(&current_parent_id))
@@ -222,8 +232,10 @@ pub fn check_file_folder_live_parent_closure(
                     parent_item_id: current_parent_id,
                 });
             }
+            path.push(current_parent_id);
             parent_id = parent.parent_folder_id.clone();
         }
+        live_chains.extend(path.drain(..));
     }
     Ok(())
 }

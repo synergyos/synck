@@ -18,6 +18,8 @@ SQLite is the only container and protocol 2 the only transfer.
   `https://HOST/v2/repositories/REPO_ID`, with a read token in `SYNCK_TOKEN`.
   The copy is verified against the server's history before it is published; an
   encrypted repository is copied as stored, without keys.
+- Sync copies and pulls stage large commits on disk and resume interrupted
+  transfers. Full verification streams events and checks parents as it replays.
 - Outlook `.msg` import reads identity and thread from MAPI properties and decodes
   RTF bodies with each font's charset.
 

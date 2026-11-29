@@ -770,31 +770,45 @@ impl ChunkStore {
     }
 
     fn inventory_from(connection: &Connection) -> Result<BTreeMap<String, u64>> {
+        let mut inventory = BTreeMap::new();
+        Self::visit_inventory(connection, |digest, size| {
+            inventory.insert(hex::encode(digest), size);
+            Ok(())
+        })?;
+        Ok(inventory)
+    }
+
+    fn visit_inventory(
+        connection: &Connection,
+        mut visit: impl FnMut([u8; 32], u64) -> Result<()>,
+    ) -> Result<()> {
         let mut statement = connection
             .prepare("SELECT digest, size_bytes FROM blobs WHERE complete = 1 ORDER BY digest")?;
         let rows = statement.query_map([], |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
         })?;
-        let mut inventory = BTreeMap::new();
         for row in rows {
             let (digest, size) = row?;
-            let digest: [u8; 32] = digest.try_into().map_err(|_| {
+            let digest = digest.try_into().map_err(|_| {
                 LocalError::Integrity("object database contains an invalid digest".to_string())
             })?;
             let size = u64::try_from(size).map_err(|_| {
                 LocalError::Integrity("object database contains a negative size".to_string())
             })?;
-            inventory.insert(hex::encode(digest), size);
+            visit(digest, size)?;
         }
-        Ok(inventory)
+        Ok(())
     }
 
-    pub(crate) fn verify_all(&self) -> Result<BTreeMap<String, u64>> {
-        let connection = self.open_readonly()?;
-        self.verify_all_from(&connection)
+    pub(crate) fn verify_all(&self) -> Result<()> {
+        self.visit_verified(|_, _| Ok(()))
     }
 
-    fn verify_all_from(&self, connection: &Connection) -> Result<BTreeMap<String, u64>> {
+    pub(crate) fn visit_verified(
+        &self,
+        mut visit: impl FnMut(&ObjectId, u64) -> Result<()>,
+    ) -> Result<()> {
+        let connection = &self.open_readonly()?;
         self.validate_physical(connection)?;
         // Complete blobs verify their chunks below. Check the remaining chunks
         // here too, including those belonging only to interrupted writes.
@@ -824,18 +838,16 @@ impl ChunkStore {
             }
         }
         drop(chunks);
-        let inventory = Self::inventory_from(connection)?;
-        for (digest, size) in &inventory {
-            let blob_id = ObjectId::parse(format!("sha256:{digest}"))
-                .map_err(|error| LocalError::Integrity(error.to_string()))?;
+        Self::visit_inventory(connection, |digest, size| {
+            let blob_id = ObjectId::from_digest(digest);
             let mut writer =
                 synck_vcs::object::VerifyingWriter::new(blob_id.clone(), std::io::sink());
-            self.copy_blob_from(connection, &blob_id, *size, &mut writer)?;
+            self.copy_blob_from(connection, &blob_id, size, &mut writer)?;
             writer
                 .finish()
                 .map_err(|error| LocalError::Integrity(error.to_string()))?;
-        }
-        Ok(inventory)
+            visit(&blob_id, size)
+        })
     }
 
     // The destination repository verifier checks the payloads before publication.

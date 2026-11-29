@@ -8,38 +8,29 @@
 //! retry after a lost receipt finds the accepted commit. The token lives in
 //! `.synck/remote-token`; it never appears in a URL.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
 use synck_sync::{
-    Capabilities, CommitMetadata, Cursor, HistoryPage, HistoryRequest, HistoryVerifier, Lease,
-    LeasePaths, LeaseRenewal, LeaseRequest, LeaseToken, Leases, MAX_PACK_OBJECTS, MAX_PAGE_BYTES,
-    MAX_PAGE_RECORDS, ObjectRequest, PACK_BYTES, PACK_HEADER_BYTES, PageAck, ProposalPage,
-    ProposalRecord, ProposalVerifier, Receipt, Refusal, Released, RepositoryIdentity,
-    SubmitRequest, SubmitResult, Wire,
+    Capabilities, CommitMetadata, Cursor, HistoryFragment, HistoryPage, HistoryPosition,
+    HistoryRequest, HistoryVerifier, Lease, LeasePaths, LeaseRenewal, LeaseRequest, LeaseToken,
+    Leases, MAX_PACK_OBJECTS, MAX_PAGE_BYTES, MAX_PAGE_RECORDS, ObjectRequest, PACK_BYTES,
+    PACK_HEADER_BYTES, PageAck, PendingCommit, ProposalPage, ProposalRecord, ProposalVerifier,
+    PublishedHeader, Receipt, Refusal, Released, RepositoryIdentity, SubmitRequest, SubmitResult,
+    Wire,
 };
-use synck_vcs::config::CoreConfig;
-use synck_vcs::metadata::Metadata;
-use synck_vcs::repo::Repo;
-use synck_vcs::storage::{SealedCommitInsert, Storage, StorageBackend as _};
-use synck_vcs::types::{
-    CommitEventRow, CommitId, CommitPk, CommitRow, EventInsertRow, ItemId, ItemRow, ObjectId,
-    RefEventInsertRow, RepoId, Sha256Digest,
-};
-use synck_vcs::verify::{SemanticVerifier, VerifyCommit};
-use synck_vcs_sqlite::SqliteStorage;
+use synck_vcs::storage::StorageBackend as _;
+use synck_vcs::types::{CommitEventRow, CommitId, CommitRow, ItemId, ObjectId, RepoId};
+use synck_vcs_sqlite::{SqliteStorage, open_connection, validate_database_family};
 use ureq::http::{Response, StatusCode, Uri};
 use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::chunk_store::{ChunkStore, OBJECT_STORE_FILE, StorageMode};
-use crate::commands::{
-    Held, PushOutcome, apply, empty_history, install_remote_noop, proposal_from_rows, read_held,
-    stored_proposal, write_held,
-};
+use crate::commands::{Held, PushOutcome, empty_history, read_held, stored_proposal, write_held};
 use crate::error::{IoContext, LocalError, Result};
-use crate::portable::VerifyOwned;
 use crate::repository::{Config, Repository};
 use crate::{AgentLease, AgentLock};
 
@@ -377,7 +368,6 @@ impl Remote {
 struct Store<'a> {
     root: &'a Path,
     storage: SqliteStorage,
-    core: &'a Repo,
     repo_id: &'a RepoId,
     chunks: Option<ChunkStore>,
 }
@@ -509,239 +499,106 @@ impl Store<'_> {
         result
     }
 
-    /// The metadata objects `ids`, downloading those this history lacks and
-    /// storing them through Core's metadata storage in one transaction.
-    fn metadata_objects(
-        &self,
-        remote: &Remote,
-        ids: BTreeSet<ObjectId>,
-    ) -> Result<BTreeMap<ObjectId, Metadata>> {
-        let missing: BTreeSet<ObjectId> = self
+    // Objects become durable before any history can reference them. Flush
+    // metadata as bytes accumulate: IDs in a small history page can name a
+    // much larger pack of objects.
+    fn take_content(&self, remote: &Remote, events: &[CommitEventRow]) -> Result<bool> {
+        let mut metadata = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        for row in events {
+            let found = synck_items::references::commit_event_references(row).map_err(integrity)?;
+            missing.extend(found.objects);
+            metadata.extend(found.metadata);
+        }
+        let has_content = !missing.is_empty();
+        let mut downloads = Vec::new();
+        for id in missing {
+            if !self.has_object(&id)? {
+                downloads.push(id);
+            }
+        }
+        self.download(remote, &downloads)?;
+        let missing = self
             .storage
-            .missing_metadata(self.repo_id, ids.iter().cloned())
-            .map_err(integrity)?
-            .into_iter()
-            .collect();
-        let mut found = BTreeMap::new();
+            .missing_metadata(self.repo_id, metadata)
+            .map_err(integrity)?;
         let mut downloaded = Vec::new();
-        let mut keep = |id: &ObjectId, bytes: Vec<u8>| -> Result<()> {
-            found.insert(
-                id.clone(),
-                Metadata::verify(id, bytes.clone()).map_err(integrity)?,
-            );
-            downloaded.push((id.clone(), bytes));
+        let mut size = 0;
+        remote.get_objects(&missing, |id, bytes| {
+            let mut buffer = Vec::new();
+            bytes
+                .take(MAX_REPLY_BYTES)
+                .read_to_end(&mut buffer)
+                .map_err(|error| LocalError::Unreachable(error.to_string()))?;
+            if size + buffer.len() > MAX_PAGE_BYTES {
+                self.storage
+                    .put_metadata_objects(self.repo_id, &downloaded)
+                    .map_err(integrity)?;
+                downloaded.clear();
+                size = 0;
+            }
+            size += buffer.len();
+            downloaded.push((id.clone(), buffer));
             Ok(())
-        };
-        if !missing.is_empty() {
-            let missing: Vec<ObjectId> = missing.iter().cloned().collect();
-            remote.get_objects(&missing, |id, bytes| {
-                let mut buffer = Vec::new();
-                bytes
-                    .take(MAX_REPLY_BYTES)
-                    .read_to_end(&mut buffer)
-                    .map_err(|error| LocalError::Unreachable(error.to_string()))?;
-                keep(id, buffer)
-            })?;
-        }
-        for id in ids.into_iter().filter(|id| !missing.contains(id)) {
-            let metadata = self
-                .storage
-                .get_metadata(self.repo_id, &id)
-                .map_err(integrity)?
-                .ok_or_else(|| integrity(format!("metadata object {id} disappeared")))?;
-            found.insert(id, metadata);
-        }
+        })?;
         if !downloaded.is_empty() {
             self.storage
                 .put_metadata_objects(self.repo_id, &downloaded)
                 .map_err(integrity)?;
         }
-        Ok(found)
+        Ok(has_content)
     }
 
-    /// Download the content objects `events` name that this store lacks,
-    /// durably, and return each event's metadata object ID. Rows on the wire
-    /// carry metadata by ID only.
-    fn take_content(
+    /// Install one staged commit. For an editable clone, the local tail can
+    /// include held commits and so has its own publication sequence and time.
+    async fn install(
         &self,
         remote: &Remote,
-        events: &[CommitEventRow],
-    ) -> Result<Vec<Option<ObjectId>>> {
-        let mut references = Vec::with_capacity(events.len());
-        let mut missing = BTreeSet::new();
-        for row in events {
-            let found = synck_items::references::commit_event_references(row).map_err(integrity)?;
-            for id in found.objects {
-                if !self.has_object(&id)? {
-                    missing.insert(id);
-                }
+        stage: &RemoteHistory,
+        commit: &CommitRow,
+        editable: bool,
+    ) -> Result<std::result::Result<i64, Vec<ItemId>>> {
+        if let Some(existing) = self
+            .storage
+            .get_commit_readonly(self.repo_id, &commit.commit_id)
+            .await?
+        {
+            if (!editable || commit.event_count == 0)
+                && (existing.repo_seq != commit.repo_seq
+                    || existing.event_count != commit.event_count
+                    || existing.created_at != commit.created_at)
+            {
+                return Err(integrity("commit has a different local publication"));
             }
-            references.push(found.metadata);
+            return Ok(Ok(existing
+                .repo_seq
+                .ok_or_else(|| integrity("unsequenced local commit"))?));
         }
-        if !missing.is_empty() {
-            self.download(remote, &missing.into_iter().collect::<Vec<_>>())?;
+        let mut has_content = false;
+        stage.visit(|events| {
+            has_content |= self.take_content(remote, &events)?;
+            Ok(())
+        })?;
+        if has_content {
             match &self.chunks {
                 Some(chunks) => chunks.sync_wal()?,
                 None => crate::repository::sync_directory(&self.metadata().join("objects"))?,
             }
         }
-        Ok(references)
+
+        let operation_id = editable.then(|| commit.commit_id.to_string());
+        let mut after = -1;
+        crate::history_install::install(&self.storage, commit, operation_id, || {
+            let Some((index, page)) = stage.page_after(after)? else {
+                return Ok(None);
+            };
+            after = index;
+            Ok(Some(page.events))
+        })
+        .await
     }
 
-    /// Install one verified server commit unless it is here already.
-    async fn install(
-        &self,
-        remote: &Remote,
-        commit: &CommitRow,
-        mut events: Vec<CommitEventRow>,
-    ) -> Result<std::result::Result<(), Vec<ItemId>>> {
-        if let Some(existing) = self
-            .core
-            .get_commit(self.repo_id.clone(), commit.commit_id.clone())
-            .await?
-        {
-            if events.is_empty()
-                && (existing.repo_seq != commit.repo_seq
-                    || existing.event_count != 0
-                    || existing.created_at != commit.created_at)
-            {
-                return Err(integrity(
-                    "imported no-op has a different local publication",
-                ));
-            }
-            return Ok(Ok(()));
-        }
-        if events.is_empty() {
-            let position = commit
-                .repo_seq
-                .ok_or_else(|| integrity("unsequenced no-op"))?;
-            let head = crate::repository::head_repo_seq(&self.storage, self.repo_id)?;
-            if head >= position {
-                // A held suffix occupies the publication position. Withdraw it
-                // through the ordinary conflict path before retrying the no-op.
-                return Ok(Err(Vec::new()));
-            }
-            install_remote_noop(&self.storage, self.repo_id, commit).await?;
-            return Ok(Ok(()));
-        }
-        let references = self.take_content(remote, &events)?;
-        let metadata =
-            self.metadata_objects(remote, references.iter().flatten().cloned().collect())?;
-        for (row, id) in events.iter_mut().zip(&references) {
-            let metadata = id.as_ref().map(|id| metadata[id].clone());
-            match row {
-                CommitEventRow::Item(row) => row.metadata = metadata,
-                CommitEventRow::Ref(row) => row.metadata = metadata,
-            }
-        }
-        let (proposal, ref_events) = proposal_from_rows(commit, events)?;
-        apply(self.core, self.repo_id, commit, proposal, ref_events).await
-    }
-
-    /// Install one verified server commit as the server published it, at its
-    /// position with its acceptance time, after `replay` has checked it as
-    /// repository verification does. Its objects are stored as they arrive,
-    /// in either form: this needs no key.
-    async fn copy_commit(
-        &self,
-        remote: &Remote,
-        commit: CommitRow,
-        events: Vec<CommitEventRow>,
-        replay: &mut SemanticVerifier,
-    ) -> Result<()> {
-        let references = self.take_content(remote, &events)?;
-        let missing = self
-            .storage
-            .missing_metadata(self.repo_id, references.into_iter().flatten())
-            .map_err(integrity)?;
-        if !missing.is_empty() {
-            let mut downloaded = Vec::with_capacity(missing.len());
-            remote.get_objects(&missing, |id, bytes| {
-                let mut buffer = Vec::new();
-                bytes
-                    .take(MAX_REPLY_BYTES)
-                    .read_to_end(&mut buffer)
-                    .map_err(|error| LocalError::Unreachable(error.to_string()))?;
-                downloaded.push((id.clone(), buffer));
-                Ok(())
-            })?;
-            self.storage
-                .put_metadata_objects(self.repo_id, &downloaded)
-                .map_err(integrity)?;
-        }
-        let events: Vec<VerifyOwned> = events.into_iter().map(VerifyOwned::from).collect();
-        let findings = replay.verify_commit_events(
-            &VerifyCommit {
-                commit_id: Some(commit.commit_id.clone()),
-                repo_seq: commit.repo_seq,
-                committer_id: commit.committer_id.clone(),
-                occurred_at: commit.occurred_at,
-                created_at: commit.created_at,
-                author_id: commit.author_id.clone(),
-                message: commit.message.clone(),
-                event_count: Some(commit.event_count),
-            },
-            events.iter().map(VerifyOwned::borrowed),
-        );
-        if let Some(finding) = findings.into_iter().next() {
-            return Err(integrity(finding));
-        }
-        let commit_pk = CommitPk::new();
-        let mut parents = replay.event_parents().iter().cloned();
-        let (mut item_rows, mut ref_rows) = (Vec::new(), Vec::new());
-        for event in events {
-            match event {
-                VerifyOwned::Item(event) => item_rows.push(EventInsertRow {
-                    repo_id: self.repo_id.clone(),
-                    commit_pk: commit_pk.clone(),
-                    commit_event_idx: event.commit_event_idx,
-                    item_id: event.item_id,
-                    item_seq: event.item_seq,
-                    event_type: event.event_type,
-                    payload: event.payload,
-                    metadata: None,
-                    parent_folder_id: parents
-                        .next()
-                        .expect("replay gives each item event a parent"),
-                }),
-                VerifyOwned::Ref(event) => ref_rows.push(RefEventInsertRow {
-                    repo_id: self.repo_id.clone(),
-                    commit_pk: commit_pk.clone(),
-                    commit_event_idx: event.commit_event_idx,
-                    owner_item_id: event.owner_item_id,
-                    ref_seq: event.ref_seq,
-                    event_type: event.event_type,
-                    payload: event.payload,
-                    metadata: None,
-                }),
-            }
-        }
-        self.storage
-            .install_sealed_history_commit(
-                self.repo_id,
-                &SealedCommitInsert {
-                    commit_pk,
-                    repo_seq: commit.repo_seq,
-                    operation_id: None,
-                    author_id: commit.author_id,
-                    committer_id: commit.committer_id,
-                    message: commit.message,
-                    occurred_at: commit.occurred_at,
-                    created_at: commit.created_at,
-                    commit_id: commit.commit_id,
-                    event_count: commit.event_count,
-                },
-                &item_rows,
-                &ref_rows,
-            )
-            .await
-            .map_err(integrity)?;
-        Ok(())
-    }
-
-    /// Take in the server's commits after `held.remote`, in order and with
-    /// their IDs, advancing `held` past each one installed. Returns the items
-    /// of the first commit this history cannot take.
+    /// Take in the server's commits after the installed cursor.
     async fn fetch(
         &self,
         remote: &Remote,
@@ -751,136 +608,211 @@ impl Store<'_> {
             .remote
             .clone()
             .ok_or_else(|| integrity("held.json has no server cursor"))?;
-        let repository = start.repository.clone();
-        // Idle connections keep each database's WAL index from being rebuilt
-        // from the whole WAL at every open. Downloads leave their frames in
-        // the object store's WAL until `install` checkpoints.
+        // Keep the WAL indexes warm across the page reads and transactions.
         let _history = self.storage.open_readonly().map_err(integrity)?;
         let _objects = self
             .chunks
             .as_ref()
             .map(ChunkStore::open_readonly)
             .transpose()?;
-        let mut history = RemoteHistory::new(start)?;
-        while let Some((commit, checkpoint, events)) = history.next(remote)? {
-            if let Err(items) = self.install(remote, &commit, events).await? {
-                return Ok(Err(items));
+        let mut history = RemoteHistory::new(self.metadata(), start)?;
+        while let Some(header) = history.next(remote)? {
+            let local_position = match self.install(remote, &history, &header.commit, true).await? {
+                Ok(position) => position,
+                Err(items) => return Ok(Err(items)),
+            };
+            if held.pushed_seq.checked_add(1) == Some(local_position) {
+                held.pushed_seq = local_position;
             }
-            let repo_seq = commit
-                .repo_seq
-                .ok_or_else(|| integrity("unsequenced commit"))?;
-            held.origin_seq = repo_seq;
-            held.remote = Some(Cursor {
-                repository: repository.clone(),
-                repo_seq: repo_seq as u64,
-                checkpoint,
-            });
+            let cursor = history.cursor(header);
+            held.origin_seq = cursor.repo_seq as i64;
+            held.remote = Some(cursor.clone());
+            write_held(&self.metadata(), held)?;
+            history.installed(cursor)?;
         }
+        history.finish()?;
         Ok(Ok(()))
     }
 
-    /// Copy the server's whole published history into this empty store, as
-    /// the server published it, and the item heads its replay gives. Returns
-    /// the server cursor the copy ends at.
-    async fn copy(&self, remote: &Remote, genesis: Cursor, encrypted: bool) -> Result<Cursor> {
+    async fn copy(&self, remote: &Remote, start: Cursor) -> Result<Cursor> {
         let _history = self.storage.open_readonly().map_err(integrity)?;
         let _objects = self
             .chunks
             .as_ref()
             .map(ChunkStore::open_readonly)
             .transpose()?;
-        let mut history = RemoteHistory::new(genesis)?;
-        let mut replay = SemanticVerifier::new(encrypted);
-        while let Some((commit, _, events)) = history.next(remote)? {
-            self.copy_commit(remote, commit, events, &mut replay)
-                .await?;
+        let mut history = RemoteHistory::new(self.metadata(), start)?;
+        while let Some(header) = history.next(remote)? {
+            self.install(remote, &history, &header.commit, false)
+                .await?
+                .map_err(|_| integrity("the server's history does not replay"))?;
+            let cursor = history.cursor(header);
+            history.installed(cursor)?;
         }
-        let mut txn = self.storage.begin_txn().await.map_err(integrity)?;
-        for head in replay.replayed_heads() {
-            txn.put_item(&ItemRow {
-                repo_id: self.repo_id.clone(),
-                item_id: head.item_id,
-                item_type: head.item_type,
-                parent_folder_id: head.parent_folder_id,
-                name: head.name,
-                name_key: head.name_key,
-                record_key: head.record_key,
-                link_folder_id: head.link_folder_id,
-                head_seq: head.head_seq,
-                ref_head_seq: head.ref_head_seq,
-                lifecycle_state: head.lifecycle_state,
-                created_at: head.created_at,
-                created_by: head.created_by,
-                federation_stream_id: head.federation_stream_id,
-            })
-            .await
-            .map_err(integrity)?;
-        }
-        txn.commit().await.map_err(integrity)?;
-        Ok(history.position().clone())
+        let cursor = history.installed.clone();
+        history.finish()?;
+        Ok(cursor)
     }
 }
 
-/// A commit as history pages carry it: its row, its checkpoint and its events.
-type PublishedCommit = (CommitRow, Sha256Digest, Vec<CommitEventRow>);
-
-/// The server's published commits after a cursor, from pages `HistoryVerifier`
-/// accepts, each handed out whole and in order.
+/// A bounded wire page in memory and a private, restartable spool on disk.
+/// Each spool row holds a single commit fragment so the installed cursor can
+/// advance even when the wire page also starts the next commit.
 struct RemoteHistory {
     verifier: HistoryVerifier,
-    complete: VecDeque<PublishedCommit>,
-    partial: Option<PublishedCommit>,
+    fragments: VecDeque<HistoryFragment>,
+    installed: Cursor,
+    staged: Option<PublishedHeader>,
+    position: usize,
     more: bool,
+    db: Connection,
+    path: PathBuf,
 }
 
 impl RemoteHistory {
-    fn new(after: Cursor) -> Result<Self> {
-        Ok(Self {
-            verifier: HistoryVerifier::new(after).map_err(integrity)?,
-            complete: VecDeque::new(),
-            partial: None,
+    fn new(metadata: PathBuf, installed: Cursor) -> Result<Self> {
+        let path = metadata.join("remote-history.sqlite3");
+        validate_database_family(&path, true).map_err(integrity)?;
+        let db = open_connection(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS fragments (start INTEGER PRIMARY KEY, page BLOB NOT NULL) STRICT",
+        )?;
+        let mut history = Self {
+            verifier: HistoryVerifier::new(installed.clone()).map_err(integrity)?,
+            fragments: VecDeque::new(),
+            installed,
+            staged: None,
+            position: 0,
             more: true,
-        })
+            db,
+            path,
+        };
+        let mut after = -1;
+        while let Some((index, mut page)) = history.read_page(after)? {
+            if after == -1 && page.after.completed != history.installed {
+                // The history transaction finished before the spool was cleared.
+                history.db.execute("DELETE FROM fragments", [])?;
+                break;
+            }
+            if history.staged.is_some()
+                || page.fragments.len() != 1
+                || index != history.position as i64
+            {
+                return Err(integrity("invalid staged history fragment"));
+            }
+            let completed = history.verifier.push(&page).map_err(integrity)?;
+            let fragment = page.fragments.pop().expect("one fragment");
+            history.position += fragment.events.len();
+            if completed.is_some() {
+                history.staged = Some(fragment.header);
+            }
+            after = index;
+        }
+        Ok(history)
     }
 
-    fn next(&mut self, remote: &Remote) -> Result<Option<PublishedCommit>> {
-        while self.complete.is_empty() && self.more {
-            let page = remote.history(&HistoryRequest {
-                after: self.verifier.position().clone(),
-                limit: MAX_PAGE_RECORDS,
-            })?;
-            self.verifier.push(&page).map_err(integrity)?;
-            self.more = page.has_more;
-            for fragment in page.fragments {
-                let (commit, _, events) = self.partial.get_or_insert_with(|| {
-                    (
-                        fragment.header.commit.clone(),
-                        fragment.header.checkpoint.clone(),
-                        Vec::new(),
-                    )
-                });
-                events.extend(fragment.events);
-                if events.len() < commit.event_count as usize {
-                    continue;
+    fn read_page(&self, after: i64) -> Result<Option<(i64, HistoryPage)>> {
+        let row = self
+            .db
+            .prepare_cached(
+                "SELECT start, page FROM fragments WHERE start > ?1 ORDER BY start LIMIT 1",
+            )?
+            .query_row([after], |row| Ok((row.get(0)?, row.get::<_, Vec<u8>>(1)?)))
+            .optional()?;
+        row.map(|(idx, bytes)| Ok((idx, synck_sync::decode(&bytes).map_err(integrity)?)))
+            .transpose()
+    }
+
+    fn page_after(&self, after: i64) -> Result<Option<(i64, HistoryFragment)>> {
+        self.read_page(after)?
+            .map(|(idx, mut page)| {
+                let fragment = page
+                    .fragments
+                    .pop()
+                    .ok_or_else(|| integrity("empty staged page"))?;
+                Ok((idx, fragment))
+            })
+            .transpose()
+    }
+
+    fn visit(&self, mut visit: impl FnMut(Vec<CommitEventRow>) -> Result<()>) -> Result<()> {
+        let mut after = -1;
+        while let Some((index, fragment)) = self.page_after(after)? {
+            visit(fragment.events)?;
+            after = index;
+        }
+        Ok(())
+    }
+
+    fn next(&mut self, remote: &Remote) -> Result<Option<PublishedHeader>> {
+        if self.staged.is_some() {
+            return Ok(self.staged.clone());
+        }
+        loop {
+            if let Some(fragment) = self.fragments.pop_front() {
+                let header = fragment.header.clone();
+                let end = self.position + fragment.events.len();
+                let complete = end == header.commit.event_count as usize;
+                let page = HistoryPage {
+                    after: HistoryPosition {
+                        completed: self.installed.clone(),
+                        pending: (self.position != 0).then(|| PendingCommit {
+                            commit_id: header.commit.commit_id.clone(),
+                            next_event_index: self.position as u64,
+                        }),
+                    },
+                    fragments: vec![fragment],
+                    has_more: !complete,
+                };
+                let bytes = synck_sync::encode(&page).map_err(integrity)?;
+                self.db.execute(
+                    "INSERT INTO fragments(start, page) VALUES (?1, ?2)",
+                    rusqlite::params![self.position as i64, bytes],
+                )?;
+                self.position = end;
+                if complete {
+                    self.staged = Some(header.clone());
+                    return Ok(Some(header));
                 }
-                let commit = self.partial.take().expect("a commit in progress");
-                self.complete.push_back(commit);
+            } else if self.more {
+                let page = remote.history(&HistoryRequest {
+                    after: self.verifier.position().clone(),
+                    limit: MAX_PAGE_RECORDS,
+                })?;
+                self.verifier.push(&page).map_err(integrity)?;
+                self.more = page.has_more;
+                self.fragments = page.fragments.into();
+            } else {
+                return Ok(None);
             }
         }
-        Ok(self.complete.pop_front())
     }
 
-    /// The last complete commit's cursor.
-    fn position(&self) -> &Cursor {
-        &self.verifier.position().completed
+    fn cursor(&self, header: PublishedHeader) -> Cursor {
+        Cursor {
+            repository: self.installed.repository.clone(),
+            repo_seq: header.commit.repo_seq.expect("verified publication") as u64,
+            checkpoint: header.checkpoint,
+        }
     }
-}
 
-fn core(storage: SqliteStorage) -> Repo {
-    Repo::new(
-        Storage::new(std::sync::Arc::new(storage)),
-        CoreConfig::default(),
-    )
+    fn installed(&mut self, cursor: Cursor) -> Result<()> {
+        self.db.execute("DELETE FROM fragments", [])?;
+        self.installed = cursor;
+        self.staged = None;
+        self.position = 0;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        drop(self.db);
+        std::fs::remove_file(&self.path).at("remove history staging", &self.path)
+    }
 }
 
 fn write_token(metadata: &Path, token: &str) -> Result<()> {
@@ -905,8 +837,8 @@ pub(crate) fn connect(url: &str, token: &str) -> Result<(String, Remote, Capabil
     Ok((url, remote, capabilities))
 }
 
-/// Copy the server's whole published history into the new, empty repository
-/// at `root`, whose history already has the server's generation: every commit
+/// Copy the server's whole published history into the staged repository at
+/// `root`, whose history already has the server's generation: every commit
 /// at its position with its acceptance time, every object it names as stored,
 /// and the item heads its replay gives. Nothing here needs a key.
 pub(crate) async fn copy_history(
@@ -917,22 +849,14 @@ pub(crate) async fn copy_history(
     chunks: Option<ChunkStore>,
 ) -> Result<()> {
     let identity = &capabilities.latest.repository;
-    let history = Repo::new(
-        Storage::new(std::sync::Arc::new(storage.clone())),
-        CoreConfig {
-            encrypted: capabilities.encrypted,
-            follows_domains: false,
-        },
-    );
     let store = Store {
         root,
         storage: storage.clone(),
-        core: &history,
         repo_id: &identity.repo_id,
         chunks,
     };
-    let genesis = Cursor::genesis(identity.clone(), capabilities.encrypted).map_err(integrity)?;
-    let head = store.copy(remote, genesis, capabilities.encrypted).await?;
+    let start = storage.history_head(identity).map_err(integrity)?;
+    let head = store.copy(remote, start).await?;
     // The same generation, positions, acceptance times and commits give the
     // same chain, so the copy ends at the server's own checkpoint.
     if storage.history_head(identity).map_err(integrity)? != head {
@@ -1010,7 +934,6 @@ async fn make_clone(
     }
     write_token(metadata, token)?;
     let storage = empty_history(metadata.join("repository.sqlite3"), &repo_id).await?;
-    let history = core(storage.clone());
     let chunks = (storage_mode == StorageMode::Chunked).then(|| {
         ChunkStore::create(&metadata.join(OBJECT_STORE_FILE), &repo_id)
             .map(|()| ChunkStore::new(metadata.join(OBJECT_STORE_FILE), &repo_id))
@@ -1018,7 +941,6 @@ async fn make_clone(
     let store = Store {
         root: destination,
         storage: storage.clone(),
-        core: &history,
         repo_id: &repo_id,
         chunks: chunks.transpose()?,
     };
@@ -1128,7 +1050,6 @@ impl Repository {
         Store {
             root: self.root_path(),
             storage: self.origin_storage(),
-            core: self.core(),
             repo_id: self.repository_id(),
             chunks: (self.storage_mode == StorageMode::Chunked).then(|| {
                 ChunkStore::new(
@@ -1157,21 +1078,13 @@ impl Repository {
     ) -> Result<std::result::Result<(), Vec<ItemId>>> {
         let remote = self.remote_client()?;
         let mut held = read_held(self.metadata_path())?;
-        let before = held.clone();
         let head = self.head_repo_seq()?;
-        let fetched = self.store().fetch(&remote, &mut held).await?;
+        let fetched = self.store().fetch(&remote, &mut held).await;
         if self.head_repo_seq()? != head {
-            if before.pushed_seq == head {
-                // Nothing was held, so everything here is on the server.
-                held.pushed_seq = self.head_repo_seq()?;
-            }
             self.leave_head();
             self.recover_current().await?;
         }
-        if held != before {
-            write_held(self.metadata_path(), &held)?;
-        }
-        Ok(fetched)
+        fetched
     }
 
     /// Send the held commits to the server, oldest first, after taking in
