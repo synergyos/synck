@@ -1049,3 +1049,65 @@ async fn clone_removes_only_an_abandoned_staging_directory() {
     );
     assert!(!staging.exists());
 }
+
+#[tokio::test]
+async fn push_carries_the_subtree_guard_of_a_held_folder_recovery() {
+    use axum::body::{Body, to_bytes};
+    use axum::middleware::{Next, from_fn};
+    use synck_sync::{ProposalPage, ProposalRecord};
+
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fixture = push_fixture(|router| {
+        let records = records.clone();
+        router.layer(from_fn(
+            move |request: axum::extract::Request, next: Next| {
+                let records = records.clone();
+                async move {
+                    if request.uri().path().contains("/uploads/") {
+                        let (parts, body) = request.into_parts();
+                        let bytes = to_bytes(body, synck_sync::MAX_PAGE_BYTES).await.unwrap();
+                        let page: ProposalPage = synck_sync::decode(&bytes).unwrap();
+                        records.lock().unwrap().extend(page.records);
+                        return next
+                            .run(axum::extract::Request::from_parts(parts, Body::from(bytes)))
+                            .await;
+                    }
+                    next.run(request).await
+                }
+            },
+        ))
+    })
+    .await;
+    std::fs::create_dir(fixture.origin.join("folder")).unwrap();
+    std::fs::write(fixture.origin.join("folder/child"), "child").unwrap();
+    ok(
+        &fixture.origin,
+        "",
+        &["commit", "-m", "Add folder and child"],
+    );
+    std::fs::remove_dir_all(fixture.origin.join("folder")).unwrap();
+    ok(&fixture.origin, "", &["commit", "-m", "Trash the folder"]);
+    let clone = fixture.clone("laptop", true);
+    ok(
+        &clone,
+        &fixture.writer,
+        &["recover", "folder", "-m", "Recover the folder"],
+    );
+    let folder: String = rusqlite::Connection::open(clone.join(".synck/repository.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT item_id FROM vcs_items WHERE name = 'folder'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    ok(&clone, &fixture.writer, &["push"]);
+
+    let records = records.lock().unwrap();
+    assert!(
+        records.iter().any(|record| matches!(record,
+            ProposalRecord::SubtreeGuardStart { root_item_id, .. }
+                if root_item_id.as_str() == folder)),
+        "{records:?}"
+    );
+}

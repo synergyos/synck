@@ -47,7 +47,8 @@ SQLite is the only container and protocol 2 the only transfer.
   commit deleted, instead of item IDs.
 - Push uses the generation installed by pull and verifies recovered receipts
   against the exact submission.
-- Push carries the original subtree guards for held folder changes.
+- Push carries the original subtree guards for held folder changes,
+  folder recoveries included.
 - Outlook `.msg` import reads identity and thread from MAPI properties and
   decodes
   RTF bodies with each font's charset.
