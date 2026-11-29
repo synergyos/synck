@@ -281,7 +281,12 @@ fn plan_pull(
             && !targets.contains(parent)
             && working_ids.get(parent) != head.get(parent).map(|node| &node.item_id)
         {
-            conflicts.insert(state.path.clone());
+            // Name the folder deleted here: recreating it is the fix.
+            conflicts.insert(if working.contains_key(parent) {
+                state.path.clone()
+            } else {
+                parent.to_string()
+            });
         }
     }
     items.sort_by(|left, right| left.item_id.cmp(&right.item_id));

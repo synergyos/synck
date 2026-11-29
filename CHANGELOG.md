@@ -34,6 +34,9 @@ SQLite is the only container and protocol 2 the only transfer.
   installing history. On-demand clones validate content as they fetch it.
 - Clone and pull replay commits that move children out of a folder and trash it
   together.
+- Pull withdraws a held folder deletion when an incoming file goes into that
+  folder, instead of failing with `parent not live` on every retry. Its
+  conflict names the folder deleted here; recreating it lets the file in.
 - Pull withdraws a held folder move when replaying the server's move would
   create a cycle.
 - An interrupted clone can restart during initial setup, before it has
