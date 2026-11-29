@@ -195,9 +195,9 @@ services and the user interface belong to the application that embeds it.
 
 ## Status and compatibility
 
-Synck 0.4.0 uses repository format 7, as 0.2.0 and 0.3.0 do; development builds
-after it use format 8. Before 1.0, each release
-reads only its own format and refuses other formats without modifying them.
+Synck 0.5.0 uses repository format 8; 0.2.0 to 0.4.0 use format 7. Before 1.0,
+each release reads only its own format and refuses other formats without
+modifying them.
 There are no compatibility readers or automatic migrations. The Rust API can
 also change; repositories made by untagged development builds are disposable.
 
