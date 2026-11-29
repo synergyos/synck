@@ -9,7 +9,9 @@ mod storage;
 
 pub use connection::{keep_wal_on_close, open_connection};
 pub use state::SqliteStateStore;
-pub use storage::{SqliteStorage, format_timestamp, parse_timestamp, validate_database_family};
+pub use storage::{
+    SqliteStorage, SqliteTxn, format_timestamp, parse_timestamp, validate_database_family,
+};
 
 #[test]
 fn bundled_sqlite_includes_wal_reset_fix() {

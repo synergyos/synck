@@ -13,6 +13,7 @@ mod comparison;
 mod email_import;
 mod error;
 mod event_profile;
+mod history_install;
 mod inspection;
 mod integrity;
 mod local_database;

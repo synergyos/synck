@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    CommitId, EventProposal, EventsDigest, ItemId, RefEventProposal, SequencingMode,
+    CommitId, CommitRow, EventProposal, EventsDigest, ItemId, RefEventProposal, SequencingMode,
     canonical_commit_bytes_for_hash, compute_commit_id, decode_event_proposal,
     decode_ref_event_proposal,
 };
@@ -23,6 +23,21 @@ pub struct VerifyCommit {
     pub created_at: crate::types::Timestamp,
     pub message: Option<String>,
     pub event_count: Option<i32>,
+}
+
+impl From<&CommitRow> for VerifyCommit {
+    fn from(commit: &CommitRow) -> Self {
+        Self {
+            commit_id: Some(commit.commit_id.clone()),
+            repo_seq: commit.repo_seq,
+            author_id: commit.author_id.clone(),
+            committer_id: commit.committer_id.clone(),
+            occurred_at: commit.occurred_at,
+            created_at: commit.created_at,
+            message: commit.message.clone(),
+            event_count: Some(commit.event_count),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -340,6 +355,10 @@ impl CommitEnvelopeValidator {
             ));
         }
         Some(proposal)
+    }
+
+    pub fn finding(&self) -> Option<&str> {
+        self.findings.first().map(String::as_str)
     }
 
     pub fn finish(mut self) -> Vec<String> {

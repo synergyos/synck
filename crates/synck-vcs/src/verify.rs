@@ -1,8 +1,9 @@
 //! Backend-independent semantic verification of VCS history and materialized items.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::content::EventContent;
 use crate::envelope::{CommitEnvelopeValidator, EnvelopeItemState, EnvelopeRefState};
@@ -10,8 +11,8 @@ pub use crate::envelope::{VerifyCommit, VerifyEvent, VerifyRefEvent};
 use crate::naming::namespace_key;
 use crate::transition::{ItemState, apply_event as apply_item_event, check_source_revision};
 use crate::types::{
-    EventProposal, ItemId, LifecycleState, Timestamp, canonical_json_bytes,
-    compute_sha256_digest_bytes, sha256_prefixed_hex_from_digest_bytes,
+    EventProposal, ItemId, ItemRow, LifecycleState, Timestamp, canonical_json_bytes,
+    sha256_prefixed_hex_from_digest_bytes,
 };
 
 #[derive(Debug)]
@@ -46,8 +47,6 @@ pub struct SemanticVerifier {
     last_ref_seq: HashMap<ItemId, i64>,
     tombstoned: HashSet<ItemId>,
     replayed_items: HashMap<ItemId, ReplayedItem>,
-    /// The replayed parent after each item event of the last verified commit.
-    event_parents: Vec<Option<ItemId>>,
     encrypted: bool,
     live_names: HashMap<(Option<ItemId>, String), ItemId>,
     live_keys: HashMap<(String, String), ItemId>,
@@ -63,7 +62,6 @@ impl SemanticVerifier {
             last_ref_seq: HashMap::new(),
             tombstoned: HashSet::new(),
             replayed_items: HashMap::new(),
-            event_parents: Vec::new(),
             encrypted,
             live_names: HashMap::new(),
             live_keys: HashMap::new(),
@@ -81,120 +79,72 @@ impl SemanticVerifier {
         commit: &VerifyCommit,
         events: impl IntoIterator<Item = VerifyCommitEvent<'a>>,
     ) -> Vec<String> {
-        let mut heads = BTreeMap::new();
-        let mut ref_heads = BTreeMap::new();
+        let mut replay = self.begin_commit(commit);
+        for event in events {
+            replay.push(event);
+        }
+        replay.finish()
+    }
+
+    pub fn begin_commit<'a>(&'a mut self, commit: &'a VerifyCommit) -> SemanticCommit<'a> {
         let label = commit
             .repo_seq
             .map(|seq| format!("repo sequence {seq}"))
             .unwrap_or_else(|| "unsequenced commit".to_string());
-        let mut replay_findings = Vec::new();
+        let mut findings = Vec::new();
         if self.encrypted && commit.message.is_some() {
-            replay_findings.push(format!("{label}: an encrypted repository has no messages"));
+            findings.push(format!("{label}: an encrypted repository has no messages"));
         }
-        let mut touched: HashMap<ItemId, Option<ItemState>> = HashMap::new();
-        let mut set_links = HashSet::new();
-        self.event_parents.clear();
-        let mut validator = CommitEnvelopeValidator::begin(commit, &mut self.previous_repo_seq);
-        for event in events {
-            match event {
-                VerifyCommitEvent::Item(event) => {
-                    let sequencing = self.replayed_items.get(&event.item_id).map(|item| {
-                        (
-                            item.state.sequencing_mode(),
-                            item.state.federation_stream_id.clone(),
-                        )
-                    });
-                    let item = heads.entry(event.item_id.clone()).or_insert_with(|| {
-                        EnvelopeItemState::from_head(
-                            self.last_item_seq.get(&event.item_id).copied(),
-                            self.tombstoned.contains(&event.item_id),
-                            sequencing.as_ref().map(|sequencing| sequencing.0),
-                            sequencing.and_then(|sequencing| sequencing.1),
-                        )
-                    });
-                    if let Some(proposal) = validator.validate_event(event, item) {
-                        let context = format!("{label} event {}", event.commit_event_idx);
-                        if let Err(error) =
-                            crate::naming::check_name_form(&proposal, self.encrypted)
-                        {
-                            replay_findings.push(format!("{context}: {error}"));
-                        }
-                        if let Some(source) = proposal.source_revision()
-                            && let Err(error) = check_source_revision(
-                                &event.item_id,
-                                source,
-                                self.last_item_seq.get(&source.item_id).copied(),
-                            )
-                        {
-                            replay_findings.push(format!("{context}: {error}"));
-                        }
-                        touched.entry(event.item_id.clone()).or_insert_with(|| {
-                            let replayed = self.replayed_items.get(&event.item_id);
-                            replayed.map(|item| item.state.clone())
-                        });
-                        if proposal.set_link.is_some() {
-                            set_links.insert(event.item_id.clone());
-                        }
-                        self.replay_event(commit, event, &proposal, &context, &mut replay_findings);
-                    }
-                    let parent = self
-                        .replayed_items
-                        .get(&event.item_id)
-                        .and_then(|item| item.state.parent_folder_id.clone());
-                    self.event_parents.push(parent);
-                }
-                VerifyCommitEvent::Ref(event) => {
-                    match self.replayed_items.get(&event.owner_item_id) {
-                        None => replay_findings.push(format!(
-                            "{label} ref event {}: owner item is absent",
-                            event.commit_event_idx
-                        )),
-                        Some(owner)
-                            if owner.state.lifecycle_state == LifecycleState::Tombstoned =>
-                        {
-                            replay_findings.push(format!(
-                                "{label} ref event {}: owner item is tombstoned",
-                                event.commit_event_idx
-                            ));
-                        }
-                        Some(_) => {}
-                    }
-                    let owner = ref_heads
-                        .entry(event.owner_item_id.clone())
-                        .or_insert_with(|| EnvelopeRefState {
-                            head_seq: self
-                                .last_ref_seq
-                                .get(&event.owner_item_id)
-                                .copied()
-                                .unwrap_or(0),
-                            ..EnvelopeRefState::default()
-                        });
-                    validator.validate_ref_event(event, owner);
-                }
-            }
+        let validator = CommitEnvelopeValidator::begin(commit, &mut self.previous_repo_seq);
+        SemanticCommit {
+            verifier: self,
+            commit,
+            validator,
+            label,
+            findings,
+            heads: HashMap::new(),
+            ref_heads: HashMap::new(),
+            touched: HashMap::new(),
+            set_links: HashSet::new(),
+            changed_parents: HashSet::new(),
+            trashed: HashSet::new(),
+            stale_item: None,
         }
-        let mut findings = validator.finish();
-        findings.append(&mut replay_findings);
-        self.check_commit_end(&label, &touched, &set_links, &mut findings);
-        for (item_id, item) in heads {
-            if let Some(head_seq) = item.head_seq {
-                self.last_item_seq.insert(item_id.clone(), head_seq);
-            }
-            if item.tombstoned {
-                self.tombstoned.insert(item_id);
-            }
-        }
-        for (owner_item_id, owner) in ref_heads {
-            self.last_ref_seq.insert(owner_item_id, owner.head_seq);
-        }
-        findings
     }
 
-    /// The parent each item event of the last verified commit leaves its
-    /// item under, in commit order. Meaningful only when that commit had no
-    /// findings.
-    pub fn event_parents(&self) -> &[Option<ItemId>] {
-        &self.event_parents
+    /// Start local installation against an already materialized prefix.
+    pub fn after(encrypted: bool, previous_repo_seq: i64) -> Self {
+        let mut verifier = Self::new(encrypted);
+        verifier.previous_repo_seq = (previous_repo_seq != 0).then_some(previous_repo_seq);
+        verifier
+    }
+
+    /// Materialized rows after replaying against a transaction's prior state.
+    pub fn item_rows(&self, repo_id: &crate::types::RepoId) -> HashMap<ItemId, ItemRow> {
+        self.iter_replayed_heads()
+            .map(|item| {
+                let id = item.item_id.clone();
+                (
+                    id,
+                    ItemRow {
+                        repo_id: repo_id.clone(),
+                        item_id: item.item_id,
+                        item_type: item.item_type,
+                        parent_folder_id: item.parent_folder_id,
+                        name: item.name,
+                        name_key: item.name_key,
+                        record_key: item.record_key,
+                        link_folder_id: item.link_folder_id,
+                        head_seq: item.head_seq,
+                        ref_head_seq: item.ref_head_seq,
+                        lifecycle_state: item.lifecycle_state,
+                        created_at: item.created_at,
+                        created_by: item.created_by,
+                        federation_stream_id: item.federation_stream_id,
+                    },
+                )
+            })
+            .collect()
     }
 
     pub fn finish(self, items: &[VerifyItem]) -> Vec<String> {
@@ -217,6 +167,10 @@ impl SemanticVerifier {
     /// The structural head of every item, as replay of the verified commits
     /// leaves it.
     pub fn replayed_heads(&self) -> Vec<VerifyItem> {
+        self.iter_replayed_heads().collect()
+    }
+
+    fn iter_replayed_heads(&self) -> impl Iterator<Item = VerifyItem> + '_ {
         self.replayed_items
             .iter()
             .map(|(item_id, replayed)| VerifyItem {
@@ -234,7 +188,6 @@ impl SemanticVerifier {
                 created_by: replayed.created_by.clone(),
                 federation_stream_id: replayed.state.federation_stream_id.clone(),
             })
-            .collect()
     }
 
     pub fn finish_with(self, items: &[VerifyItem], mut push: impl FnMut(String)) {
@@ -332,7 +285,8 @@ impl SemanticVerifier {
     pub fn state_digest(&self) -> Result<String, crate::errors::CoreError> {
         let mut item_ids: Vec<&ItemId> = self.replayed_items.keys().collect();
         item_ids.sort_by_key(|item_id| item_id.as_str());
-        let mut data = b"synck-state-v2\n".to_vec();
+        let mut digest = Sha256::new();
+        digest.update(b"synck-state-v2\n");
         for item_id in item_ids {
             let item = &self.replayed_items[item_id];
             let state = &item.state;
@@ -361,11 +315,11 @@ impl SemanticVerifier {
                 "lifecycle_state": state.lifecycle_state,
                 "federation_stream_id": state.federation_stream_id,
             });
-            data.extend_from_slice(&canonical_json_bytes(&value)?);
-            data.push(b'\n');
+            digest.update(canonical_json_bytes(&value)?);
+            digest.update(b"\n");
         }
         Ok(sha256_prefixed_hex_from_digest_bytes(
-            compute_sha256_digest_bytes(&data),
+            digest.finalize().into(),
         ))
     }
 
@@ -404,11 +358,17 @@ impl SemanticVerifier {
                 records.remove(item_id);
             }
         }
+        enum ParentCheck {
+            Visiting,
+            Done { cycle: bool },
+        }
+        let mut parent_checks = HashMap::new();
+        let mut path = Vec::new();
         for (item_id, before) in touched {
             let Some(item) = self.replayed_items.get(item_id) else {
                 continue;
             };
-            let state = item.state.clone();
+            let state = &item.state;
             let mut report = |rule: &str| findings.push(format!("{label}: item {item_id}: {rule}"));
             if state.lifecycle_state == LifecycleState::Live {
                 if let Some(name_key) = &state.name_key {
@@ -437,17 +397,35 @@ impl SemanticVerifier {
                     Some(parent) if parent.state.item_type == "FOLDER" => {}
                     _ => report("parent is not a folder in this repository"),
                 }
-                let mut seen = HashSet::from([item_id]);
-                let mut current = Some(parent);
-                while let Some(ancestor) = current {
-                    if !seen.insert(ancestor) {
-                        report("folder cycle");
-                        break;
+                if before
+                    .as_ref()
+                    .and_then(|state| state.parent_folder_id.as_ref())
+                    != Some(parent)
+                {
+                    let mut current = Some(item_id);
+                    let cycle = loop {
+                        let Some(ancestor) = current else {
+                            break false;
+                        };
+                        match parent_checks.get(ancestor) {
+                            Some(ParentCheck::Done { cycle }) => break *cycle,
+                            Some(ParentCheck::Visiting) => break true,
+                            None => {
+                                parent_checks.insert(ancestor, ParentCheck::Visiting);
+                                path.push(ancestor);
+                            }
+                        }
+                        current = self
+                            .replayed_items
+                            .get(ancestor)
+                            .and_then(|item| item.state.parent_folder_id.as_ref());
+                    };
+                    for ancestor in path.drain(..) {
+                        parent_checks.insert(ancestor, ParentCheck::Done { cycle });
                     }
-                    current = self
-                        .replayed_items
-                        .get(ancestor)
-                        .and_then(|item| item.state.parent_folder_id.as_ref());
+                    if cycle {
+                        report("folder cycle");
+                    }
                 }
             }
             let Some(target) = &state.link_folder_id else {
@@ -491,6 +469,33 @@ impl SemanticVerifier {
                 ));
             }
         }
+    }
+
+    fn load_item<E>(
+        &mut self,
+        id: &ItemId,
+        lookup: &mut impl FnMut(&ItemId) -> Result<Option<ItemRow>, E>,
+    ) -> Result<(), E> {
+        if !self.replayed_items.contains_key(id)
+            && let Some(item) = lookup(id)?
+        {
+            self.last_item_seq.insert(id.clone(), item.head_seq);
+            self.last_ref_seq.insert(id.clone(), item.ref_head_seq);
+            if item.lifecycle_state == LifecycleState::Tombstoned {
+                self.tombstoned.insert(id.clone());
+            }
+            self.replayed_items.insert(
+                id.clone(),
+                ReplayedItem {
+                    state: ItemState::from(&item),
+                    head_seq: item.head_seq,
+                    content: None,
+                    created_at: item.created_at,
+                    created_by: item.created_by,
+                },
+            );
+        }
+        Ok(())
     }
 
     fn replay_event(
@@ -540,6 +545,208 @@ impl SemanticVerifier {
         if proposal.replaces_content() {
             item.content.clone_from(&proposal.set_content);
         }
+    }
+}
+
+/// Incremental semantic replay of one commit.
+pub struct SemanticCommit<'a> {
+    verifier: &'a mut SemanticVerifier,
+    commit: &'a VerifyCommit,
+    validator: CommitEnvelopeValidator,
+    label: String,
+    findings: Vec<String>,
+    heads: HashMap<ItemId, EnvelopeItemState>,
+    ref_heads: HashMap<ItemId, EnvelopeRefState>,
+    touched: HashMap<ItemId, Option<ItemState>>,
+    set_links: HashSet<ItemId>,
+    changed_parents: HashSet<ItemId>,
+    trashed: HashSet<ItemId>,
+    stale_item: Option<ItemId>,
+}
+
+pub struct ReplayChanges {
+    pub changed_parents: HashSet<ItemId>,
+    pub set_links: HashSet<ItemId>,
+    pub trashed: HashSet<ItemId>,
+}
+
+impl SemanticCommit<'_> {
+    /// Replay the row and return its parent after an item event.
+    pub fn push(&mut self, event: VerifyCommitEvent<'_>) -> Option<ItemId> {
+        match self.push_with(event, |_| Ok::<_, std::convert::Infallible>(None)) {
+            Ok(parent) => parent,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Replay against a materialized prefix, reading prior item state on demand.
+    pub fn push_with<E>(
+        &mut self,
+        event: VerifyCommitEvent<'_>,
+        mut lookup: impl FnMut(&ItemId) -> Result<Option<ItemRow>, E>,
+    ) -> Result<Option<ItemId>, E> {
+        let label = self.label.as_str();
+        let commit = self.commit;
+        match event {
+            VerifyCommitEvent::Item(event) => {
+                if !self.heads.contains_key(&event.item_id) {
+                    self.verifier.load_item(&event.item_id, &mut lookup)?;
+                }
+                let item = self.heads.entry(event.item_id.clone()).or_insert_with(|| {
+                    let replayed = self.verifier.replayed_items.get(&event.item_id);
+                    EnvelopeItemState::from_head(
+                        self.verifier.last_item_seq.get(&event.item_id).copied(),
+                        self.verifier.tombstoned.contains(&event.item_id),
+                        replayed.map(|item| item.state.sequencing_mode()),
+                        replayed.and_then(|item| item.state.federation_stream_id.clone()),
+                    )
+                });
+                if let Some(proposal) = self.validator.validate_event(event, item) {
+                    if proposal.base_seq != item.commit_base_seq {
+                        self.stale_item = Some(event.item_id.clone());
+                    }
+                    if proposal.create_item.is_some()
+                        || proposal.set_parent.is_some()
+                        || proposal.set_in_trash == Some(false)
+                    {
+                        self.changed_parents.insert(event.item_id.clone());
+                    }
+                    if proposal.set_in_trash == Some(true) {
+                        self.trashed.insert(event.item_id.clone());
+                    }
+                    let context = format!("{label} event {}", event.commit_event_idx);
+                    if let Err(error) =
+                        crate::naming::check_name_form(&proposal, self.verifier.encrypted)
+                    {
+                        self.findings.push(format!("{context}: {error}"));
+                    }
+                    if let Some(source) = proposal.source_revision()
+                        && let Err(error) = check_source_revision(
+                            &event.item_id,
+                            source,
+                            match self.verifier.last_item_seq.get(&source.item_id) {
+                                Some(seq) => Some(*seq),
+                                None => lookup(&source.item_id)?.map(|item| item.head_seq),
+                            },
+                        )
+                    {
+                        self.findings.push(format!("{context}: {error}"));
+                    }
+                    self.touched
+                        .entry(event.item_id.clone())
+                        .or_insert_with(|| {
+                            let replayed = self.verifier.replayed_items.get(&event.item_id);
+                            replayed.map(|item| item.state.clone())
+                        });
+                    if proposal.set_link.is_some() {
+                        self.set_links.insert(event.item_id.clone());
+                    }
+                    self.verifier.replay_event(
+                        commit,
+                        event,
+                        &proposal,
+                        &context,
+                        &mut self.findings,
+                    );
+                }
+                let parent = self
+                    .verifier
+                    .replayed_items
+                    .get(&event.item_id)
+                    .and_then(|item| item.state.parent_folder_id.clone());
+                Ok(parent)
+            }
+            VerifyCommitEvent::Ref(event) => {
+                if !self.ref_heads.contains_key(&event.owner_item_id) {
+                    self.verifier.load_item(&event.owner_item_id, &mut lookup)?;
+                }
+                match self.verifier.replayed_items.get(&event.owner_item_id) {
+                    None => self.findings.push(format!(
+                        "{label} ref event {}: owner item is absent",
+                        event.commit_event_idx
+                    )),
+                    Some(owner) if owner.state.lifecycle_state == LifecycleState::Tombstoned => {
+                        self.findings.push(format!(
+                            "{label} ref event {}: owner item is tombstoned",
+                            event.commit_event_idx
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                let owner = self
+                    .ref_heads
+                    .entry(event.owner_item_id.clone())
+                    .or_insert_with(|| EnvelopeRefState {
+                        head_seq: self
+                            .verifier
+                            .last_ref_seq
+                            .get(&event.owner_item_id)
+                            .copied()
+                            .unwrap_or(0),
+                        ..EnvelopeRefState::default()
+                    });
+                if let Some(proposal) = self.validator.validate_ref_event(event, owner)
+                    && Some(proposal.base_ref_seq) != owner.commit_base_seq
+                {
+                    self.stale_item = Some(event.owner_item_id.clone());
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn stale_item(&self) -> Option<&ItemId> {
+        self.stale_item.as_ref()
+    }
+
+    pub fn finding(&self) -> Option<&str> {
+        self.validator
+            .finding()
+            .or_else(|| self.findings.first().map(String::as_str))
+    }
+
+    pub fn finish(self) -> Vec<String> {
+        self.finish_inner(true)
+    }
+
+    /// Complete event validation. The caller checks final constraints using
+    /// the transaction's indexes over both touched and untouched items.
+    pub fn finish_events(mut self) -> (Vec<String>, ReplayChanges) {
+        let changes = ReplayChanges {
+            changed_parents: std::mem::take(&mut self.changed_parents),
+            set_links: std::mem::take(&mut self.set_links),
+            trashed: std::mem::take(&mut self.trashed),
+        };
+        (self.finish_inner(false), changes)
+    }
+
+    fn finish_inner(self, check_namespace: bool) -> Vec<String> {
+        let mut findings = self.validator.finish();
+        findings.extend(self.findings);
+        if check_namespace {
+            self.verifier.check_commit_end(
+                &self.label,
+                &self.touched,
+                &self.set_links,
+                &mut findings,
+            );
+        }
+        for (item_id, item) in self.heads {
+            if let Some(head_seq) = item.head_seq {
+                self.verifier
+                    .last_item_seq
+                    .insert(item_id.clone(), head_seq);
+            }
+            if item.tombstoned {
+                self.verifier.tombstoned.insert(item_id);
+            }
+        }
+        for (owner_item_id, owner) in self.ref_heads {
+            self.verifier
+                .last_ref_seq
+                .insert(owner_item_id, owner.head_seq);
+        }
+        findings
     }
 }
 

@@ -18,8 +18,7 @@ use super::*;
 use synck_vcs::config::CoreConfig;
 use synck_vcs::errors::CoreError;
 use synck_vcs::repo::Repo;
-use synck_vcs::storage::{SealedCommitInsert, Storage, StorageBackend as _};
-use synck_vcs::types::CommitPk;
+use synck_vcs::storage::{Storage, StorageBackend as _};
 use synck_vcs_sqlite::SqliteStorage;
 
 pub(crate) const HELD_FILE: &str = "held.json";
@@ -208,137 +207,19 @@ pub(crate) fn proposal_from_rows(
     ))
 }
 
-/// Items the proposal changes that `target` has moved past: an item at
-/// another head, or a folder it deletes that holds a live item the proposal
-/// does not delete too.
-pub(crate) async fn stale_items(
-    target: &Repo,
-    repo_id: &RepoId,
-    events: &[EventProposal],
-) -> Result<Vec<ItemId>> {
-    let bases: BTreeMap<&ItemId, i64> = events
-        .iter()
-        .filter_map(|event| Some((event.item_id.as_ref()?, event.base_seq?)))
-        .collect();
-    let rows: HashMap<ItemId, synck_vcs::types::ItemRow> = target
-        .get_items(
-            repo_id.clone(),
-            bases.keys().map(|id| (*id).clone()).collect(),
-        )
-        .await?
-        .into_iter()
-        .map(|row| (row.item_id.clone(), row))
-        .collect();
-    let mut stale: Vec<ItemId> = bases
-        .iter()
-        .filter(|(item_id, base)| rows.get(**item_id).is_none_or(|row| row.head_seq != **base))
-        .map(|(item_id, _)| (*item_id).clone())
-        .collect();
-    let deleted: HashSet<&ItemId> = events
-        .iter()
-        .filter(|event| event.set_in_trash == Some(true))
-        .filter_map(|event| event.item_id.as_ref())
-        .collect();
-    for root in &deleted {
-        if rows
-            .get(*root)
-            .is_none_or(|row| row.item_type.as_str() != "FOLDER")
-        {
-            continue;
-        }
-        let descendants: Vec<ItemId> = target
-            .list_non_tombstoned_descendants_bounded(repo_id.clone(), (*root).clone(), UNBOUNDED)
-            .await?
-            .into_iter()
-            .map(|(item_id, _)| item_id)
-            .filter(|item_id| !deleted.contains(item_id))
-            .collect();
-        for row in target.get_items(repo_id.clone(), descendants).await? {
-            if row.lifecycle_state == LifecycleState::Live {
-                stale.push(row.item_id);
-            }
-        }
-    }
-    Ok(stale)
-}
-
-/// Install a verified no-op from the server at its original position.
-pub(crate) async fn install_remote_noop(
-    storage: &SqliteStorage,
-    repo_id: &RepoId,
-    commit: &CommitRow,
-) -> Result<()> {
-    storage
-        .install_sealed_history_commit(
-            repo_id,
-            &SealedCommitInsert {
-                commit_pk: CommitPk::new(),
-                repo_seq: commit.repo_seq,
-                operation_id: Some(commit.commit_id.to_string()),
-                author_id: commit.author_id.clone(),
-                committer_id: commit.committer_id.clone(),
-                message: commit.message.clone(),
-                occurred_at: commit.occurred_at,
-                created_at: commit.created_at,
-                commit_id: commit.commit_id.clone(),
-                event_count: commit.event_count,
-            },
-            &[],
-            &[],
-        )
-        .await
-        .map_err(|error| LocalError::Integrity(error.to_string()))?;
-    Ok(())
-}
-
-/// Append and sequence `commit` in `target` with its ID, or return the items
-/// `target` has moved past.
-pub(crate) async fn apply(
-    target: &Repo,
-    repo_id: &RepoId,
-    commit: &CommitRow,
-    proposal: CommitProposal,
-    ref_events: Vec<RefEventProposal>,
-) -> Result<std::result::Result<(), Vec<ItemId>>> {
-    let stale = stale_items(target, repo_id, &proposal.events).await?;
-    if !stale.is_empty() {
-        return Ok(Err(stale));
-    }
-    let items: Vec<ItemId> = proposal
-        .events
-        .iter()
-        .filter_map(|event| event.item_id.clone())
-        .collect();
-    let accepted = match target
-        .append_file_folder_checked_with_refs(repo_id.clone(), proposal, ref_events, &[], &[])
-        .await
-    {
-        Ok(accepted) => accepted,
-        Err(error) if is_conflict(&error) => return Ok(Err(items)),
-        Err(error) => return Err(error.into()),
-    };
-    if accepted.commit_id != commit.commit_id {
-        return Err(LocalError::Integrity(format!(
-            "commit {} was replayed as {}",
-            commit.commit_id, accepted.commit_id
-        )));
-    }
-    Ok(Ok(()))
-}
-
 /// Append `source`'s commits after sequence `after` that `target` lacks, in
 /// order and with their IDs. Returns the last source sequence replayed, or
 /// the items of the first commit `target` cannot take.
 async fn replay(
-    source: &Repo,
-    target: &Repo,
+    source: &SqliteStorage,
+    target: &SqliteStorage,
     repo_id: &RepoId,
     after: i64,
 ) -> Result<std::result::Result<i64, Vec<ItemId>>> {
     let mut last = after;
     loop {
         let commits = source
-            .list_commits_by_repo_seq(repo_id.clone(), last + 1, None, PAGE)
+            .list_commits_by_repo_seq_readonly(repo_id, last + 1, None, PAGE)
             .await?;
         let done = commits.len() < PAGE;
         for commit in commits {
@@ -346,12 +227,18 @@ async fn replay(
                 .repo_seq
                 .ok_or_else(|| LocalError::Integrity("unsequenced commit in history".into()))?;
             if target
-                .get_commit(repo_id.clone(), commit.commit_id.clone())
+                .get_commit_readonly(repo_id, &commit.commit_id)
                 .await?
                 .is_none()
             {
-                let (proposal, ref_events) = stored_proposal(source, repo_id, &commit).await?;
-                if let Err(items) = apply(target, repo_id, &commit, proposal, ref_events).await? {
+                if let Err(items) = crate::history_install::install(
+                    target,
+                    &commit,
+                    Some(commit.commit_id.to_string()),
+                    crate::history_install::stored_pages(source, &commit),
+                )
+                .await?
+                {
                     return Ok(Err(items));
                 }
             }
@@ -391,8 +278,8 @@ impl Repository {
         let mut held = read_held(self.metadata_path())?;
         let head = self.head_repo_seq()?;
         let last = match replay(
-            &self.origin_core(),
-            self.core(),
+            &self.origin_storage(),
+            self.storage(),
             self.repository_id(),
             held.origin_seq,
         )
@@ -431,14 +318,15 @@ impl Repository {
             for (index, commit_id) in commits.iter().enumerate() {
                 let commit_id = CommitId::parse(commit_id)
                     .map_err(|error| LocalError::Integrity(error.to_string()))?;
-                let events = self
-                    .core()
-                    .list_events_for_commit(self.repository_id().clone(), commit_id, UNBOUNDED)
-                    .await?;
-                if events
-                    .iter()
-                    .any(|event| conflicting.contains(&event.item_id))
-                {
+                let mut found = false;
+                self.storage().visit_commit_events(
+                    self.repository_id(), &commit_id, 0, i64::MAX as usize, false,
+                    |row| {
+                        found = matches!(row, CommitEventRow::Item(event) if conflicting.contains(&event.item_id));
+                        Ok::<_, LocalError>(!found)
+                    },
+                )?;
+                if found {
                     keep = index;
                     break;
                 }
@@ -472,7 +360,6 @@ impl Repository {
         std::fs::create_dir(&directory).at("create", &directory)?;
         let result = async {
             let storage = empty_history(directory.join("repository.sqlite3"), repo_id).await?;
-            let target = core(storage.clone());
             let old_baseline = self.baseline();
             let mut baseline = None;
             let mut from = 1;
@@ -493,20 +380,21 @@ impl Repository {
                     if skip.contains(commit.commit_id.as_str()) {
                         continue;
                     }
-                    if commit.event_count == 0 && self.remote().is_some() {
-                        install_remote_noop(&storage, repo_id, &commit).await?;
-                        continue;
-                    }
-                    let (mut proposal, ref_events) =
-                        stored_proposal(self.core(), repo_id, &commit).await?;
-                    if held_ids.contains(commit.commit_id.as_str()) {
+                    let operation_id = if held_ids.contains(commit.commit_id.as_str()) {
                         // Kept as made: an HTTPS clone tells a sent commit by
                         // an operation ID equal to its commit ID.
-                        proposal.operation_id = Some(self.commit_operation_id(&commit.commit_id)?);
-                    }
-                    if apply(&target, repo_id, &commit, proposal, ref_events)
-                        .await?
-                        .is_err()
+                        self.commit_operation_id(&commit.commit_id)?
+                    } else {
+                        commit.commit_id.to_string()
+                    };
+                    if crate::history_install::install(
+                        &storage,
+                        &commit,
+                        Some(operation_id),
+                        crate::history_install::stored_pages(self.storage(), &commit),
+                    )
+                    .await?
+                    .is_err()
                     {
                         return Err(LocalError::Integrity(format!(
                             "commit {} does not replay without the withdrawn commits",
@@ -672,10 +560,15 @@ impl Repository {
             self.guard_agent_paths(&paths.iter().map(String::as_str).collect::<Vec<_>>())?;
         }
         let mut held = read_held(self.metadata_path())?;
-        let origin = self.origin_core();
+        let origin = self.origin_storage();
         // The origin's lock is held, so nothing has reached it since the pull.
-        if let Err(items) =
-            replay(self.core(), &origin, self.repository_id(), held.pushed_seq).await?
+        if let Err(items) = replay(
+            self.storage(),
+            &origin,
+            self.repository_id(),
+            held.pushed_seq,
+        )
+        .await?
         {
             return Err(LocalError::HeldConflict {
                 paths: self.item_paths(&items).await?,

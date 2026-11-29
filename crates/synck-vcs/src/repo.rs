@@ -2691,6 +2691,29 @@ async fn check_source_revisions<T: StorageTxn + ?Sized>(
     Ok(())
 }
 
+/// Check streamed replay's final item and link state against the transaction.
+pub async fn check_replayed_items(
+    txn: &mut dyn StorageTxn,
+    repo_id: &RepoId,
+    items: &HashMap<ItemId, ItemRow>,
+    set_links: &HashSet<ItemId>,
+    changed_parents: &HashSet<ItemId>,
+    check_live_parents: bool,
+) -> Result<(), CoreError> {
+    let ctx = InvariantContext {
+        repo_id,
+        op: OperationKind::Append,
+    };
+    if !changed_parents.is_empty() {
+        check_parent_existence_and_type(&ctx, txn, items).await?;
+        let ancestors = check_folder_acyclicity(&ctx, txn, items).await?;
+        if check_live_parents {
+            check_file_folder_live_parent_closure(&ctx, items, &ancestors, changed_parents)?;
+        }
+    }
+    check_final_items(&ctx, txn, items, &set_links.iter().collect(), true).await
+}
+
 /// The rules on a commit's final state, shared by every write path.
 ///
 /// `items` holds every item the commit touched, after its events. Other items
@@ -2700,16 +2723,11 @@ async fn check_final_items<T: StorageTxn + ?Sized>(
     ctx: &InvariantContext<'_>,
     txn: &mut T,
     items: &HashMap<ItemId, ItemRow>,
-    events: &[EventProposal],
+    set_links: &HashSet<&ItemId>,
     check_names: bool,
 ) -> Result<(), CoreError> {
     let repo_id = ctx.repo_id;
     let invalid = |detail: &str| Err(CoreError::InvalidProposal(detail.to_string()));
-    let set_links: HashSet<&ItemId> = events
-        .iter()
-        .filter(|event| event.set_link.is_some())
-        .filter_map(|event| event.item_id.as_ref())
-        .collect();
     let live = || {
         items
             .values()
@@ -2717,7 +2735,7 @@ async fn check_final_items<T: StorageTxn + ?Sized>(
     };
 
     if check_names {
-        let mut seen = BTreeSet::new();
+        let mut seen = HashSet::new();
         for item in live() {
             let Some(name_key) = &item.name_key else {
                 continue;
@@ -2732,7 +2750,7 @@ async fn check_final_items<T: StorageTxn + ?Sized>(
         }
     }
 
-    let mut keys = BTreeSet::new();
+    let mut keys = HashSet::new();
     for item in live() {
         if let Some(key) = &item.record_key
             && !keys.insert((&item.item_type, key))
