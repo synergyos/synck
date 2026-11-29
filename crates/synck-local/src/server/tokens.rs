@@ -219,24 +219,25 @@ pub fn revoke(root: &Path, name: &str) -> Result<bool> {
     Ok(conn.execute("DELETE FROM tokens WHERE name = ?1", [name])? == 1)
 }
 
-/// Unknown or wrong secrets are `Unauthenticated`; a repository the token was
-/// not granted is `NotFound`, the same as one that is not served.
+/// The token's name. Unknown or wrong secrets are `Unauthenticated`; a
+/// repository the token was not granted is `NotFound`, the same as one that
+/// is not served.
 pub(crate) fn authorize(
     root: &Path,
     presented: &str,
     repo: Option<&RepoId>,
     need: Access,
-) -> Result<()> {
+) -> Result<String> {
     let presented = Presented::parse(presented)?;
     let conn = open_existing(root)?;
-    let row: Option<(String, Vec<u8>)> = conn
+    let row: Option<(String, String, Vec<u8>)> = conn
         .query_row(
-            "SELECT access, secret_sha256 FROM tokens WHERE id = ?1",
+            "SELECT name, access, secret_sha256 FROM tokens WHERE id = ?1",
             [&presented.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some((access, stored)) = row else {
+    let Some((name, access, stored)) = row else {
         return Err(Error::Unauthenticated);
     };
     if !presented.matches(&stored) {
@@ -256,7 +257,7 @@ pub(crate) fn authorize(
     if Access::parse(&access)? < need {
         return Err(Error::Forbidden);
     }
-    Ok(())
+    Ok(name)
 }
 
 #[cfg(test)]

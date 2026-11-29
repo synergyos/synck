@@ -27,7 +27,7 @@ use synck_vcs::types::{ObjectId, RepoId};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::runtime::Handle;
 
-use crate::portable::{Acceptance, Proposal, ServedRepository};
+use crate::portable::{Acceptance, Proposal, ServedRepository, operation_key};
 
 use super::jobs::Jobs;
 use super::lock::LifetimeLock;
@@ -107,14 +107,14 @@ impl Server {
         self.repositories.values().map(Arc::as_ref)
     }
 
-    /// Authenticate first: a request with a bad token learns nothing about
-    /// which repositories exist.
+    /// The repository and the token's name. Authenticate first: a request
+    /// with a bad token learns nothing about which repositories exist.
     async fn authorize(
         &self,
         headers: &HeaderMap,
         repo_id: &str,
         need: Access,
-    ) -> Result<Arc<ServedRepository>> {
+    ) -> Result<(Arc<ServedRepository>, String)> {
         let presented = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
@@ -124,19 +124,22 @@ impl Server {
         let repo_id = RepoId::parse(repo_id).ok();
         let state_root = self.state_root.clone();
         let checked = repo_id.clone();
-        self.jobs
+        let writer = self
+            .jobs
             .run(move || tokens::authorize(&state_root, &presented, checked.as_ref(), need))
             .await?;
-        repo_id
+        let repository = repo_id
             .and_then(|repo_id| self.repositories.get(&repo_id).cloned())
-            .ok_or(Error::NotFound)
+            .ok_or(Error::NotFound)?;
+        Ok((repository, writer))
     }
 
-    /// Accept a verified upload, or return the receipt of its earlier
-    /// acceptance. Blocking.
+    /// Accept `writer`'s verified upload, or return the receipt of its
+    /// earlier acceptance. Blocking.
     fn submit(
         &self,
         repository: &ServedRepository,
+        writer: &str,
         request: SubmitRequest,
         lock_tokens: Vec<String>,
     ) -> Result<SubmitResult> {
@@ -145,6 +148,11 @@ impl Server {
             return Err(synck_sync::ProtocolError::Generation.into());
         }
         let repo_id = repository.repository_id();
+        let key = operation_key(
+            &request.repository.generation,
+            writer,
+            &request.operation_id,
+        );
         let validated = validate_submit(&request)?;
         let receipt = |accepted: crate::portable::Accepted| Receipt {
             operation_id: request.operation_id.clone(),
@@ -153,9 +161,8 @@ impl Server {
             accepted_at: accepted.accepted_at,
             published: Some(accepted.published),
         };
-        if let Some(digest) = self.uploads.submitted(repo_id, &request.operation_id)?
-            && let Some(accepted) =
-                Handle::current().block_on(repository.accepted(&request.operation_id))?
+        if let Some(digest) = self.uploads.submitted(repo_id, &key)?
+            && let Some(accepted) = Handle::current().block_on(repository.accepted(&key))?
         {
             if digest != validated.request_digest {
                 return Err(Error::OperationReused);
@@ -166,7 +173,7 @@ impl Server {
         }
         let mut proposal = Proposal {
             repository_head: request.repository_head,
-            operation_id: request.operation_id.clone(),
+            operation_key: key.clone(),
             commit_id: validated.commit_id.clone(),
             metadata: request.metadata.clone(),
             events: Vec::new(),
@@ -175,7 +182,7 @@ impl Server {
             subtree_guards: Vec::new(),
             lock_tokens,
         };
-        self.uploads.staged(&request, |records| {
+        self.uploads.staged(&request, &key, |records| {
             for record in records {
                 match record {
                     ProposalRecord::Item(event) => proposal.events.push(event),
@@ -202,10 +209,10 @@ impl Server {
             }
         })?;
         self.uploads
-            .submit(repo_id, &request.operation_id, &validated.request_digest)?;
+            .submit(repo_id, &key, &validated.request_digest)?;
         match Handle::current().block_on(repository.accept(proposal))? {
             Acceptance::Accepted(accepted) => {
-                self.uploads.remove(repo_id, &request.operation_id)?;
+                self.uploads.remove(repo_id, &key)?;
                 Ok(SubmitResult::Accepted {
                     receipt: receipt(accepted),
                 })
@@ -269,7 +276,7 @@ async fn capabilities(
     UrlPath(repo_id): UrlPath<String>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let repository = server.authorize(&headers, &repo_id, Access::Read).await?;
+    let (repository, _) = server.authorize(&headers, &repo_id, Access::Read).await?;
     let capabilities = server
         .jobs
         .run(move || Ok(repository.capabilities()?))
@@ -283,7 +290,7 @@ async fn upload_page(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response> {
-    let repository = server.authorize(&headers, &repo_id, Access::Write).await?;
+    let (repository, writer) = server.authorize(&headers, &repo_id, Access::Write).await?;
     let page: ProposalPage = message(&body)?;
     if page.operation_id != operation_id || page.offset != offset {
         return Err(Error::Invalid(
@@ -293,7 +300,10 @@ async fn upload_page(
     let job = server.clone();
     let ack = server
         .jobs
-        .run(move || job.uploads.put_page(&repository.identity()?, &page))
+        .run(move || {
+            job.uploads
+                .put_page(&repository.identity()?, &writer, &page)
+        })
         .await?;
     reply(&ack)
 }
@@ -304,7 +314,7 @@ async fn submit(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response> {
-    let repository = server.authorize(&headers, &repo_id, Access::Write).await?;
+    let (repository, writer) = server.authorize(&headers, &repo_id, Access::Write).await?;
     let request: SubmitRequest = message(&body)?;
     let lock_tokens = headers
         .get_all(LOCK_TOKEN)
@@ -319,7 +329,7 @@ async fn submit(
     let job = server.clone();
     let result = server
         .jobs
-        .run(move || job.submit(&repository, request, lock_tokens))
+        .run(move || job.submit(&repository, &writer, request, lock_tokens))
         .await?;
     reply(&result)
 }
@@ -329,17 +339,18 @@ async fn receipt(
     UrlPath((repo_id, operation_id)): UrlPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let repository = server.authorize(&headers, &repo_id, Access::Read).await?;
+    let (repository, writer) = server.authorize(&headers, &repo_id, Access::Read).await?;
     let job = server.clone();
     let receipt = server
         .jobs
         .run(move || {
+            let key = operation_key(&repository.identity()?.generation, &writer, &operation_id);
             let digest = job
                 .uploads
-                .submitted(repository.repository_id(), &operation_id)?
+                .submitted(repository.repository_id(), &key)?
                 .ok_or(Error::NotFound)?;
             let accepted = Handle::current()
-                .block_on(repository.accepted(&operation_id))?
+                .block_on(repository.accepted(&key))?
                 .ok_or(Error::NotFound)?;
             Ok(Receipt {
                 operation_id,
@@ -359,7 +370,7 @@ async fn history(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response> {
-    let repository = server.authorize(&headers, &repo_id, Access::Read).await?;
+    let (repository, _) = server.authorize(&headers, &repo_id, Access::Read).await?;
     let request: HistoryRequest = message(&body)?;
     let page = server
         .jobs
@@ -391,7 +402,7 @@ async fn leases(
     UrlPath(repo_id): UrlPath<String>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let repository = server.authorize(&headers, &repo_id, Access::Read).await?;
+    let (repository, _) = server.authorize(&headers, &repo_id, Access::Read).await?;
     let locks = server
         .jobs
         .run(move || Ok(repository.reservations()?))
@@ -407,7 +418,7 @@ async fn reserve(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response> {
-    let repository = server.authorize(&headers, &repo_id, Access::Write).await?;
+    let (repository, _) = server.authorize(&headers, &repo_id, Access::Write).await?;
     let request: LeaseRequest = message(&body)?;
     let lease = server
         .jobs
@@ -425,7 +436,7 @@ async fn renew(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode> {
-    let repository = server.authorize(&headers, &repo_id, Access::Write).await?;
+    let (repository, _) = server.authorize(&headers, &repo_id, Access::Write).await?;
     let request: LeaseRenewal = message(&body)?;
     server
         .jobs
@@ -440,7 +451,7 @@ async fn release(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response> {
-    let repository = server.authorize(&headers, &repo_id, Access::Write).await?;
+    let (repository, _) = server.authorize(&headers, &repo_id, Access::Write).await?;
     let request: LeaseToken = message(&body)?;
     let released = server
         .jobs
@@ -457,7 +468,7 @@ async fn break_leases(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response> {
-    let repository = server.authorize(&headers, &repo_id, Access::Write).await?;
+    let (repository, _) = server.authorize(&headers, &repo_id, Access::Write).await?;
     let request: LeasePaths = message(&body)?;
     let released = server
         .jobs
@@ -482,12 +493,13 @@ fn body_reader(body: Body) -> impl AsyncRead + Unpin {
     tokio_util::io::StreamReader::new(body.into_data_stream().map_err(std::io::Error::other))
 }
 
-/// Write an object upload to the state root's `tmp`, refusing bytes that
-/// do not hash to `id`.
+/// Write the next `size` bytes of an upload to the state root's `tmp`,
+/// refusing fewer bytes or bytes that do not hash to `id`.
 async fn stage(
     server: &Server,
-    mut bytes: impl AsyncRead + Unpin,
+    bytes: impl AsyncRead + Unpin,
     id: &ObjectId,
+    size: u64,
 ) -> Result<Staged> {
     let mut name = [0_u8; 16];
     rand::rng().fill_bytes(&mut name);
@@ -500,6 +512,7 @@ async fn stage(
     let mut file = tokio::fs::File::create_new(&staged.0)
         .await
         .map_err(|error| Error::filesystem("create object upload", &staged.0, error))?;
+    let mut bytes = bytes.take(size);
     let mut digest = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
     loop {
@@ -514,6 +527,11 @@ async fn stage(
         file.write_all(&buffer[..count])
             .await
             .map_err(|error| Error::filesystem("write object upload", &staged.0, error))?;
+    }
+    if bytes.limit() != 0 {
+        return Err(Error::Invalid(format!(
+            "object {id} ends before its {size} bytes"
+        )));
     }
     // Read once and removed: durability comes from the repository store.
     file.flush()
@@ -533,7 +551,7 @@ async fn upload_objects(
     headers: HeaderMap,
     body: Body,
 ) -> Result<StatusCode> {
-    let repository = server.authorize(&headers, &repo_id, Access::Write).await?;
+    let (repository, _) = server.authorize(&headers, &repo_id, Access::Write).await?;
     let mut body = body_reader(body);
     let mut staged = Vec::new();
     let mut header = [0_u8; PACK_HEADER_BYTES];
@@ -559,7 +577,7 @@ async fn upload_objects(
         if size > i64::MAX as u64 {
             return Err(Error::Invalid("an object size exceeds 2^63 - 1".into()));
         }
-        let file = stage(&server, (&mut body).take(size), &id).await?;
+        let file = stage(&server, &mut body, &id, size).await?;
         staged.push((id, file));
     }
     if staged.is_empty() {
@@ -584,7 +602,7 @@ async fn download_objects(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response> {
-    let repository = server.authorize(&headers, &repo_id, Access::Read).await?;
+    let (repository, _) = server.authorize(&headers, &repo_id, Access::Read).await?;
     let request: ObjectRequest = message(&body)?;
     let checked = repository.clone();
     let ids = request.objects;

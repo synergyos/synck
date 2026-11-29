@@ -5,7 +5,7 @@
 //! working tree takes in a commit accepted here at its next `pull`, as it takes
 //! in a clone's. Only a repository that orders its own history can be served.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use synck_sync::{CommitMetadata, Cursor, HistoryPage, HistoryRequest, ItemHead};
 use synck_vcs::types::{CommitRow, RefEventProposal};
@@ -14,13 +14,14 @@ use crate::agent_locks::{self, AgentLease, AgentLock};
 
 use super::*;
 
-/// Commits accepted here are found again by this operation ID; the prefix keeps
-/// a client's IDs apart from the repository's other writes.
-fn sync_operation_id(operation_id: &str) -> String {
-    format!(
-        "sync:{}",
-        hex::encode(Sha256::digest(operation_id.as_bytes()))
-    )
+/// An operation's key: its ID scoped to the writer's token name and the
+/// history generation, as the protocol scopes operations. A commit accepted
+/// here stores it as its operation ID, so the prefix keeps it apart from the
+/// repository's other writes. Token names hold no newline and a generation
+/// has a fixed length, so the hashed text is unambiguous.
+pub fn operation_key(generation: &Uuid, writer: &str, operation_id: &str) -> String {
+    let scoped = format!("{generation}\n{writer}\n{operation_id}");
+    format!("sync:{}", hex::encode(Sha256::digest(scoped.as_bytes())))
 }
 
 /// The working tree recorded for reservations taken through a server: never
@@ -44,16 +45,18 @@ pub struct ServedRepository {
     _wal_indexes: std::sync::Mutex<Vec<rusqlite::Connection>>,
 }
 
-/// A verified protocol 2 upload, in stream order.
-/// One object of a pack.
+/// One object of a pack, by where it is stored, with its size.
 pub enum PackEntry {
-    Metadata(Vec<u8>),
+    Metadata(u64),
     Content(u64),
 }
 
+/// A verified protocol 2 upload, in stream order.
+
 pub struct Proposal {
     pub repository_head: Option<u64>,
-    pub operation_id: String,
+    /// `operation_key` of the submission.
+    pub operation_key: String,
     /// What the submission's digests say the commit is.
     pub commit_id: CommitId,
     pub metadata: CommitMetadata,
@@ -180,13 +183,13 @@ impl ServedRepository {
         }
     }
 
-    /// What an object pack of `ids` holds, read through one connection to each
-    /// database: a metadata object's bytes, or a content object's size. `None`
+    /// Where each object of a pack of `ids` is stored and its size, read
+    /// through one connection to each database; no object is read. `None`
     /// when one of them is not stored. Blocking.
     pub fn pack_entries(&self, ids: &[ObjectId]) -> Result<Option<Vec<PackEntry>>> {
         let metadata = self
             .storage
-            .metadata_objects(&self.repo_id, ids)
+            .metadata_reader(&self.repo_id)
             .map_err(corrupt)?;
         let chunks = (self.storage_mode == StorageMode::Chunked)
             .then(|| self.object_store().reader())
@@ -196,9 +199,9 @@ impl ServedRepository {
             .open_dir_nofollow("objects")
             .map_err(corrupt)?;
         let mut entries = Vec::with_capacity(ids.len());
-        for (id, metadata) in ids.iter().zip(metadata) {
-            if let Some(bytes) = metadata {
-                entries.push(PackEntry::Metadata(bytes));
+        for id in ids {
+            if let Some(size) = metadata.size(id).map_err(corrupt)? {
+                entries.push(PackEntry::Metadata(size));
                 continue;
             }
             let size = match &chunks {
@@ -229,7 +232,8 @@ impl ServedRepository {
     }
 
     /// Write the object pack of `ids`, as `pack_entries` found them, ending
-    /// after the object that brings it to `budget` bytes. Blocking.
+    /// after the object that brings it to `budget` bytes. Each object is read
+    /// and checked only as it is sent. Blocking.
     pub fn write_pack(
         &self,
         ids: &[ObjectId],
@@ -237,6 +241,10 @@ impl ServedRepository {
         budget: u64,
         out: &mut dyn Write,
     ) -> Result<()> {
+        let metadata = self
+            .storage
+            .metadata_reader(&self.repo_id)
+            .map_err(corrupt)?;
         let chunks = (self.storage_mode == StorageMode::Chunked)
             .then(|| self.object_store().reader())
             .transpose()?;
@@ -245,15 +253,17 @@ impl ServedRepository {
             if sent >= budget {
                 break;
             }
-            let size = match &entry {
-                PackEntry::Metadata(bytes) => bytes.len() as u64,
-                PackEntry::Content(size) => *size,
-            };
+            let (PackEntry::Metadata(size) | PackEntry::Content(size)) = entry;
             let mut header = id.as_bytes().to_vec();
             header.extend(size.to_be_bytes());
             out.write_all(&header).at("send object pack", &self.root)?;
             match (entry, &chunks) {
-                (PackEntry::Metadata(bytes), _) => {
+                (PackEntry::Metadata(_), _) => {
+                    let bytes = metadata
+                        .read(id)
+                        .map_err(corrupt)?
+                        .filter(|bytes| bytes.len() as u64 == size)
+                        .ok_or_else(|| corrupt(format!("object {id} changed while sent")))?;
                     out.write_all(&bytes).at("send object pack", &self.root)?
                 }
                 (PackEntry::Content(_), Some(chunks)) => {
@@ -315,11 +325,11 @@ impl ServedRepository {
         Ok(())
     }
 
-    /// The commit accepted for `operation_id`, if any. Takes no lock.
-    pub async fn accepted(&self, operation_id: &str) -> Result<Option<Accepted>> {
+    /// The commit accepted for an `operation_key`, if any. Takes no lock.
+    pub async fn accepted(&self, operation_key: &str) -> Result<Option<Accepted>> {
         let commit = self
             .storage
-            .get_commit_by_operation_id_readonly(&self.repo_id, &sync_operation_id(operation_id))
+            .get_commit_by_operation_id_readonly(&self.repo_id, operation_key)
             .await
             .map_err(corrupt)?;
         commit.map(|commit| self.receipt(commit)).transpose()
@@ -356,9 +366,8 @@ impl ServedRepository {
                 ..CoreConfig::default()
             },
         );
-        let operation_id = sync_operation_id(&proposal.operation_id);
         if let Some(commit) = core
-            .get_commit_by_operation_id(self.repo_id.clone(), &operation_id)
+            .get_commit_by_operation_id(self.repo_id.clone(), &proposal.operation_key)
             .await?
         {
             if commit.commit_id != proposal.commit_id {
@@ -420,6 +429,29 @@ impl ServedRepository {
             .iter()
             .map(|guard| (guard.item_id.clone(), guard.head_seq))
             .collect();
+        // A replayed commit carries no subtree guard: an item added to a folder
+        // it trashes since it was made must not stay live there.
+        let mut removed = HashSet::new();
+        let mut moved = HashSet::new();
+        for event in &proposal.events {
+            let Some(item_id) = &event.item_id else {
+                continue;
+            };
+            if event.set_in_trash == Some(true) || event.set_tombstoned == Some(true) {
+                removed.insert(item_id.clone());
+            }
+            if event.set_parent.is_some() {
+                moved.insert(item_id.clone());
+            }
+        }
+        if self
+            .storage
+            .live_descendant_left(&self.repo_id, &removed, &moved)
+            .map_err(corrupt)?
+            .is_some()
+        {
+            return self.conflict(&core, items).await;
+        }
         let accepted = core
             .append_file_folder_checked_with_refs(
                 self.repo_id.clone(),
@@ -428,7 +460,7 @@ impl ServedRepository {
                     committer_id: proposal.metadata.committer_id,
                     message: proposal.metadata.message,
                     occurred_at: proposal.metadata.occurred_at,
-                    operation_id: Some(operation_id),
+                    operation_id: Some(proposal.operation_key),
                     events: proposal.events,
                 },
                 proposal.ref_events,
@@ -443,21 +475,7 @@ impl ServedRepository {
                 if crate::commands::is_conflict(&error)
                     || matches!(error, synck_vcs::errors::CoreError::ItemNotFound { .. }) =>
             {
-                let heads: HashMap<ItemId, i64> = core
-                    .get_items(self.repo_id.clone(), items.clone())
-                    .await?
-                    .into_iter()
-                    .map(|row| (row.item_id, row.head_seq))
-                    .collect();
-                return Ok(Acceptance::Conflict(
-                    items
-                        .into_iter()
-                        .map(|item_id| ItemHead {
-                            head_seq: heads.get(&item_id).copied().unwrap_or(0),
-                            item_id,
-                        })
-                        .collect(),
-                ));
+                return self.conflict(&core, items).await;
             }
             Err(error) => return Err(error.into()),
         };
@@ -472,6 +490,26 @@ impl ServedRepository {
             .await?
             .ok_or_else(|| corrupt("accepted commit is missing"))?;
         Ok(Acceptance::Accepted(self.receipt(commit)?))
+    }
+
+    /// A conflict listing the current heads of `items`; zero for an absent
+    /// item.
+    async fn conflict(&self, core: &Repo, items: Vec<ItemId>) -> Result<Acceptance> {
+        let heads: HashMap<ItemId, i64> = core
+            .get_items(self.repo_id.clone(), items.clone())
+            .await?
+            .into_iter()
+            .map(|row| (row.item_id, row.head_seq))
+            .collect();
+        Ok(Acceptance::Conflict(
+            items
+                .into_iter()
+                .map(|item_id| ItemHead {
+                    head_seq: heads.get(&item_id).copied().unwrap_or(0),
+                    item_id,
+                })
+                .collect(),
+        ))
     }
 
     /// Objects the proposal names that are absent. A present object whose
@@ -497,40 +535,37 @@ impl ServedRepository {
         for row in core.get_items(self.repo_id.clone(), stored).await? {
             item_types.insert(row.item_id, row.item_type);
         }
-        let mut forms: BTreeMap<ObjectId, Form> = BTreeMap::new();
-        let mut sizes: BTreeMap<ObjectId, BTreeSet<u64>> = BTreeMap::new();
         for event in &proposal.events {
-            let (Some(content), Some(item_id)) = (&event.set_content, &event.item_id) else {
-                continue;
-            };
-            if !item_types.contains_key(item_id) {
+            if let (Some(_), Some(item_id)) = (&event.set_content, &event.item_id)
+                && !item_types.contains_key(item_id)
+            {
                 return Err(invalid(format!("content for unknown item {item_id}")));
             }
-            for (role, entry) in content.roles() {
-                forms.insert(entry.id.clone(), content_form(self.encrypted, role));
-                sizes
-                    .entry(entry.id.clone())
-                    .or_default()
-                    .insert(entry.size);
-            }
         }
-        for event in &proposal.ref_events {
-            for entry in event
-                .set_content
-                .iter()
-                .flat_map(|content| content.roles().values())
-            {
-                forms.entry(entry.id.clone()).or_insert(Form::Opaque);
-                sizes
-                    .entry(entry.id.clone())
-                    .or_default()
-                    .insert(entry.size);
+        // Each role, on item and ref events alike, selects a form; an object
+        // named in several roles must hold every form they select.
+        let mut named: BTreeMap<ObjectId, (BTreeSet<Form>, BTreeSet<u64>)> = BTreeMap::new();
+        let contents = proposal
+            .events
+            .iter()
+            .filter_map(|event| event.set_content.as_ref())
+            .chain(
+                proposal
+                    .ref_events
+                    .iter()
+                    .filter_map(|event| event.set_content.as_ref()),
+            );
+        for content in contents {
+            for (role, entry) in content.roles() {
+                let (forms, sizes) = named.entry(entry.id.clone()).or_default();
+                forms.insert(content_form(self.encrypted, role));
+                sizes.insert(entry.size);
             }
         }
         let store = self.object_store();
         let mut missing = Vec::new();
-        for (id, form) in forms {
-            if sizes[&id].len() > 1 {
+        for (id, (forms, sizes)) in named {
+            if sizes.len() > 1 {
                 return Err(invalid(format!(
                     "object {id} has more than one declared size"
                 )));
@@ -539,26 +574,28 @@ impl ServedRepository {
                 missing.push(id);
                 continue;
             };
-            if sizes[&id].iter().any(|declared| *declared != size) {
+            if !sizes.contains(&size) {
                 return Err(invalid(format!(
                     "object {id} is {size} bytes, not its declared size"
                 )));
             }
-            match form {
-                Form::Plain | Form::Opaque => {}
-                Form::Salted => {
-                    let mut frame = SaltedFrame::default();
-                    self.copy_from(&store, &id, &mut frame)?;
-                    frame
-                        .finish()
-                        .map_err(|error| invalid(format!("object {id}: {error}")))?;
-                }
-                Form::Encrypted => {
-                    let mut frame = EncryptedFrameCheck::default();
-                    self.copy_from(&store, &id, &mut frame)?;
-                    frame
-                        .finish()
-                        .map_err(|error| invalid(format!("object {id}: {error}")))?;
+            for form in forms {
+                match form {
+                    Form::Plain | Form::Opaque => {}
+                    Form::Salted => {
+                        let mut frame = SaltedFrame::default();
+                        self.copy_from(&store, &id, &mut frame)?;
+                        frame
+                            .finish()
+                            .map_err(|error| invalid(format!("object {id}: {error}")))?;
+                    }
+                    Form::Encrypted => {
+                        let mut frame = EncryptedFrameCheck::default();
+                        self.copy_from(&store, &id, &mut frame)?;
+                        frame
+                            .finish()
+                            .map_err(|error| invalid(format!("object {id}: {error}")))?;
+                    }
                 }
             }
         }

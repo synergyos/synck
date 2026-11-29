@@ -49,7 +49,7 @@ use crate::repository::{
 };
 
 mod served;
-pub use served::{Acceptance, Accepted, PackEntry, Proposal, ServedRepository};
+pub use served::{Acceptance, Accepted, PackEntry, Proposal, ServedRepository, operation_key};
 
 pub const FORMAT_VERSION: u32 = 8;
 const MAX_PAYLOAD_BYTES: usize = HEADER_BYTES + synck_items::body_events::MAX_BODY_BYTES;
