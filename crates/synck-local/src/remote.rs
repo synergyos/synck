@@ -1202,7 +1202,7 @@ async fn clone_from_remote(
             Some((lock, read_held(&metadata)?, published))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            remove_clone_staging(destination)?;
+            remove_clone_staging(destination, nonempty)?;
             None
         }
         Err(error) => return Err(error).at("inspect clone metadata", &metadata),
@@ -1226,8 +1226,7 @@ async fn clone_from_remote(
     let (lock, mut held, published) = if let Some(resume) = resume {
         resume
     } else {
-        bootstrap_clone(&destination, &options, &identity, storage_mode).await?;
-        let lock = crate::repository::acquire_lock(&metadata, false)?;
+        let lock = bootstrap_clone(&destination, &options, &identity, storage_mode).await?;
         let held = read_held(&metadata)?;
         let path = metadata.join("config.json");
         let published = path.try_exists().at("inspect clone config", &path)?;
@@ -1292,8 +1291,9 @@ async fn clone_from_remote(
 const CLONE_STAGING: &str = ".synck-clone";
 
 /// A destination holding only the staging directory of a clone killed before
-/// publication is empty: drop the staging so the clone starts again.
-fn remove_clone_staging(destination: &Path) -> Result<()> {
+/// publication is empty: drop the staging so the clone starts again. A
+/// directory that is not such a staging, or whose clone still runs, refuses.
+fn remove_clone_staging(destination: &Path, nonempty: impl Fn() -> LocalError) -> Result<()> {
     let mut entries = match std::fs::read_dir(destination) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -1311,25 +1311,72 @@ fn remove_clone_staging(destination: &Path) -> Result<()> {
     if !entry.is_dir() || crate::repository::is_link_or_reparse(&entry) {
         return Ok(());
     }
+    // The building clone holds the staging lock until it publishes.
+    let _lock = match crate::repository::acquire_lock(&staging, false) {
+        Ok(lock) => lock,
+        Err(LocalError::Busy) => return Err(nonempty()),
+        // Killed before it created the lock: the staging is empty.
+        Err(LocalError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            if std::fs::read_dir(&staging)
+                .at("read clone staging", &staging)?
+                .next()
+                .is_some()
+            {
+                return Err(nonempty());
+            }
+            return std::fs::remove_dir(&staging).at("remove clone staging", &staging);
+        }
+        Err(error) => return Err(error),
+    };
+    for entry in std::fs::read_dir(&staging).at("read clone staging", &staging)? {
+        let name = entry.at("read clone staging", &staging)?.file_name();
+        if !is_clone_staging_entry(&name) {
+            return Err(nonempty());
+        }
+    }
     std::fs::remove_dir_all(&staging).at("remove clone staging", &staging)
 }
 
+/// The names `bootstrap_clone` creates, SQLite's side files included.
+fn is_clone_staging_entry(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let database = |base: &str| {
+        name.strip_prefix(base)
+            .is_some_and(|rest| ["", "-journal", "-wal", "-shm"].contains(&rest))
+    };
+    [
+        "lock",
+        crate::repository::MONITOR_LOCK_FILE,
+        "objects",
+        "tmp",
+        crate::commands::HELD_FILE,
+        CLONE_INTENT_FILE,
+    ]
+    .contains(&name)
+        || database("repository.sqlite3")
+        || database(OBJECT_STORE_FILE)
+}
+
 // Build inside the destination under another name so that a kill before
-// publication leaves nothing a retry cannot remove. Credentials are installed
-// only after publication.
+// publication leaves nothing a retry cannot remove. The staging lock, taken
+// first, tells a concurrent clone that this staging is not abandoned.
+// Credentials are installed only after publication.
 async fn bootstrap_clone(
     destination: &Path,
     options: &CloneOptions,
     identity: &RepositoryIdentity,
     storage_mode: StorageMode,
-) -> Result<()> {
+) -> Result<std::sync::Arc<crate::repository::RepositoryLock>> {
     let staging = destination.join(CLONE_STAGING);
     crate::portable::private_directory(&staging)?;
+    let path = staging.join("lock");
+    std::fs::write(&path, b"").at("create", &path)?;
+    let lock = crate::repository::acquire_lock(&staging, false)?;
     let result = async {
-        for name in ["lock", crate::repository::MONITOR_LOCK_FILE] {
-            let path = staging.join(name);
-            std::fs::write(&path, b"").at("create", &path)?;
-        }
+        let path = staging.join(crate::repository::MONITOR_LOCK_FILE);
+        std::fs::write(&path, b"").at("create", &path)?;
         for name in ["objects", "tmp"] {
             let path = staging.join(name);
             std::fs::create_dir(&path).at("create", &path)?;
@@ -1350,17 +1397,25 @@ async fn bootstrap_clone(
         let intent = staging.join(CLONE_INTENT_FILE);
         std::fs::write(&intent, serde_json::to_vec(options)?).at("write clone intent", &intent)?;
         crate::repository::sync_file(&intent)?;
-        crate::repository::sync_directory(&staging)?;
-        let metadata = destination.join(".synck");
-        crate::repository::rename_noreplace(&staging, &metadata)
-            .at("publish clone metadata", &metadata)?;
-        crate::repository::sync_directory(destination)
+        crate::repository::sync_directory(&staging)
     }
     .await;
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&staging);
     }
-    result
+    result?;
+    // Windows cannot rename a directory with an open file inside, so it
+    // publishes unlocked; a clone that takes the staging lock meanwhile makes
+    // the rename fail.
+    #[cfg(windows)]
+    drop(lock);
+    let metadata = destination.join(".synck");
+    crate::repository::rename_noreplace(&staging, &metadata)
+        .at("publish clone metadata", &metadata)?;
+    crate::repository::sync_directory(destination)?;
+    #[cfg(windows)]
+    let lock = crate::repository::acquire_lock(&metadata, false)?;
+    Ok(lock)
 }
 
 /// A retry after publication can find files from the initial checkout.

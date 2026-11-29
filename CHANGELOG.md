@@ -41,7 +41,8 @@ SQLite is the only container and protocol 2 the only transfer.
   create a cycle.
 - An interrupted clone can restart during initial setup, before it has
   downloaded history. Setup is built in `.synck-clone` inside the
-  destination, and the retry removes it; nothing is left beside it.
+  destination; a retry removes it unless a clone is still building it, and
+  nothing is left beside it.
 - Held-commit conflicts name the paths involved, including folders a held
   commit deleted, instead of item IDs.
 - Push uses the generation installed by pull and verifies recovered receipts

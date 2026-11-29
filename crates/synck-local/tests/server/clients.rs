@@ -994,3 +994,58 @@ async fn push_preserves_the_folder_trash_subtree_guard() {
         "{records:?}"
     );
 }
+
+#[tokio::test]
+async fn clone_removes_only_an_abandoned_staging_directory() {
+    let fixture = fixture().await;
+    let destination = fixture.parent.path().join("laptop");
+    let staging = destination.join(".synck-clone");
+    let clone = || {
+        synck(
+            fixture.parent.path(),
+            &fixture.writer,
+            &[
+                "clone",
+                &fixture.url,
+                destination.to_str().unwrap(),
+                "--author",
+                "laptop",
+            ],
+        )
+    };
+    let refused = |output: Output| {
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains("clone destination is not empty"),
+            "{error}"
+        );
+    };
+
+    // A directory of the user's that has the staging name.
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("notes.txt"), "mine").unwrap();
+    refused(clone());
+    assert_eq!(std::fs::read(staging.join("notes.txt")).unwrap(), b"mine");
+
+    // The staging of a clone still running.
+    std::fs::remove_file(staging.join("notes.txt")).unwrap();
+    std::fs::write(staging.join("lock"), "").unwrap();
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(staging.join("lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    refused(clone());
+    assert!(staging.join("lock").is_file());
+
+    // Abandoned, it goes.
+    drop(lock);
+    let output = clone();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!staging.exists());
+}
