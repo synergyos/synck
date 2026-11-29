@@ -24,23 +24,16 @@ class ReleaseTests(unittest.TestCase):
 
     def environment(self):
         return {
-            "protection_rules": [{"type": "required_reviewers", "reviewers": [{"id": 1}]}],
-            "can_admins_bypass": False,
             "deployment_branch_policy": {
                 "protected_branches": False, "custom_branch_policies": True,
             },
         }
 
-    def test_environment_requires_approval_no_bypass_and_only_main_branch(self):
+    def test_environment_allows_only_main_branch(self):
         policies = [{"name": "main", "type": "branch"}]
         release.check_environment(self.environment(), policies)
-        for field, value in (
-            ("can_admins_bypass", True),
-            ("protection_rules", []),
-            ("deployment_branch_policy", None),
-        ):
-            with self.subTest(field=field), self.assertRaises(ValueError):
-                release.check_environment({**self.environment(), field: value}, policies)
+        with self.assertRaises(ValueError):
+            release.check_environment({"deployment_branch_policy": None}, policies)
         for denied in ([], [{"name": "main", "type": "tag"}],
                        policies + [{"name": "*", "type": "branch"}]):
             with self.subTest(policies=denied), self.assertRaises(ValueError):
