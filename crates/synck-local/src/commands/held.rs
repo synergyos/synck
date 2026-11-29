@@ -267,16 +267,24 @@ impl Repository {
     /// Paths of `items` at this clone's HEAD, for a conflict report.
     pub(crate) async fn item_paths(&self, items: &[ItemId]) -> Result<Vec<String>> {
         let items: HashSet<&ItemId> = items.iter().collect();
-        let mut paths: Vec<String> = self
-            .build_committed_tree(true)
-            .await?
-            .into_iter()
-            .filter(|(_, node)| items.contains(&node.item_id))
-            .map(|(path, _)| path)
-            .collect();
+        let mut found = HashSet::new();
+        let mut paths = Vec::new();
+        // Items a held commit deleted have their path in the history before it.
+        let before = read_held(self.metadata_path())?.pushed_seq;
+        for tree in [
+            self.build_committed_tree(true).await?,
+            self.selected_tree_at(before).await?,
+        ] {
+            for (path, node) in tree {
+                if items.contains(&node.item_id) && found.insert(node.item_id.clone()) {
+                    paths.push(path);
+                }
+            }
+        }
         if paths.is_empty() {
             paths = items.iter().map(|item_id| item_id.to_string()).collect();
         }
+        paths.sort();
         Ok(paths)
     }
 

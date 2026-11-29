@@ -779,6 +779,14 @@ async fn remote_clone_retries_after_death_during_metadata_bootstrap() {
             "retry after point {point}: {}",
             String::from_utf8_lossy(&retried.stderr)
         );
+        // A retried clone leaves nothing of the killed one behind.
+        let mut names: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["clone", "origin", "state"], "point {point}");
+        assert!(!destination.join(".synck-clone").exists(), "point {point}");
         fs::remove_dir_all(&destination).unwrap();
     }
     running.abort();
