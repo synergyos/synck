@@ -165,6 +165,15 @@ pub fn apply_replica_item_event(
         item.item_subtype = item_subtype(&item.metadata_json)?;
         item.color_metadata = item_color_metadata_from_json(&item.metadata_json);
     }
+    // The source date belongs to the bytes: new content without metadata has
+    // none, where any other event without metadata leaves the map current.
+    if item.item_type == crate::file::ITEM_TYPE
+        && proposal.replaces_content()
+        && proposal.set_metadata.is_none()
+        && let Some(keys) = item.metadata_json.as_object_mut()
+    {
+        keys.remove(crate::file::SOURCE_MODIFIED_AT_KEY);
+    }
     set_record_title(&mut item, proposal)?;
     if proposal.replaces_content()
         && let Some(content) = &proposal.set_content
@@ -207,6 +216,14 @@ pub fn resolve_item_date(
             }
         }
         return (last_updated_at, "LAST_UPDATED_FALLBACK".to_string());
+    }
+    if item_type == crate::file::ITEM_TYPE
+        && let Some(timestamp) = metadata
+            .get(crate::file::SOURCE_MODIFIED_AT_KEY)
+            .and_then(serde_json::Value::as_str)
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw.trim()).ok())
+    {
+        return (timestamp.with_timezone(&Utc), "SOURCE_MODIFIED".to_string());
     }
     (last_updated_at, "LAST_UPDATED".to_string())
 }
@@ -346,6 +363,83 @@ mod tests {
         assert_eq!(projected.size, Some(42));
         assert_eq!(projected.color_metadata.as_deref(), Some("blue"));
         assert_eq!(projected.content_item_seq, Some(2));
+    }
+
+    #[test]
+    fn file_source_date_belongs_to_its_content_revision() {
+        let item_id = ItemId::new();
+        let now: DateTime<Utc> = "2026-11-29T10:00:00Z".parse().unwrap();
+        let event = |event_type: &str, metadata: Option<serde_json::Value>, byte: u8| {
+            let create = event_type == "FILE::CREATE";
+            EventProposal {
+                set_link: None,
+                merged_from: None,
+                item_id: Some(item_id.clone()),
+                event_type: event_type.to_string(),
+                set_metadata: metadata
+                    .map(|metadata| synck_vcs::metadata::MetadataRef::new(metadata).unwrap()),
+                set_content: Some(EventContent::bytes(ObjectId::from_digest([byte; 32]), 1)),
+                create_item: create.then(|| CreateItem {
+                    key: None,
+                    link: None,
+                    derived_from: None,
+                    item_type: "FILE".to_string(),
+                    parent_folder_id: None,
+                    name: Some("Report.pdf".to_string()),
+                }),
+                set_parent: None,
+                set_name: None,
+                set_tombstoned: None,
+                set_in_trash: None,
+                set_is_federated: None,
+                set_federation_stream_id: None,
+                base_seq: (!create).then_some(1),
+            }
+        };
+        let dated = serde_json::json!({"color_metadata": "blue",
+            "source_modified_at": "2020-05-06T07:08:09Z"});
+        let created = apply_replica_item_event(
+            None,
+            item_id.clone(),
+            1,
+            &event("FILE::CREATE", Some(dated), 1),
+            now,
+            "actor",
+        )
+        .unwrap();
+        assert_eq!(created.item_date_kind, "SOURCE_MODIFIED");
+        assert_eq!(created.item_date_at.to_rfc3339(), "2020-05-06T07:08:09+00:00");
+
+        // New bytes without a date: the older file's date is gone, the
+        // color stays.
+        let edited = apply_replica_item_event(
+            Some(created.clone()),
+            item_id.clone(),
+            2,
+            &event("FILE::SET_CONTENT", None, 2),
+            now,
+            "actor",
+        )
+        .unwrap();
+        assert_eq!(edited.item_date_kind, "LAST_UPDATED");
+        assert_eq!(edited.item_date_at, now);
+        assert_eq!(edited.color_metadata.as_deref(), Some("blue"));
+
+        let redated = apply_replica_item_event(
+            Some(created),
+            item_id.clone(),
+            2,
+            &event(
+                "FILE::SET_CONTENT",
+                Some(serde_json::json!({"source_modified_at": "2021-01-01T00:00:00+01:00"})),
+                3,
+            ),
+            now,
+            "actor",
+        )
+        .unwrap();
+        assert_eq!(redated.item_date_kind, "SOURCE_MODIFIED");
+        assert_eq!(redated.item_date_at.to_rfc3339(), "2020-12-31T23:00:00+00:00");
     }
 
     #[test]

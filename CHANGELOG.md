@@ -37,6 +37,9 @@ SQLite is the only container and protocol 2 the only transfer.
   under both sequence guards; an exact retry resolves to the first result.
 - `synck-convert` saves its conversion state compressed (zstd), so very large
   histories can resume.
+- A FILE's `source_modified_at`, the modified date of its bytes, is its item
+  date (`SOURCE_MODIFIED`); new content without one clears it, so an edit
+  never shows the older file's date.
 
 ## 0.4.0
 
