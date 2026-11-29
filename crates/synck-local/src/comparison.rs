@@ -155,7 +155,7 @@ impl Repository {
             .blob_id
             .as_ref()
             .ok_or_else(|| LocalError::Integrity("historical FILE has no object".to_string()))?;
-        self.ensure_content([(blob_id, path)])?;
+        self.ensure_content([(blob_id, path, size)])?;
         if size > TEXT_DIFF_MAX_BYTES {
             objects.copy_blob(blob_id, size, &mut std::io::sink())?;
             return Ok(FileBytes::TooLarge);
