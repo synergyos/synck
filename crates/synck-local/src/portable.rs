@@ -362,7 +362,7 @@ fn create_file(path: &Path) -> Result<File> {
     options.open(path).at("create private portable file", path)
 }
 
-fn private_directory(path: &Path) -> Result<()> {
+pub(crate) fn private_directory(path: &Path) -> Result<()> {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -1515,16 +1515,16 @@ impl PortableRepository {
                 }
                 let mut event: EventProposal = row.proposal()?;
                 let mut body_erased = false;
-                if let Some(content_id) = event
+                if let Some(reference) = event
                     .set_content
                     .as_ref()
-                    .and_then(|content| content.get("body"))
-                    .cloned()
+                    .and_then(|content| content.roles().get("body"))
                 {
-                    if self.on_demand || self.object_held(&content_id)? {
+                    if self.on_demand || self.object_held(&reference.id)? {
                         let context = format!("item {id} at revision {}", row.item_seq);
-                        let body = self.read_body_for(content_id.clone(), &context)?;
-                        let objects = BTreeMap::from([(content_id, body)]);
+                        let body =
+                            self.read_body_for(&reference.id, &context, Some(reference.size))?;
+                        let objects = BTreeMap::from([(reference.id.clone(), body)]);
                         synck_items::body_events::restore(
                             std::slice::from_mut(&mut event),
                             &objects,
@@ -1594,7 +1594,13 @@ impl PortableRepository {
         }
     }
 
-    fn ensure_content(&self, id: &ObjectId, context: &str, form: Form) -> Result<()> {
+    fn ensure_content(
+        &self,
+        id: &ObjectId,
+        context: &str,
+        form: Form,
+        size: Option<u64>,
+    ) -> Result<()> {
         if self.on_demand {
             let url = self.config.remote.as_deref().expect("on-demand origin");
             let store = crate::remote::Store::new(
@@ -1606,25 +1612,25 @@ impl PortableRepository {
             let _objects = (self.storage_mode() == StorageMode::Chunked)
                 .then(|| self.object_store().open_readonly())
                 .transpose()?;
-            store.ensure_content(url, [(id, context)], form)?;
+            store.ensure_content(url, [(id, context, size)], form)?;
         }
         Ok(())
     }
 
     pub fn read_body(&self, id: ObjectId) -> Result<Object> {
         let context = id.to_string();
-        self.read_body_for(id, &context)
+        self.read_body_for(&id, &context, None)
     }
 
-    fn read_body_for(&self, id: ObjectId, context: &str) -> Result<Object> {
-        self.ensure_content(&id, context, Form::Salted)?;
+    fn read_body_for(&self, id: &ObjectId, context: &str, size: Option<u64>) -> Result<Object> {
+        self.ensure_content(id, context, Form::Salted, size)?;
         let bytes = if self.storage_mode() == StorageMode::Chunked {
-            let size = self.object_store().blob_size(&id)?;
+            let size = self.object_store().blob_size(id)?;
             if size > MAX_PAYLOAD_BYTES as u64 {
                 return Err(corrupt("body exceeds size bound"));
             }
             let mut bytes = Vec::with_capacity(size as usize);
-            self.object_store().copy_blob(&id, size, &mut bytes)?;
+            self.object_store().copy_blob(id, size, &mut bytes)?;
             bytes
         } else {
             let dir = self
@@ -1639,14 +1645,14 @@ impl PortableRepository {
                 &self.root.join(".synck/objects").join(name),
             )?
         };
-        let object = Object::verify(&id, bytes).map_err(corrupt)?;
+        let object = Object::verify(id, bytes).map_err(corrupt)?;
         Ok(object)
     }
 
     /// Stream exact blob bytes. On error the caller must discard any partial
     /// output; publish extracted files only after this returns success.
     pub fn copy_blob(&self, id: &ObjectId, out: &mut dyn Write) -> Result<u64> {
-        self.ensure_content(id, id.as_str(), Form::Opaque)?;
+        self.ensure_content(id, id.as_str(), Form::Opaque, None)?;
         self.copy_stored_object(id, out)
     }
 
@@ -1673,8 +1679,7 @@ impl PortableRepository {
         let source = &item
             .content_roles
             .get("source")
-            .ok_or_else(|| corrupt("EMAIL has no source role"))?
-            .id;
+            .ok_or_else(|| corrupt("EMAIL has no source role"))?;
         let mailcal = &item.metadata_json["mailcal"];
         // A provider message has no source descriptor; its source is raw MIME.
         let format = match mailcal["source"]["format"]
@@ -1689,9 +1694,14 @@ impl PortableRepository {
         // Imported sources have the profile's size bound; refuse a forged size
         // before allocating an unbounded presentation buffer.
         let limit = crate::email_import::SOURCE_BYTES;
-        self.ensure_content(source, &format!("email {id}"), Form::Plain)?;
+        self.ensure_content(
+            &source.id,
+            &format!("email {id}"),
+            Form::Plain,
+            Some(source.size),
+        )?;
         self.copy_stored_object(
-            source,
+            &source.id,
             &mut BoundedEmailSource {
                 bytes: &mut bytes,
                 limit,
@@ -1734,7 +1744,12 @@ impl PortableRepository {
             Some(seq) => format!("item {id} at repository sequence {seq}"),
             None => format!("item {id}"),
         };
-        self.ensure_content(&blob, &context, Form::Plain)?;
+        self.ensure_content(
+            &blob,
+            &context,
+            Form::Plain,
+            expected_size.map(|size| size as u64),
+        )?;
         let name = destination
             .file_name()
             .and_then(|name| name.to_str())
@@ -1976,11 +1991,10 @@ impl PortableRepository {
                 "repository has an accepted commit with no position",
             ));
         }
-        let pushed = if self.on_demand {
-            crate::commands::read_held(&self.root.join(".synck"))?.pushed_seq
-        } else {
-            0
-        };
+        let held = self
+            .on_demand
+            .then(|| crate::commands::read_held(&self.root.join(".synck")))
+            .transpose()?;
         let mut sent = connection.prepare_cached(
             "SELECT operation_id = ?3 FROM vcs_commits WHERE repo_id = ?1 AND commit_id = ?2",
         )?;
@@ -2021,8 +2035,9 @@ impl PortableRepository {
             for commit in page {
                 // Pushed commits and commits installed from the origin both
                 // supply remote content. Held local commits alone do not.
-                let remote_backed = self.on_demand
-                    && (commit.repo_seq.is_some_and(|seq| seq <= pushed)
+                let remote_backed = if let Some(held) = &held {
+                    commit.repo_seq.is_some_and(|seq| seq <= held.pushed_seq)
+                        || held.confirmed.contains(&commit.commit_id)
                         || sent.query_row(
                             params![
                                 self.repo_id().as_str(),
@@ -2031,7 +2046,10 @@ impl PortableRepository {
                                 commit.commit_id.as_str(),
                             ],
                             |row| row.get::<_, Option<bool>>(0),
-                        )? == Some(true));
+                        )? == Some(true)
+                } else {
+                    false
+                };
                 let header = VerifyCommit::from(&commit);
                 let mut replay = verifier.begin_commit(&header);
                 self.storage.visit_commit_events(

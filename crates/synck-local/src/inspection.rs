@@ -338,7 +338,7 @@ impl Repository {
                     "historical FILE {item_id} has no authenticated content"
                 ))
             })?;
-        self.ensure_content([(&blob_id, file_name.as_str())])?;
+        self.ensure_content([(&blob_id, file_name.as_str(), size as u64)])?;
         let cache_root = prepare_historical_cache(cache_root)?;
         let root = Dir::open_ambient_dir(&cache_root, ambient_authority())
             .at("open historical cache root", &cache_root)?;

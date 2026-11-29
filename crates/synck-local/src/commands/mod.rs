@@ -888,19 +888,7 @@ impl Repository {
 
     /// The operation ID `commit_id` was appended with here.
     pub(crate) fn commit_operation_id(&self, commit_id: &CommitId) -> Result<String> {
-        let connection = self.storage().open_readonly().map_err(|error| {
-            LocalError::Invalid(format!("cannot read repository database: {error}"))
-        })?;
-        let operation_id: Option<String> = connection.query_row(
-            "SELECT operation_id FROM vcs_commits WHERE repo_id = ?1 AND commit_id = ?2",
-            params![
-                self.config().repo_id().as_str(),
-                synck_vcs::types::commit_id_to_digest_bytes(commit_id).as_slice()
-            ],
-            |row| row.get(0),
-        )?;
-        operation_id
-            .ok_or_else(|| LocalError::Integrity(format!("commit {commit_id} has no operation ID")))
+        commit_operation_id(self.storage(), self.repository_id(), commit_id)
     }
 
     pub(crate) fn operation_commit_id(&self, operation_id: &str) -> Result<Option<String>> {
@@ -925,4 +913,24 @@ impl Repository {
             })
             .transpose()
     }
+}
+
+pub(crate) fn commit_operation_id(
+    storage: &synck_vcs_sqlite::SqliteStorage,
+    repo_id: &RepoId,
+    commit_id: &CommitId,
+) -> Result<String> {
+    let connection = storage.open_readonly().map_err(|error| {
+        LocalError::Invalid(format!("cannot read repository database: {error}"))
+    })?;
+    let operation_id: Option<String> = connection.query_row(
+        "SELECT operation_id FROM vcs_commits WHERE repo_id = ?1 AND commit_id = ?2",
+        params![
+            repo_id.as_str(),
+            synck_vcs::types::commit_id_to_digest_bytes(commit_id).as_slice()
+        ],
+        |row| row.get(0),
+    )?;
+    operation_id
+        .ok_or_else(|| LocalError::Integrity(format!("commit {commit_id} has no operation ID")))
 }

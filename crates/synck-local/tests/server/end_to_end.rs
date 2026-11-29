@@ -471,3 +471,43 @@ async fn https_clone_resumes_staged_history_and_objects() {
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("destination is not empty"));
 }
+
+#[tokio::test]
+async fn pull_keeps_accepted_commits_interleaved_with_server_history() {
+    let mut fixture = fixture().await;
+    let proxy = Proxy::start(fixture.address());
+    fixture.url = fixture
+        .url
+        .replace(&fixture.address().to_string(), &proxy.address.to_string());
+    let token = &fixture.writer;
+    let clone = fixture.clone("laptop", true);
+
+    std::fs::write(clone.join("a"), "a").unwrap();
+    ok(&clone, token, &["commit", "-m", "Hold A"]);
+    std::fs::write(fixture.origin.join("r"), "r").unwrap();
+    ok(&fixture.origin, "", &["commit", "-m", "Publish R"]);
+    ok(&clone, token, &["pull"]);
+    std::fs::write(clone.join("b"), "b").unwrap();
+    ok(&clone, token, &["commit", "-m", "Hold B"]);
+
+    // Each new object takes a missing-objects response and then acceptance.
+    proxy.arm(b"/sync/proposals HTTP/1.1", 3);
+    let push = spawn(&clone, token, &["push"]);
+    proxy.wait_swallowed();
+    kill(push);
+    ok(&clone, token, &["pull"]);
+
+    // A later competing edit of B should withdraw only the new held edit.
+    std::fs::write(clone.join("b"), "mine").unwrap();
+    let mine = json(&clone, token, &["commit", "-m", "Edit B locally"])["commit_id"].clone();
+    ok(&fixture.origin, "", &["pull"]);
+    std::fs::write(fixture.origin.join("b"), "theirs").unwrap();
+    ok(&fixture.origin, "", &["commit", "-m", "Edit B centrally"]);
+    let pulled = json(&clone, token, &["pull"]);
+    assert_eq!(pulled["withdrawn"], serde_json::json!(["w1"]));
+    assert_eq!(
+        json(&clone, token, &["withdrawn"])["withdrawn"][0]["commit_id"],
+        mine
+    );
+    assert!(ok(&clone, token, &["log"]).contains("Hold B"));
+}

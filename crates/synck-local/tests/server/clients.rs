@@ -24,16 +24,20 @@ impl Drop for Running {
 
 /// Serve on `address` from a thread of its own, since the client blocks.
 pub(super) fn start(state: &Path, roots: &[PathBuf], address: SocketAddr) -> (Running, SocketAddr) {
+    let server = Server::open(state, roots).unwrap();
+    start_router(router(Arc::new(server)), address)
+}
+
+fn start_router(router: axum::Router, address: SocketAddr) -> (Running, SocketAddr) {
     let listener = std::net::TcpListener::bind(address).unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
-    let server = Server::open(state, roots).unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
     let thread = std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async move {
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            axum::serve(listener, router(Arc::new(server)))
+            axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     let _ = stopped.await;
                 })
@@ -686,5 +690,269 @@ async fn on_demand_clone_pulls_pushes_and_reads_typed_content() {
     assert_eq!(
         json(&laptop, token, &["fsck"])["remote_backed_objects"],
         serde_json::json!([unselected_ignore])
+    );
+}
+
+#[tokio::test]
+async fn clone_replays_a_move_out_and_folder_trash_in_one_commit() {
+    let fixture = fixture().await;
+    std::fs::create_dir(fixture.origin.join("folder")).unwrap();
+    std::fs::write(fixture.origin.join("folder/child"), "child").unwrap();
+    ok(
+        &fixture.origin,
+        "",
+        &["commit", "-m", "Add folder and child"],
+    );
+    std::fs::rename(
+        fixture.origin.join("folder/child"),
+        fixture.origin.join("child"),
+    )
+    .unwrap();
+    std::fs::remove_dir(fixture.origin.join("folder")).unwrap();
+    ok(
+        &fixture.origin,
+        "",
+        &["commit", "-m", "Move child and trash folder"],
+    );
+
+    let clone = fixture.clone("laptop", true);
+    assert_eq!(
+        std::fs::read_to_string(clone.join("child")).unwrap(),
+        "child"
+    );
+    assert!(!clone.join("folder").exists());
+}
+
+#[tokio::test]
+async fn pull_withdraws_the_held_move_that_would_create_a_cycle() {
+    let fixture = fixture().await;
+    for folder in ["a", "b"] {
+        std::fs::create_dir(fixture.origin.join(folder)).unwrap();
+        std::fs::write(fixture.origin.join(folder).join(folder), folder).unwrap();
+    }
+    ok(&fixture.origin, "", &["commit", "-m", "Add two folders"]);
+    let clone = fixture.clone("laptop", true);
+    let held =
+        json(&clone, &fixture.writer, &["mv", "a", "b/a", "-m", "Move a"])["commit_id"].clone();
+    ok(&fixture.origin, "", &["mv", "b", "a/b", "-m", "Move b"]);
+
+    // The moves cannot be merged in the working tree, but the held move
+    // must be withdrawn so the user can align the tree and retry.
+    let pull = synck(&clone, &fixture.writer, &["--json", "pull"]);
+    assert!(!pull.status.success());
+    let error: Value = serde_json::from_slice(&pull.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "CONFLICT", "{error}");
+    assert_eq!(
+        json(&clone, &fixture.writer, &["withdrawn"])["withdrawn"][0]["commit_id"],
+        held
+    );
+    assert_eq!(
+        json(&clone, &fixture.writer, &["status"])["held_commits"],
+        serde_json::json!([])
+    );
+    std::fs::rename(clone.join("b/a"), clone.join("a")).unwrap();
+    std::fs::rename(clone.join("b"), clone.join("a/b")).unwrap();
+    ok(&clone, &fixture.writer, &["pull"]);
+    assert!(clone.join("a/b/b").is_file());
+    assert!(!clone.join("b").exists());
+}
+
+/// Intercept the write side of a push after cloning and holding a change.
+async fn push_fixture(layer: impl FnOnce(axum::Router) -> axum::Router) -> Fixture {
+    let mut fixture = fixture().await;
+    fixture.stop();
+    let server = Server::open(&fixture.state, &[fixture.origin.clone()]).unwrap();
+    let (running, address) = start_router(
+        layer(router(Arc::new(server))),
+        "127.0.0.1:0".parse().unwrap(),
+    );
+    fixture.url = fixture
+        .url
+        .replace(&fixture.address().to_string(), &address.to_string());
+    fixture.running = running;
+    fixture
+}
+
+#[tokio::test]
+async fn push_uses_the_generation_of_the_history_it_pulled() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, StatusCode};
+    use axum::middleware::{Next, from_fn};
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use synck_sync::{Capabilities, ProposalPage, Refusal};
+
+    let generation = Arc::new(AtomicU8::new(0));
+    let replacement = uuid::Uuid::now_v7();
+    let fixture = push_fixture(|router| {
+        let generation = generation.clone();
+        router.layer(from_fn(
+            move |request: axum::extract::Request, next: Next| {
+                let generation = generation.clone();
+                async move {
+                    let path = request.uri().path();
+                    let phase = generation.load(Ordering::Acquire);
+                    if phase == 1 && path.ends_with("/history") {
+                        let response = next.run(request).await;
+                        generation.store(2, Ordering::Release);
+                        return response;
+                    }
+                    if phase == 2 {
+                        if path.ends_with("/capabilities") {
+                            let response = next.run(request).await;
+                            let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+                            let mut caps: Capabilities = synck_sync::decode(&bytes).unwrap();
+                            caps.latest.repository.generation = replacement;
+                            return axum::response::Response::new(Body::from(super::common::wire(
+                                &caps,
+                            )));
+                        }
+                        if request.method() == Method::PUT && path.contains("/uploads/") {
+                            let bytes = to_bytes(request.into_body(), synck_sync::MAX_PAGE_BYTES)
+                                .await
+                                .unwrap();
+                            let page: ProposalPage = synck_sync::decode(&bytes).unwrap();
+                            let refusal = if page.repository.generation == replacement {
+                                Refusal::Invalid // The client crossed generations.
+                            } else {
+                                Refusal::Generation
+                            };
+                            return axum::response::Response::builder()
+                                .status(StatusCode::CONFLICT)
+                                .body(Body::from(super::common::wire(&refusal)))
+                                .unwrap();
+                        }
+                    }
+                    next.run(request).await
+                }
+            },
+        ))
+    })
+    .await;
+    let clone = fixture.clone("laptop", true);
+    std::fs::write(clone.join("brief.txt"), "held").unwrap();
+    ok(&clone, &fixture.writer, &["commit", "-m", "Hold a change"]);
+    generation.store(1, Ordering::Release);
+
+    let push = synck(&clone, &fixture.writer, &["push"]);
+    let error = String::from_utf8_lossy(&push.stderr);
+    assert!(
+        !push.status.success() && error.contains("GENERATION"),
+        "{error}"
+    );
+    assert_eq!(
+        json(&clone, &fixture.writer, &["status"])["held_commits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn push_checks_the_recovered_receipt_request_digest() {
+    use axum::body::Body;
+    use axum::middleware::{Next, from_fn};
+    use synck_sync::Receipt;
+    use synck_vcs::types::{CommitId, sha256_digest_from_digest_bytes};
+
+    let fixture = push_fixture(|router| {
+        router.layer(from_fn(
+            |request: axum::extract::Request, next: Next| async move {
+                if let Some((_, operation_id)) = request.uri().path().rsplit_once("/receipts/") {
+                    let receipt = Receipt {
+                        operation_id: operation_id.into(),
+                        request_digest: sha256_digest_from_digest_bytes(&[7; 32]).unwrap(),
+                        commit_id: CommitId::parse(operation_id).unwrap(),
+                        accepted_at: chrono::Utc::now(),
+                        published: None,
+                    };
+                    return axum::response::Response::new(Body::from(super::common::wire(
+                        &receipt,
+                    )));
+                }
+                next.run(request).await
+            },
+        ))
+    })
+    .await;
+    let clone = fixture.clone("laptop", true);
+    std::fs::write(clone.join("brief.txt"), "held").unwrap();
+    ok(&clone, &fixture.writer, &["commit", "-m", "Hold a change"]);
+
+    let push = synck(&clone, &fixture.writer, &["push"]);
+    let error = String::from_utf8_lossy(&push.stderr);
+    assert!(
+        !push.status.success() && error.contains("receipt does not match pending request"),
+        "push status {}, stderr {error}",
+        push.status
+    );
+    assert_eq!(
+        json(&clone, &fixture.writer, &["status"])["held_commits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn push_preserves_the_folder_trash_subtree_guard() {
+    use axum::body::{Body, to_bytes};
+    use axum::middleware::{Next, from_fn};
+    use synck_sync::{ProposalPage, ProposalRecord};
+
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fixture = push_fixture(|router| {
+        let records = records.clone();
+        router.layer(from_fn(
+            move |request: axum::extract::Request, next: Next| {
+                let records = records.clone();
+                async move {
+                    if request.uri().path().contains("/uploads/") {
+                        let (parts, body) = request.into_parts();
+                        let bytes = to_bytes(body, synck_sync::MAX_PAGE_BYTES).await.unwrap();
+                        let page: ProposalPage = synck_sync::decode(&bytes).unwrap();
+                        records.lock().unwrap().extend(page.records);
+                        return next
+                            .run(axum::extract::Request::from_parts(parts, Body::from(bytes)))
+                            .await;
+                    }
+                    next.run(request).await
+                }
+            },
+        ))
+    })
+    .await;
+    std::fs::create_dir(fixture.origin.join("folder")).unwrap();
+    std::fs::write(fixture.origin.join("folder/child"), "child").unwrap();
+    ok(
+        &fixture.origin,
+        "",
+        &["commit", "-m", "Add folder and child"],
+    );
+    let clone = fixture.clone("laptop", true);
+    let ids: Vec<String> = rusqlite::Connection::open(clone.join(".synck/repository.sqlite3"))
+        .unwrap()
+        .prepare("SELECT item_id FROM vcs_items WHERE name IN ('folder', 'child') ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    std::fs::remove_dir_all(clone.join("folder")).unwrap();
+    ok(
+        &clone,
+        &fixture.writer,
+        &["commit", "-m", "Trash the folder"],
+    );
+    ok(&clone, &fixture.writer, &["push"]);
+
+    let records = records.lock().unwrap();
+    assert!(
+        matches!(records.as_slice(), [..,
+        ProposalRecord::SubtreeGuardStart { root_item_id, require_empty_live_descendants: false, descendant_count: 1 },
+        ProposalRecord::SubtreeGuardDescendant(synck_sync::ItemHead { item_id, head_seq: 1 }),
+    ] if root_item_id.as_str() == ids[1] && item_id.as_str() == ids[0]),
+        "{records:?}"
     );
 }

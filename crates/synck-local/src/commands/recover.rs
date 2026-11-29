@@ -528,12 +528,13 @@ impl Repository {
     }
 
     pub(super) fn validate_recover_objects(&self, intent: &RecoverIntent) -> Result<()> {
-        self.ensure_content(
-            intent
-                .items
-                .iter()
-                .filter_map(|item| Some((item.blob_id.as_ref()?, item.path.as_str()))),
-        )?;
+        self.ensure_content(intent.items.iter().filter_map(|item| {
+            Some((
+                item.blob_id.as_ref()?,
+                item.path.as_str(),
+                item.size? as u64,
+            ))
+        }))?;
         for item in &intent.items {
             if item.item_type != "FILE" {
                 continue;

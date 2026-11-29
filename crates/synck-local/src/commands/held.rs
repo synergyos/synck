@@ -42,6 +42,12 @@ pub(crate) struct Held {
     /// An HTTPS clone's verified position in the server's history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) remote: Option<synck_sync::Cursor>,
+    /// Local commits beyond the contiguous prefix that the authority accepted.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) confirmed: BTreeSet<CommitId>,
+    /// Guards prepared with a pending local operation, keyed by its operation ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) subtree_guards: BTreeMap<String, Vec<SubtreeClosureGuard>>,
     /// Keep the server's content on demand instead of downloading it with history.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) on_demand: bool,
@@ -303,6 +309,31 @@ impl Repository {
         Ok(Ok(()))
     }
 
+    // Keep the exact proposal guards before the commit can become pending.
+    // They do not belong to the commit header or its history envelopes.
+    pub(super) fn keep_remote_guards(
+        &self,
+        operation_id: &str,
+        guards: &[SubtreeClosureGuard],
+    ) -> Result<()> {
+        if self.remote().is_none() {
+            return Ok(());
+        }
+        let mut held = read_held(self.metadata_path())?;
+        if (guards.is_empty() && !held.subtree_guards.contains_key(operation_id))
+            || self.operation_commit_id(operation_id)?.is_some()
+        {
+            return Ok(());
+        }
+        if guards.is_empty() {
+            held.subtree_guards.remove(operation_id);
+        } else {
+            held.subtree_guards
+                .insert(operation_id.into(), guards.to_vec());
+        }
+        write_held(self.metadata_path(), &held)
+    }
+
     /// The origin moved `items` past the held commits. Withdraw the first held
     /// commit that changes one of them and every later one, keeping those
     /// before it, until the origin's newer commits replay. Returns the labels
@@ -410,16 +441,24 @@ impl Repository {
                 }
             }
             let head = crate::repository::head_repo_seq(&storage, repo_id)?;
-            let held = read_held(self.metadata_path())?;
+            let mut held = read_held(self.metadata_path())?;
+            if keeps {
+                if !held.subtree_guards.is_empty() {
+                    for id in withdrawn {
+                        let id = CommitId::parse(id)
+                            .map_err(|err| LocalError::Integrity(err.to_string()))?;
+                        held.subtree_guards.remove(&self.commit_operation_id(&id)?);
+                    }
+                }
+            } else {
+                held.pushed_seq = head;
+                held.confirmed.clear();
+                held.subtree_guards.clear();
+            }
             let unwind = Unwind {
                 commits: withdrawn.to_vec(),
                 baseline: baseline.unwrap_or(head),
-                // Commits through `pushed_seq` precede every held one, so they
-                // keep their sequences.
-                held: Held {
-                    pushed_seq: if keeps { held.pushed_seq } else { head },
-                    ..held
-                },
+                held,
             };
             rusqlite::Connection::open(storage.path())?.query_row(
                 "PRAGMA journal_mode=WAL",
@@ -459,6 +498,14 @@ impl Repository {
         self.local_db()
             .open_writable()?
             .execute("DELETE FROM local_projection_state", [])?;
+        // Rebuilt history can reuse a discarded commit's sequence. Drop the
+        // historical roots derived from the old ordering before clearing the intent.
+        let state = self.storage().state_index_path();
+        match std::fs::remove_file(&state) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).at("discard historical state cache", &state),
+        }
         self.advance_baseline(unwind.baseline)?;
         self.clear_intent(UNWIND_INTENT_NAME)
     }
@@ -507,10 +554,12 @@ impl Repository {
                 let sent = if self.remote().is_some() {
                     // Commits taken in from the server were appended with
                     // their commit ID as operation ID; local ones never are.
-                    self.core()
-                        .get_commit_by_operation_id(repo_id.clone(), commit.commit_id.as_str())
-                        .await?
-                        .is_some_and(|replayed| replayed.commit_id == commit.commit_id)
+                    held.confirmed.contains(&commit.commit_id)
+                        || self
+                            .core()
+                            .get_commit_by_operation_id(repo_id.clone(), commit.commit_id.as_str())
+                            .await?
+                            .is_some_and(|replayed| replayed.commit_id == commit.commit_id)
                 } else {
                     origin
                         .get_commit(repo_id.clone(), commit.commit_id.clone())
