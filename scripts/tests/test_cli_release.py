@@ -207,9 +207,16 @@ class ReleaseTests(unittest.TestCase):
             "# Changelog\n\nIntro.\n\n## 1.3.0\n\nFormat 9.\n\n### CLI\n\n- New.\n\n"
             "## 1.2.3\n\nOld.\n"
         )
-        summary = "What 1.3.0 is. See [rules](docs/rules.md) and [site](https://example.org).\n"
+        summary = (
+            "What 1.3.0 is. See [rules](docs/rules.md)\nand [site](https://example.org).\n\n"
+            "- One wrapped\n  item.\n- Two.\n\n```sh\nsynck a\nsynck b\n```\n"
+        )
         notes = release.release_notes(summary, changelog, "1.3.0", "abc123", signed=False)
         self.assertTrue(notes.startswith("What 1.3.0 is."))
+        # GitHub shows each newline: wrapped lines join, blocks and code stay.
+        self.assertIn("docs/rules.md) and [site]", notes)
+        self.assertIn("\n\n- One wrapped item.\n- Two.\n\n```sh\nsynck a\nsynck b\n```", notes)
+        self.assertNotIn("put it\non `PATH`", notes)
         self.assertIn("\n\n## Changes\n\nFormat 9.\n\n### CLI\n\n- New.\n\n## Install\n", notes)
         self.assertNotIn("Old.", notes)
         self.assertIn(
