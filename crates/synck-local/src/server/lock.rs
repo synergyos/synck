@@ -258,9 +258,10 @@ fn sync_parent(path: &Path) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::State("state root has no parent".to_string()))?;
-    File::open(parent)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| Error::filesystem("sync state-root parent", parent, error))
+    // Windows opens a directory only with backup semantics; plain File::open
+    // is refused there.
+    crate::repository::sync_directory(parent)?;
+    Ok(())
 }
 
 #[cfg(test)]
