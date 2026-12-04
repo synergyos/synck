@@ -522,7 +522,9 @@ JSON in `vectors/names.json`.
 
 A proposed portable spelling normalizes NFC, replaces each forbidden character
 and each unassigned code point with `_`, truncates on a UTF-8 boundary to 255
-bytes, strips trailing ASCII spaces/dots, substitutes `_` for an empty result, and
+bytes, keeping a final extension of a dot and 1 to 16 ASCII letters or digits
+after a nonempty stem by truncating and stripping the stem instead, strips trailing ASCII
+spaces/dots, substitutes `_` for an empty result, and
 prefixes device and reserved names with `_`, truncating and stripping again when
 the prefix overflows. The order matters: truncation can expose a reserved name or
 leave nothing. For sibling collisions append

@@ -760,6 +760,8 @@ def new_names():
         ("truncation exposes the control directory", ".synck" + " " * 300 + "x", False, "_.synck"),
         ("truncation leaves nothing", " " * 300 + "x", False, "_"),
         ("device name prefix overflows", "CON." + "a" * 251, False, "_CON." + "a" * 250),
+        ("truncation keeps the extension", "a" * 300 + ".pdf", False, "a" * 251 + ".pdf"),
+        ("truncation strips the stem end", "a" * 250 + " " * 10 + ".pdf", False, "a" * 250 + ".pdf"),
     ]
     generated = {name for _, name, _, _ in additions}
     cases = [c for c in load("names.json")["cases"] if c["name"] not in generated]
