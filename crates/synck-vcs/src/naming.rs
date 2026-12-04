@@ -239,9 +239,36 @@ pub fn portable_name(name: &str) -> String {
 }
 
 /// Truncation can expose trailing spaces and dots, so strip them after it.
+/// A name over the limit keeps its file extension and loses the end of its
+/// stem, so the repaired file still opens with the same application.
 fn fit_name(name: &mut String) {
-    truncate_name(name, MAX_NAME_BYTES);
+    if name.len() > MAX_NAME_BYTES {
+        let extension = file_extension(name);
+        let mut stem = name[..name.len() - extension.len()].to_string();
+        truncate_name(&mut stem, MAX_NAME_BYTES - extension.len());
+        let stem = stem.trim_end_matches([' ', '.']);
+        if stem.is_empty() {
+            truncate_name(name, MAX_NAME_BYTES);
+        } else {
+            *name = format!("{stem}{extension}");
+        }
+    }
     name.truncate(name.trim_end_matches([' ', '.']).len());
+}
+
+/// `.pdf` in `report.pdf`: a final dot and 1 to 16 ASCII letters or digits,
+/// after a nonempty stem. Anything else is not treated as an extension.
+fn file_extension(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(dot)
+            if dot > 0
+                && (2..=17).contains(&(name.len() - dot))
+                && name[dot + 1..].bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            &name[dot..]
+        }
+        _ => "",
+    }
 }
 
 /// In an encrypted repository a tree item's name is its tag: `tag:` and the 64
