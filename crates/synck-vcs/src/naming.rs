@@ -281,9 +281,11 @@ pub const NAME_TAG_PREFIX: &str = "tag:";
 /// have equal tags, so siblings compare tags as they compare name keys.
 pub fn name_tag(key: &[u8; 32], name: &str) -> Result<String, NameError> {
     let name_key = compute_name_key(name)?;
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
-    let tag = ring::hmac::sign(&key, name_key.as_bytes());
-    Ok(format!("{NAME_TAG_PREFIX}{}", hex::encode(tag.as_ref())))
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key");
+    mac.update(name_key.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    Ok(format!("{NAME_TAG_PREFIX}{}", hex::encode(tag)))
 }
 
 pub fn is_name_tag(name: &str) -> bool {

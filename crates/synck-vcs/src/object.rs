@@ -2,7 +2,6 @@
 //!
 //! An object's ID is always SHA-256 of its stored bytes. The repository and the
 //! role select the form, never the bytes: a PLAIN file may begin with any magic.
-use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
 use crate::types::{ObjectId, RepoId};
@@ -326,9 +325,7 @@ impl Header {
         let mut bytes = [0; HEADER_BYTES];
         bytes[..PREFIX.len()].copy_from_slice(PREFIX);
         bytes[PREFIX.len()] = UTF8_CODEC;
-        SystemRandom::new()
-            .fill(&mut bytes[PREFIX.len() + 1..])
-            .map_err(|_| ObjectError::Random)?;
+        getrandom::fill(&mut bytes[PREFIX.len() + 1..]).map_err(|_| ObjectError::Random)?;
         Ok(Self(bytes))
     }
 

@@ -23,7 +23,10 @@ hex.workspace = true
 async-trait.workspace = true
 serde_json_canonicalizer = "0.3.1"
 unicode-normalization = "=0.1.26"
-ring = "0.17"
+hmac = "0.12"
+# Random object salts. On wasm32-unknown-unknown the consumer enables
+# getrandom's `wasm_js` feature (getrandom 0.4; no cfg flag needed).
+getrandom = "0.4"
 
 [dev-dependencies]
 tokio.workspace = true
