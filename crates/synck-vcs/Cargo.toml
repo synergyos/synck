@@ -12,7 +12,6 @@ rust-version.workspace = true
 default = []
 
 [dependencies]
-tokio.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -25,6 +24,9 @@ async-trait.workspace = true
 serde_json_canonicalizer = "0.3.1"
 unicode-normalization = "=0.1.26"
 ring = "0.17"
+
+[dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true
