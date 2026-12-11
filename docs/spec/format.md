@@ -986,8 +986,12 @@ messages use counts and source account, never message subjects or addresses.
 
 A chat's kind says who answers. In a `ROOM` or a `DIRECT` chat no AI answers.
 An `AGENT` chat holds one or more people and one AI, its `assistant_id`, which
-answers every message. `ASSISTANT_DIRECT` is one person and an assistant, kept
-for the chats that already use it.
+answers every message. In an `AGENT` chat, `assistant_id` is the principal
+key of the identity the AI acts as, such as `user:<tenant_id>:<user_id>` for
+a person's own agent or for an agent user, so the record says who spoke
+wherever it is read. It never changes; how each turn was answered (provider,
+model, reasoning) is in that message's `revision`. `ASSISTANT_DIRECT` is one
+person and an assistant, kept for the chats that already use it.
 
 A CHAT's map holds, beside `title`, these keys of the CHAT family:
 
