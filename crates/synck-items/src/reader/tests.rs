@@ -51,6 +51,29 @@ fn json_body(body: &str) -> Option<EventContent> {
     Some(roles)
 }
 
+fn rejected(reader: &mut ItemReader, event: &EventProposal) -> bool {
+    let item_seq = reader.latest_item_seq() + 1;
+    reader
+        .apply(
+            event,
+            ReadContext {
+                item_seq,
+                created_at: now(),
+                occurred_at: None,
+                author: "alice",
+                committer: "alice",
+            },
+        )
+        .is_err()
+}
+fn role(name: &str, id: &str) -> Option<EventContent> {
+    let entry = synck_vcs::types::ContentRef {
+        id: ObjectId::parse(id).unwrap(),
+        size: 9,
+    };
+    Some(EventContent::new(BTreeMap::from([(name.to_string(), entry)])).unwrap())
+}
+
 fn row<'a>(snapshot: &'a ReadableItem, family: &str, seq: i64) -> &'a ReadableSubitem {
     snapshot
         .subitems
@@ -402,7 +425,7 @@ fn an_erased_payload_reads_as_missing_in_a_chat_and_its_subitems() {
 }
 
 #[test]
-fn a_chat_reads_its_profile_assistants_and_participants_from_its_map() {
+fn a_chat_reads_its_profile_assistants_participants_and_tool_calls() {
     let (mut reader, id) = create("CHAT");
     let alice = "user:t1:alice";
     let bob = "user:t1:bob";
@@ -471,6 +494,101 @@ fn a_chat_reads_its_profile_assistants_and_participants_from_its_map() {
         .map(|n| (format!("user:t1:u{n}"), json!("MEMBER")))
         .collect();
     assert!(refused(json!({"participants": crowd})));
+    // A tool call belongs to an AGENT chat.
+    let call = json!({"meta": {"ai_run_id": "run-1", "tool": "shell", "where": "box",
+                               "kind": "READ", "state": "RUNNING"}});
+    let call = event(&id, "CHAT::TOOL_CALL::CREATE", call, role("arguments", A));
+    assert!(rejected(&mut reader, &call));
+
+    // An AGENT chat: its people, a tool call decided by one of them, and the
+    // AI's answer with what its turn used.
+    let (mut reader, id) = create("CHAT");
+    let (alice, bob) = ("user:t1:alice", "user:t1:bob");
+    let profile = json!({"chat_kind": "AGENT", "assistant_id": "a1",
+                         "approval_mode": "ASK_FIRST", "model": "m", "skills": ["s"],
+                         "access": {}});
+    let mut people = profile.clone();
+    people["participants"] = json!({alice: "OWNER", bob: "MEMBER"});
+    let call = json!({"ai_run_id": "run-1", "tool": "shell", "where": "box", "kind": "WRITE"});
+    let with_state = |state: &str| {
+        let mut meta = call.clone();
+        meta["state"] = json!(state);
+        meta
+    };
+    let mut completed = with_state("COMPLETED");
+    completed["duration_ms"] = json!(120);
+    let ai = json!({"meta": {"assistant_id": "a1", "ai_run_id": "run-1",
+                             "revision": {"model": "m", "approval_mode": "ASK_FIRST",
+                                          "input_tokens": 10, "output_tokens": 5}}});
+    for (event_type, metadata, content, author) in [
+        ("CHAT::SET_PROFILE", profile, None, "alice"),
+        ("CHAT::UPSERT_USER_PARTICIPANT", people, None, "alice"),
+        (
+            "CHAT::MESSAGE::CREATE",
+            json!({}),
+            json_body("Tidy up"),
+            "alice",
+        ),
+        (
+            "CHAT::TOOL_CALL::CREATE",
+            json!({"meta": with_state("WAITING")}),
+            role("arguments", A),
+            "assistant:a1",
+        ),
+        (
+            "CHAT::TOOL_CALL::SET_METADATA",
+            json!({"item_seq": 5, "meta": with_state("APPROVED")}),
+            None,
+            "bob",
+        ),
+        (
+            "CHAT::TOOL_CALL::SET_CONTENT",
+            json!({"item_seq": 5, "meta": completed}),
+            role("result", B),
+            "assistant:a1",
+        ),
+        (
+            "CHAT::MESSAGE::CREATE",
+            ai,
+            json_body("Done."),
+            "assistant:a1",
+        ),
+    ] {
+        apply(
+            &mut reader,
+            &event(&id, event_type, metadata, content),
+            author,
+        );
+    }
+    let snapshot = reader.snapshot().unwrap();
+    let chat = snapshot.chat.as_ref().unwrap();
+    assert_eq!(chat.profile.as_ref().unwrap().chat_kind, "AGENT");
+    assert_eq!(chat.participants.len(), 2);
+    let tool = row(&snapshot, "CHAT::TOOL_CALL", 5);
+    assert_eq!(tool.created_by, "assistant:a1");
+    assert_eq!(tool.metadata["state"], "COMPLETED");
+    assert_eq!(tool.latest_position.seq, 7);
+    assert_eq!(tool.content["arguments"]["id"], A);
+    assert_eq!(tool.content["result"]["id"], B);
+    let answer = row(&snapshot, "CHAT::MESSAGE", 8);
+    assert_eq!(answer.sender_id.as_deref(), Some("assistant:a1"));
+    assert_eq!(answer.metadata["revision"]["output_tokens"], 5);
+
+    let mut wrong = with_state("RUNNING");
+    wrong["kind"] = json!("EXECUTE");
+    let wrong = event(
+        &id,
+        "CHAT::TOOL_CALL::CREATE",
+        json!({"meta": wrong}),
+        role("arguments", A),
+    );
+    assert!(rejected(&mut reader, &wrong));
+    let (mut fresh, fresh_id) = create("CHAT");
+    let mode = json!({"chat_kind": "AGENT", "assistant_id": "a1", "approval_mode": "SOMETIMES"});
+    assert!(rejected(
+        &mut fresh,
+        &event(&fresh_id, "CHAT::SET_PROFILE", mode, None)
+    ));
 }
 
 #[test]

@@ -25,6 +25,7 @@ pub enum SubitemKind {
     ChatMessageFileRef,
     ChatFile,
     ChatFileFolder,
+    ChatToolCall,
     EmailAttachment,
 }
 
@@ -37,6 +38,7 @@ impl SubitemKind {
             "MESSAGE.FILE_REF" => Some(SubitemKind::ChatMessageFileRef),
             "FILE" => Some(SubitemKind::ChatFile),
             "FILE_FOLDER" => Some(SubitemKind::ChatFileFolder),
+            "TOOL_CALL" => Some(SubitemKind::ChatToolCall),
             "ATTACHMENT" => Some(SubitemKind::EmailAttachment),
             _ => None,
         }
@@ -49,7 +51,8 @@ impl SubitemKind {
             | SubitemKind::ChatAttachment
             | SubitemKind::ChatMessageFileRef
             | SubitemKind::ChatFile
-            | SubitemKind::ChatFileFolder => "CHAT",
+            | SubitemKind::ChatFileFolder
+            | SubitemKind::ChatToolCall => "CHAT",
             SubitemKind::EmailAttachment => "EMAIL",
         }
     }
@@ -62,6 +65,7 @@ impl SubitemKind {
             SubitemKind::ChatMessageFileRef => "CHAT::MESSAGE.FILE_REF::CREATE",
             SubitemKind::ChatFile => "CHAT::FILE::CREATE",
             SubitemKind::ChatFileFolder => "CHAT::FILE_FOLDER::CREATE",
+            SubitemKind::ChatToolCall => "CHAT::TOOL_CALL::CREATE",
             SubitemKind::EmailAttachment => "EMAIL::ATTACHMENT::CREATE",
         }
     }
@@ -74,6 +78,7 @@ impl SubitemKind {
             SubitemKind::ChatMessageFileRef => "CHAT::MESSAGE.FILE_REF::SET_METADATA",
             SubitemKind::ChatFile => "CHAT::FILE::SET_METADATA",
             SubitemKind::ChatFileFolder => "CHAT::FILE_FOLDER::SET_METADATA",
+            SubitemKind::ChatToolCall => "CHAT::TOOL_CALL::SET_METADATA",
             SubitemKind::EmailAttachment => "EMAIL::ATTACHMENT::SET_METADATA",
         }
     }
@@ -84,6 +89,7 @@ impl SubitemKind {
             SubitemKind::ChatMessageReaction => Some("CHAT::MESSAGE.REACTION::SET_CONTENT"),
             SubitemKind::ChatAttachment => Some("CHAT::MESSAGE.ATTACHMENT::SET_CONTENT"),
             SubitemKind::ChatFile => Some("CHAT::FILE::SET_CONTENT"),
+            SubitemKind::ChatToolCall => Some("CHAT::TOOL_CALL::SET_CONTENT"),
             SubitemKind::ChatMessageFileRef => None,
             SubitemKind::ChatFileFolder => None,
             _ => None,
@@ -98,6 +104,7 @@ impl SubitemKind {
             SubitemKind::ChatMessageFileRef => "CHAT::MESSAGE.FILE_REF::TRASH",
             SubitemKind::ChatFile => "CHAT::FILE::TRASH",
             SubitemKind::ChatFileFolder => "CHAT::FILE_FOLDER::TRASH",
+            SubitemKind::ChatToolCall => "CHAT::TOOL_CALL::TRASH",
             SubitemKind::EmailAttachment => "EMAIL::ATTACHMENT::TRASH",
         }
     }
@@ -110,6 +117,7 @@ impl SubitemKind {
             SubitemKind::ChatMessageFileRef => "CHAT::MESSAGE.FILE_REF::RESTORE",
             SubitemKind::ChatFile => "CHAT::FILE::RESTORE",
             SubitemKind::ChatFileFolder => "CHAT::FILE_FOLDER::RESTORE",
+            SubitemKind::ChatToolCall => "CHAT::TOOL_CALL::RESTORE",
             SubitemKind::EmailAttachment => "EMAIL::ATTACHMENT::RESTORE",
         }
     }
@@ -122,6 +130,7 @@ impl SubitemKind {
             SubitemKind::ChatMessageFileRef => "CHAT::MESSAGE.FILE_REF::TOMBSTONE",
             SubitemKind::ChatFile => "CHAT::FILE::TOMBSTONE",
             SubitemKind::ChatFileFolder => "CHAT::FILE_FOLDER::TOMBSTONE",
+            SubitemKind::ChatToolCall => "CHAT::TOOL_CALL::TOMBSTONE",
             SubitemKind::EmailAttachment => "EMAIL::ATTACHMENT::TOMBSTONE",
         }
     }
@@ -199,13 +208,14 @@ pub enum SubitemEventVerb {
 }
 
 pub fn match_subitem_event(event_type: &str) -> Option<(SubitemKind, SubitemVerb)> {
-    const KINDS: [SubitemKind; 7] = [
+    const KINDS: [SubitemKind; 8] = [
         SubitemKind::ChatMessage,
         SubitemKind::ChatMessageReaction,
         SubitemKind::ChatAttachment,
         SubitemKind::ChatMessageFileRef,
         SubitemKind::ChatFile,
         SubitemKind::ChatFileFolder,
+        SubitemKind::ChatToolCall,
         SubitemKind::EmailAttachment,
     ];
 
@@ -235,13 +245,14 @@ pub fn match_subitem_event(event_type: &str) -> Option<(SubitemKind, SubitemVerb
 }
 
 pub fn classify_subitem_event(event_type: &str) -> Option<(SubitemKind, SubitemEventVerb)> {
-    const KINDS: [SubitemKind; 7] = [
+    const KINDS: [SubitemKind; 8] = [
         SubitemKind::ChatMessage,
         SubitemKind::ChatMessageReaction,
         SubitemKind::ChatAttachment,
         SubitemKind::ChatMessageFileRef,
         SubitemKind::ChatFile,
         SubitemKind::ChatFileFolder,
+        SubitemKind::ChatToolCall,
         SubitemKind::EmailAttachment,
     ];
 
@@ -956,7 +967,25 @@ pub fn parse_chat_profile_event(meta: &serde_json::Value) -> Result<ChatProfileE
                 return Err("ASSISTANT_DIRECT profile forbids room_key".to_string());
             }
         }
-        _ => return Err("chat_kind must be ROOM, DIRECT, or ASSISTANT_DIRECT".to_string()),
+        // People and one AI that answers every message; the people are the
+        // chat's `participants`, as in a ROOM.
+        "AGENT" => {
+            if human_a_principal_key.is_some()
+                || human_b_principal_key.is_some()
+                || assistant_id.is_none()
+            {
+                return Err(
+                    "AGENT profile requires assistant_id and forbids human principal keys"
+                        .to_string(),
+                );
+            }
+            if room_key.is_some() {
+                return Err("AGENT profile forbids room_key".to_string());
+            }
+        }
+        _ => {
+            return Err("chat_kind must be ROOM, DIRECT, ASSISTANT_DIRECT or AGENT".to_string());
+        }
     }
 
     Ok(ChatProfileEvent {

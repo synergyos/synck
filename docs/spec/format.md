@@ -449,7 +449,8 @@ Each event holds only the fields the core table gives it, with these additions:
   `primary_human_editor_id` (null, or a member of that array). Any other key is
   rejected.
 - `FOLDER::CREATE` carries no content, and may carry metadata. `SET_METADATA` and
-  both `CREATE` events may hold keys this family does not name.
+  both `CREATE` events may hold keys this family does not name. A FOLDER's
+  `access`, when present, is an object ([CHAT settings](#chat-settings-and-ai-turns)).
 - `SET_METADATA` carries `metadata_id`, its `base_seq`, and no other optional field.
 - `FEDERATE` carries no metadata or content.
 
@@ -885,7 +886,8 @@ clears it, under the [content rules](#content) of replay. Inline text is not eve
 content. In JSON a role's entry is `{"id": "sha256:…", "size": n}` with
 exactly those keys. The [state digest](#state-digest) uses a decimal string for size.
 
-FILE content uses exactly `bytes`; CHAT message content uses `body`. EMAIL uses
+FILE content uses exactly `bytes`; CHAT message content uses `body`, and a CHAT
+tool call `arguments` and `result`. EMAIL uses
 `source` and optionally `provider`; EMAIL attachments use `source`. Their metadata contains descriptors, never object references. Unknown
 families use the same structural map without requiring a typed reader.
 
@@ -982,16 +984,21 @@ messages use counts and source account, never message subjects or addresses.
 
 ### CHAT profile, assistants and participants
 
+A chat's kind says who answers. In a `ROOM` or a `DIRECT` chat no AI answers.
+An `AGENT` chat holds one or more people and one AI, its `assistant_id`, which
+answers every message. `ASSISTANT_DIRECT` is one person and an assistant, kept
+for the chats that already use it.
+
 A CHAT's map holds, beside `title`, these keys of the CHAT family:
 
 | Key | Value |
 | --- | --- |
-| `chat_kind` | `ROOM`, `DIRECT` or `ASSISTANT_DIRECT`; first set by `CHAT::SET_PROFILE`, never changed |
-| `human_a_principal_key`, `human_b_principal_key` | A DIRECT chat's two people, a before b; an ASSISTANT_DIRECT chat's person in a; absent in a ROOM |
-| `assistant_id` | An ASSISTANT_DIRECT chat's assistant; absent otherwise |
-| `display_subject_key`, `room_key` | String, optional; no `room_key` in a DIRECT or ASSISTANT_DIRECT chat |
+| `chat_kind` | `ROOM`, `DIRECT`, `ASSISTANT_DIRECT` or `AGENT`; first set by `CHAT::SET_PROFILE`, never changed |
+| `human_a_principal_key`, `human_b_principal_key` | A DIRECT chat's two people, a before b; an ASSISTANT_DIRECT chat's person in a; absent in a ROOM or an AGENT chat |
+| `assistant_id` | An ASSISTANT_DIRECT or an AGENT chat's AI, required there; absent otherwise |
+| `display_subject_key`, `room_key` | String, optional; `room_key` only in a ROOM |
 | `assistants` | Array of assistant IDs, sorted |
-| `participants` | A ROOM's people: object from a principal key `user:<tenant_id>:<user_id>` to `OWNER`, `MEMBER` or `VIEWER`, at most 1000 entries; absent in other chats |
+| `participants` | A ROOM's or an AGENT chat's people: object from a principal key `user:<tenant_id>:<user_id>` to `OWNER`, `MEMBER` or `VIEWER`, at most 1000 entries; absent in other chats |
 
 `SET_PROFILE` sets the profile keys. `ADD_ASSISTANT` and `REMOVE_ASSISTANT` add
 or remove one ID in `assistants` and name it in `revision` (`assistant_id`).
@@ -1005,7 +1012,64 @@ recipients are: the people a message was sent to are the `participants` of the
 chat's map at the message's event. Who else could read the chat, through a
 folder or as an administrator, is the host's policy and is not history. A
 message older than the chat's first `participants` has no recorded recipients,
-and a reader says so rather than guess.
+and a reader says so rather than guess. An AGENT chat's `participants` are the
+people in it the same way.
+
+### CHAT settings and AI turns
+
+An AGENT chat's map holds its current settings, each optional:
+
+| Key | Value |
+| --- | --- |
+| `approval_mode` | `ASK_FIRST`, or `AUTO` to run tools without asking |
+| `provider`, `model`, `reasoning_effort` | String |
+| `skills` | Array of strings |
+| `access` | Object; what it grants is the host's policy |
+
+A FOLDER's map may hold `access` too, an object under the same rule. A reader
+checks these types only; which providers, models and skills exist is not format.
+Choosing a setting commits nothing. A host commits the settings with the message
+that uses them, as a `CHAT::SET_METADATA` in the same commit; that is the host's
+practice, and a reader does not require it.
+
+An AI message carries `assistant_id` and `ai_run_id` in its map and is committed
+as `assistant:<assistant_id>`. Its `revision` may hold the settings keys above
+with the values its turn used, `input_tokens`, `output_tokens` and
+`reasoning_tokens` (non-negative integers), and `reasoning_summary`, a short
+visible summary (string). A model's hidden reasoning is never stored.
+
+### CHAT tool calls
+
+A tool the AI runs in a turn is a `TOOL_CALL` subitem of the chat, identified
+by the item sequence of its creation like a message. Its map is the `meta`
+object of each event's metadata, and every event after its creation names it
+by `item_seq`. The map holds:
+
+| Key | Value |
+| --- | --- |
+| `ai_run_id` | The turn that called it: nonempty string |
+| `tool` | Nonempty string |
+| `where` | `box`, or the ID of the device it ran on: nonempty string |
+| `kind` | `READ` or `WRITE` |
+| `state` | `RUNNING` or `WAITING` (for approval) when created; later `APPROVED`, `REFUSED`, `COMPLETED` or `FAILED` |
+| `error_code`, `error_message` | String, only when `FAILED`; optional |
+| `duration_ms` | Non-negative integer, optional |
+
+| Event | Holds |
+| --- | --- |
+| `CHAT::TOOL_CALL::CREATE` | Its map, state `RUNNING` or `WAITING`; content exactly `arguments` |
+| `CHAT::TOOL_CALL::SET_METADATA` | `item_seq` and its complete map, with a state other than `RUNNING` or `WAITING` |
+| `CHAT::TOOL_CALL::SET_CONTENT` | `item_seq`, content exactly `result`, and optionally its map as for `SET_METADATA` |
+| `CHAT::TOOL_CALL::TRASH`, `RESTORE`, `TOMBSTONE` | `item_seq`, no content |
+
+`ai_run_id`, `tool`, `where` and `kind` never change. `arguments` and `result`
+are exactly what the model sent and saw, so a turn picked up later rebuilds the
+same context; how big they may be is the host's business. An approval or a
+refusal is a commit authored by the person who decided, so the tool call's
+history is its approval log; the format does not check who may decide. A tool
+call belongs to an AGENT chat: a reader that knows the chat's kind rejects one
+created in a chat of another kind. The order of states is the host's; a reader
+checks only the values above.
 
 ### FOLDER workspaces
 

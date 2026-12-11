@@ -116,7 +116,8 @@ pub struct ChatDetails {
     pub title: Option<String>,
     pub profile: Option<subitems::ChatProfileEvent>,
     pub assistants: BTreeSet<String>,
-    /// A ROOM's people: principal key `user:<tenant_id>:<user_id>` to role.
+    /// A ROOM's or an AGENT chat's people: principal key
+    /// `user:<tenant_id>:<user_id>` to role.
     pub participants: BTreeMap<String, String>,
 }
 
@@ -127,6 +128,7 @@ fn chat_details(map: &Value) -> Result<ChatDetails, String> {
         .get("chat_kind")
         .map(|_| subitems::parse_chat_profile_event(map))
         .transpose()?;
+    crate::chat::check_settings(map)?;
     let assistants = match map.get("assistants") {
         None => BTreeSet::new(),
         Some(Value::Array(ids)) => ids
@@ -167,9 +169,9 @@ fn chat_details(map: &Value) -> Result<ChatDetails, String> {
     if !participants.is_empty()
         && profile
             .as_ref()
-            .is_some_and(|profile| profile.chat_kind != "ROOM")
+            .is_some_and(|profile| !matches!(profile.chat_kind.as_str(), "ROOM" | "AGENT"))
     {
-        return Err("only a ROOM has participants".into());
+        return Err("only a ROOM or an AGENT chat has participants".into());
     }
     Ok(ChatDetails {
         title: None,
@@ -584,6 +586,9 @@ impl ItemReader {
             self.chat = Some(chat);
             return Ok(());
         }
+        if kind == "FOLDER" {
+            crate::chat::check_access(&projection.metadata_json).map_err(invalid)?;
+        }
 
         require_generic_owner_event(kind, event)
     }
@@ -648,6 +653,9 @@ impl ItemReader {
             return Ok(());
         }
         let creating = verb == Verb::Create;
+        if kind == Kind::ChatToolCall {
+            self.check_tool_call_event(verb, event)?;
+        }
         let target = if creating {
             ctx.item_seq
         } else {
@@ -727,6 +735,40 @@ impl ItemReader {
         self.subitems.insert(key, row);
         if let Some(folder) = removed_folder {
             self.detach_chat_folder(folder);
+        }
+        Ok(())
+    }
+
+    /// A tool call is created only in an AGENT chat, which a reader checks
+    /// when it knows the chat's kind. Its arguments come with its creation and
+    /// its result with `SET_CONTENT`, each as the only content role.
+    fn check_tool_call_event(&self, verb: Verb, event: &EventProposal) -> Result<(), ReadError> {
+        if verb == Verb::Create
+            && self
+                .chat
+                .as_ref()
+                .and_then(|chat| chat.profile.as_ref())
+                .is_some_and(|profile| profile.chat_kind != "AGENT")
+        {
+            return Err(invalid("a tool call belongs to an AGENT chat"));
+        }
+        let role = match verb {
+            Verb::Create => Some("arguments"),
+            Verb::SetContent => Some("result"),
+            _ => None,
+        };
+        let roles = event.set_content.as_ref().map(EventContent::roles);
+        let matches = match (role, roles) {
+            (None, None) => true,
+            (Some(role), Some(roles)) => roles.len() == 1 && roles.contains_key(role),
+            _ => false,
+        };
+        if !matches {
+            return Err(invalid(format!(
+                "{} content must be {}",
+                event.event_type,
+                role.unwrap_or("absent")
+            )));
         }
         Ok(())
     }
@@ -980,7 +1022,14 @@ fn initialize_subitem(
             row.sender_label = label;
             row.body = Some(body);
             row.reply_to_item_seq = reply;
+            crate::chat::check_message_revision(&row.metadata).map_err(invalid)?;
             row.metadata = subitems::extract_chat_message_metadata(&row.metadata);
+        }
+        Kind::ChatToolCall => {
+            let state = crate::chat::tool_call_state(&row.metadata).map_err(invalid)?;
+            if !matches!(state, "RUNNING" | "WAITING") {
+                return Err(invalid("a tool call starts RUNNING or WAITING"));
+            }
         }
         Kind::ChatMessageReaction => {
             row.sender_id = Some(ctx.author.into());
@@ -1067,7 +1116,30 @@ fn update_subitem(
                 row.body = Some(body.into());
             }
             if let Some(meta) = replacement {
+                crate::chat::check_message_revision(&meta).map_err(invalid)?;
                 row.metadata = subitems::extract_chat_message_metadata(&meta);
+            }
+        }
+        Kind::ChatToolCall => {
+            // SET_METADATA records a decision or an end; SET_CONTENT may too.
+            match replacement {
+                Some(meta) => {
+                    let state = crate::chat::tool_call_state(&meta).map_err(invalid)?;
+                    if matches!(state, "RUNNING" | "WAITING") {
+                        return Err(invalid("a tool call cannot return to RUNNING or WAITING"));
+                    }
+                    if ["ai_run_id", "tool", "where", "kind"]
+                        .iter()
+                        .any(|key| meta.get(key) != row.metadata.get(key))
+                    {
+                        return Err(invalid("tool call identity changed"));
+                    }
+                    row.metadata = meta;
+                }
+                None if verb == Verb::SetMetadata => {
+                    return Err(invalid("tool call SET_METADATA requires its map"));
+                }
+                None => {}
             }
         }
         Kind::ChatMessageReaction => {
@@ -1156,7 +1228,10 @@ fn update_subitem(
     if !content.is_null() && !matches!(kind, Kind::EmailAttachment) {
         if matches!(
             kind,
-            Kind::ChatMessage | Kind::ChatMessageReaction | Kind::ChatAttachment
+            Kind::ChatMessage
+                | Kind::ChatMessageReaction
+                | Kind::ChatAttachment
+                | Kind::ChatToolCall
         ) {
             if let Some(patch) = content.as_object() {
                 if !row.content.is_object() {
