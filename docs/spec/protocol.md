@@ -1,6 +1,7 @@
-# Central synchronization protocol 2
+# Central synchronization protocol 3
 
-This transport-neutral contract uses [format 8](format.md) and its objects.
+This transport-neutral contract, protocol 3 and the protocol 2 it extends
+([Versions](#versions)), uses [format 8](format.md) and its objects.
 `synck-sync` provides the wire encoding, streaming verification and
 admission-policy helpers. Authentication, durable staging, cleanup, transaction
 installation and Core acceptance belong to the authority/client adapters.
@@ -46,13 +47,13 @@ A client cannot prove:
   its storage, can record a valid commit under any author.
 
 Signed checkpoints and author signatures over commit IDs would close these gaps
-without changing commit identity. Neither is part of protocol 2.
+without changing commit identity. Neither is part of the protocol.
 
 ## Routes
 
-All routes are under `/v2/repositories/{repo_id}/sync`. A Hub serves every
-route; the reference `synck serve` answers the state reads (`/state`,
-`/items/histories`, `/commits`) `NOT_FOUND`:
+All routes are under `/v2/repositories/{repo_id}/sync`; the `v2` names the
+route family, not the protocol. A Hub and the reference `synck serve` serve
+every route:
 
 | Method and suffix | Request / result |
 | --- | --- |
@@ -64,6 +65,8 @@ route; the reference `synck serve` answers the state reads (`/state`,
 | `POST /state` | `StateRequest` / `StatePage` |
 | `POST /items/histories` | `ItemHistoriesRequest` / `ItemHistoriesPage` |
 | `POST /commits` | `CommitLogRequest` / `CommitLogPage` |
+| `POST /paths` | `PathsRequest` / `PathsPage` (protocol 3) |
+| `POST /children` | `ChildrenRequest` / `ChildrenPage` (protocol 3) |
 | `PUT /objects` | object pack / 204 |
 | `POST /objects` | `ObjectRequest` / object pack |
 | `GET /leases` | `Leases` |
@@ -78,6 +81,23 @@ and objects. IDs are not access tokens. Operations and staging are scoped to
 repository, generation and authenticated owner. An operation ID follows the
 format's rule (nonblank UTF-8, at most 256 bytes); it travels percent-encoded as
 one URL path segment and is never a filesystem path. Do not log content.
+
+## Versions
+
+Protocol 3 adds reads by path and a state feed limited to roots; everything
+else is protocol 2. A client names the newest protocol it speaks in a
+`synck-protocol` header, a decimal number, on every request; a request without
+it is protocol 2. The server answers in the older of that protocol and its own
+newest, and `Capabilities.protocol_version` says which. A header that is not a
+number of at least 2 is `INVALID`. A protocol 2 client sends no header and sees
+protocol 2 unchanged.
+
+Protocol 3 changes two layouts and adds two routes, which protocol 2 answers
+`NOT_FOUND`:
+
+- `StateRequest` ends with its roots ([State read](#state-read));
+- `ItemCommit` names the commit's `committer_id` after its author;
+- `POST /paths` and `POST /children` ([Paths and children](#paths-and-children)).
 
 ## Encoding
 
@@ -104,7 +124,7 @@ every event and refuses the commit unless its hash is that ID.
 | --- | --- |
 | `RepositoryIdentity` | `uuid` repo_id, `uuid` generation |
 | `Cursor` | `RepositoryIdentity`, `u64` repo_seq, `digest` checkpoint |
-| `Capabilities` | `u16` protocol_version (2), `bool` encrypted, `Cursor` latest, `ServerPolicy` |
+| `Capabilities` | `u16` protocol_version (2 or 3), `bool` encrypted, `Cursor` latest, `ServerPolicy` |
 | `ServerPolicy` | `opt u64` max_events_per_commit, `opt u64` max_object_bytes, `opt u64` quota_bytes |
 | `ProposalPage` | `RepositoryIdentity`, `str` operation_id, `u64` offset, `list Record` |
 | `Record` | `u8` tag, then: 1 `envelope` (item); 2 `envelope` (attached ref); 3 `uuid` item_id, `seq` head_seq (head guard); 4 `uuid` root_item_id, `bool` require_empty_live_descendants, `u32` descendant_count (subtree guard start); 5 `uuid` item_id, `seq` head_seq (subtree guard descendant) |
@@ -118,7 +138,7 @@ every event and refuses the commit unless its hash is that ID.
 | `Fragment` | `PublishedHeader`, `list Event` |
 | `PublishedHeader` | `digest` commit_id, `u64` repo_seq, `time` created_at, `digest` checkpoint, `str` author_id, `str` committer_id, `u8` flags (bit 0 `time` occurred_at, bit 1 `str` message, as in the commit header), `u32` event_count |
 | `Event` | `envelope`, `seq` item_seq or ref_seq; a receiver takes parents from replay |
-| `StateRequest` | `StatePosition` after, `limit` |
+| `StateRequest` | `StatePosition` after, `limit`, then in protocol 3 `list uuid` roots (0 to 512) |
 | `StatePosition` | `RepositoryIdentity`, `u64` changed_seq, `opt uuid` item_id |
 | `StatePage` | `StatePosition` after, `list StateEntry`, `list (uuid item_id, u64 changed_seq)` departed, `Cursor` through, `bool` has_more |
 | `StateEntry` | `uuid` item_id, `str` item_type, `u64` changed_seq, `seq` head_seq, `u64` ref_head_seq, `target` parent_folder_id, `opt str` name, `opt str` record_key, `target` link_folder_id, `u8` lifecycle_state (1 LIVE, 2 TRASH, 3 TOMBSTONED), `opt str` federation_stream_id (present exactly for a FEDERATED item), `content`, `opt digest` metadata_id, `opt digest` name_metadata_id, `time` created_at, `str` created_by, `time` changed_at, `str` changed_by |
@@ -126,10 +146,14 @@ every event and refuses the commit unless its hash is that ID.
 | `ItemHistoriesPage` | `RepositoryIdentity`, `list ItemHistoryPage` |
 | `ItemHistoryPage` | `uuid` item_id, `list ItemEvent` events, `list ItemEvent` refs, `list ItemCommit` commits, `bool` has_more |
 | `ItemEvent` | `u64` repo_seq, `u32` commit_event_idx, `Event` |
-| `ItemCommit` | `u64` repo_seq, `digest` commit_id, `str` author_id, `time` occurred_at (its acceptance time when it has none), `time` created_at |
+| `ItemCommit` | `u64` repo_seq, `digest` commit_id, `str` author_id, in protocol 3 `str` committer_id, `time` occurred_at (its acceptance time when it has none), `time` created_at |
 | `CommitLogRequest` | `RepositoryIdentity`, `opt u64` before_seq, `limit` |
 | `CommitLogPage` | `list CommitSummary`, `bool` has_more |
 | `CommitSummary` | `u64` repo_seq, `digest` commit_id, `str` author_id, `time` occurred_at, `u32` event_count, `list (uuid item_id, seq item_seq, u32 commit_event_idx, str event_type)` |
+| `PathsRequest` | `RepositoryIdentity`, `list str` paths (1 to 512) |
+| `PathsPage` | `Cursor` through, `list (opt StateEntry)` entries |
+| `ChildrenRequest` | `RepositoryIdentity`, `opt uuid` parent, `bool` records, `opt str` after, `limit` |
+| `ChildrenPage` | `Cursor` through, `list StateEntry` entries, `bool` has_more |
 | `ObjectRequest` | `list digest`, 1 to 512 object IDs |
 | `LeaseRequest` | `list str` paths, `str` owner, `u32` ttl |
 | `Lease` | `str` token, `list LeasedPath` |
@@ -355,7 +379,22 @@ departure in its range, and the client resumes from the later of its last entry
 and its last departure. A client drops a departed item and its descendants,
 unless a later entry brings the item back, and ignores a departure of an item it
 never held. A credential that reads the whole repository receives no
-departures.
+departures, unless the request names roots.
+
+In protocol 3 a client can follow part of the repository. A request with
+roots, up to 512 distinct item IDs, reads only the roots and the items filed
+below them: a tree item through its parent, a record through the folder it is
+filed in, as the state at `through` places them. A root that does not exist
+gives nothing. Roots and a credential's subtrees combine; an item is served
+when both allow it. An item moved in from elsewhere brings its descendants: in
+a rooted read an entry's `changed_seq` is the later of the item's own and that
+of the latest move of a folder between it and its root, so the descendants are
+served again at the move. `changed_at` and `changed_by` stay those of the
+item's own last change. `departed` lists each item outside the roots that an
+event moved (`set_parent` or `set_link`) after the position, at the
+`changed_seq` of its last move; it can name items the client never held. A page
+read from the bootstrap position lists no departures, since the client holds
+nothing yet. A client that adds a root reads it from the bootstrap position.
 
 A client keeps, per item, the highest `head_seq` it has accepted and treats an
 entry with a lower one as an integrity failure, not a retryable error. The
@@ -378,7 +417,9 @@ For each item it returns the item events with `item_seq` above `after_seq`,
 ascending, and the attached-ref events the item owns with `ref_seq` above
 `after_ref_seq`, ascending, each with its commit's `repo_seq`. `commits` lists
 the commit of every row in the page once, by ascending `repo_seq`: its ID,
-author, `occurred_at` or else acceptance time, and acceptance time. The pages answer a prefix of the requested
+author, in protocol 3 its committer (a family may read it: an AI chat message
+is committed by `assistant:<id>`), `occurred_at` or else acceptance time, and
+acceptance time. The pages answer a prefix of the requested
 items, in order; every page but the last has `has_more` false. The rows of all
 pages together are at most `limit`, an item with no rows counting as one, and
 the message fits 8 MiB. The client asks again for the items not answered and,
@@ -397,6 +438,31 @@ and messages are not served. A credential limited to subtrees is refused
 
 A client writes as before, with `base_seq` from its state map; a stale base is a
 conflict and the client rereads that item.
+
+## Paths and children
+
+Protocol 3 reads the current tree by path, for a client that keeps no state
+map, as a shell lists a directory.
+
+`POST /paths` resolves 1 to 512 paths. A path is names joined by `/` from the
+top level, with no empty name. Each name is matched by its name key against the
+live tree items of the folder before it, as sibling uniqueness compares names
+(format.md, "Portable names"); in an encrypted repository a name is its tag.
+`entries` answers the paths in order: the live item's `StateEntry`, or none
+when a name matches no live item. Records have no path.
+
+`POST /children` lists the folder `parent`, or the top level when it is absent.
+With `records` false it lists the live tree items there in name-key order; with
+`records` true, the live records filed in the folder, or those filed nowhere at
+the top level, in item ID order. `after` resumes after a name key or an item ID.
+A page holds at most `limit` entries and 8 MiB, and `has_more` says whether more
+remain. A parent that is not a live FOLDER lists nothing.
+
+Both answer at the published state `through`, with entries as the state read
+serves them. Pages of `/children` are not one snapshot: an item renamed between
+pages can be missed or listed twice, so a client that needs one view reads
+`/state` with the folder as its root. A credential limited to subtrees reads only
+items inside them; a path or a parent outside them is answered as absent.
 
 ## Objects, encryption and bulk import
 
@@ -475,7 +541,8 @@ vectors](vectors/sync-history.json) specify 128 small commits in one page and a
 page that continues one commit, completes intervening commits, and starts
 another.
 
-`cargo test --locked -p synck-sync --test protocol` checks these vectors, upload
-expiry, page ordering, retries, partial-history restart, tampering, exact
-receipt binding and policy refusals. These are library checks, not a claim of a
+The vectors are protocol 2's; `protocol_3_layouts_and_negotiation` checks the
+protocol 3 layouts against them. `cargo test --locked -p synck-sync --test
+protocol` checks these vectors, upload expiry, page ordering, retries,
+partial-history restart, tampering, exact receipt binding and policy refusals. These are library checks, not a claim of a
 deployed service.

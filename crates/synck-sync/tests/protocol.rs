@@ -1104,3 +1104,115 @@ fn batched_state_reads_bound_their_requests() {
         assert!(refused.validate().is_err());
     }
 }
+
+/// Protocol 3 adds roots to `StateRequest` and the committer to item
+/// histories; `Protocol2` keeps the old layouts for a protocol 2 peer, and the
+/// new path reads round-trip.
+#[test]
+fn protocol_3_layouts_and_negotiation() {
+    assert_eq!(negotiated_version(None).unwrap(), 2);
+    assert_eq!(negotiated_version(Some("3")).unwrap(), 3);
+    assert_eq!(negotiated_version(Some("9")).unwrap(), 3);
+    assert!(negotiated_version(Some("1")).is_err());
+
+    let root = ItemId::parse("019a2900-0000-7000-8000-00000000000a").unwrap();
+    let position = StatePosition {
+        repository: repository(),
+        changed_seq: 0,
+        item_id: None,
+    };
+    let rooted = StateRequest {
+        after: position.clone(),
+        limit: 10,
+        roots: vec![root.clone()],
+    };
+    rooted.validate().unwrap();
+    let decoded: StateRequest = decode(&encode(&rooted).unwrap()).unwrap();
+    assert_eq!(decoded.roots, [root.clone()]);
+    assert!(encode(&Protocol2(rooted)).is_err());
+    let plain = StateRequest {
+        after: position,
+        limit: 10,
+        roots: Vec::new(),
+    };
+    let old = encode(&Protocol2(plain.clone())).unwrap();
+    assert!(decode::<StateRequest>(&old).is_err());
+    assert_eq!(old.len() + 4, encode(&plain).unwrap().len());
+
+    let commit = ItemCommit {
+        repo_seq: 1,
+        commit_id: commit_id_from_digest_bytes(&[7; 32]).unwrap(),
+        author_id: "owner".into(),
+        committer_id: Some("assistant:helper".into()),
+        occurred_at: now(),
+        created_at: now(),
+    };
+    let page = ItemHistoriesPage {
+        repository: repository(),
+        pages: vec![ItemHistoryPage {
+            item_id: root.clone(),
+            events: Vec::new(),
+            refs: Vec::new(),
+            commits: vec![commit.clone()],
+            has_more: false,
+        }],
+    };
+    let decoded: ItemHistoriesPage = decode(&encode(&page).unwrap()).unwrap();
+    assert_eq!(decoded.pages[0].commits, [commit.clone()]);
+    let old: Protocol2<ItemHistoriesPage> = decode(&encode(&Protocol2(page)).unwrap()).unwrap();
+    assert_eq!(old.0.pages[0].commits[0].committer_id, None);
+    assert!(encode(&old).is_ok());
+    assert!(encode(&old.0).is_err());
+
+    let paths = PathsRequest {
+        repository: repository(),
+        paths: vec!["Docs/a.txt".into()],
+    };
+    paths.validate().unwrap();
+    assert_eq!(
+        decode::<PathsRequest>(&encode(&paths).unwrap())
+            .unwrap()
+            .paths,
+        paths.paths
+    );
+    for refused in ["", "/a", "a//b", "a/"] {
+        let request = PathsRequest {
+            repository: repository(),
+            paths: vec![refused.into()],
+        };
+        assert!(request.validate().is_err(), "{refused:?}");
+    }
+    let through = Cursor::genesis(repository(), false).unwrap();
+    let found: PathsPage = decode(
+        &encode(&PathsPage {
+            through: through.clone(),
+            entries: vec![None],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(found.entries, [None]);
+    let children = ChildrenRequest {
+        repository: repository(),
+        parent: Some(root),
+        records: true,
+        after: Some("a.txt".into()),
+        limit: 512,
+    };
+    children.validate().unwrap();
+    let decoded: ChildrenRequest = decode(&encode(&children).unwrap()).unwrap();
+    assert_eq!(
+        (decoded.parent, decoded.records, decoded.after),
+        (children.parent, true, children.after)
+    );
+    let listed: ChildrenPage = decode(
+        &encode(&ChildrenPage {
+            through,
+            entries: Vec::new(),
+            has_more: true,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(listed.has_more);
+}

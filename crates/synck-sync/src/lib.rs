@@ -1,5 +1,6 @@
-//! Shared protocol 2 synchronization contract over format 8. Storage, authentication and atomic
-//! Core acceptance belong to the authority; transfer validation is not acceptance.
+//! Shared synchronization contract, protocols 2 and 3, over format 8. Storage,
+//! authentication and atomic Core acceptance belong to the authority; transfer
+//! validation is not acceptance.
 
 #![forbid(unsafe_code)]
 
@@ -11,17 +12,36 @@ mod wire;
 pub use history::HistoryVerifier;
 pub use policy::{PolicyLimit, PolicyLimitName, PublicationViolation, ServerPolicy};
 pub use proposal::{ProposalVerifier, ValidatedProposal, validate_submit};
-pub use wire::{Refusal, Wire, decode, encode, event_len, header_len, submit_header};
+pub use wire::{Protocol2, Refusal, Wire, decode, encode, event_len, header_len, submit_header};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use synck_vcs::types::{
-    AuthorId, CommitEventRow, CommitId, CommitRow, EventProposal, ItemId, LifecycleState, ObjectId,
-    RefEventProposal, RepoId, Sha256Digest, SubtreeClosureGuard, Timestamp,
+    AuthorId, CommitEventRow, CommitId, CommitRow, CommitterId, EventProposal, ItemId,
+    LifecycleState, ObjectId, RefEventProposal, RepoId, Sha256Digest, SubtreeClosureGuard,
+    Timestamp,
 };
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u16 = 2;
+/// The newest protocol this crate speaks.
+pub const PROTOCOL_VERSION: u16 = 3;
+/// The oldest protocol this crate still speaks.
+pub const MIN_PROTOCOL_VERSION: u16 = 2;
+/// The request header naming the newest protocol a client speaks
+/// (protocol.md, "Versions"). A request without it is protocol 2.
+pub const PROTOCOL_HEADER: &str = "synck-protocol";
+
+/// The protocol a server answers a request in: the one its
+/// `PROTOCOL_HEADER` names, at most `PROTOCOL_VERSION`, or 2 without one.
+pub fn negotiated_version(header: Option<&str>) -> Result<u16, ProtocolError> {
+    let Some(header) = header else {
+        return Ok(MIN_PROTOCOL_VERSION);
+    };
+    match header.parse::<u16>() {
+        Ok(version) if version >= MIN_PROTOCOL_VERSION => Ok(version.min(PROTOCOL_VERSION)),
+        _ => Err(invalid("unsupported sync protocol version")),
+    }
+}
 /// Bounds apply to a transfer, never to an accepted commit. Eight MiB fits
 /// any format-valid single event. Receivers cap a body at `MAX_PAGE_BYTES`
 /// before decoding it.
@@ -127,7 +147,7 @@ pub struct Capabilities {
 impl Capabilities {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         self.latest.validate()?;
-        if self.protocol_version != PROTOCOL_VERSION {
+        if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&self.protocol_version) {
             return Err(invalid("unsupported sync protocol version"));
         }
         if self.latest.repo_seq == 0
@@ -357,6 +377,10 @@ pub struct StatePosition {
 pub struct StateRequest {
     pub after: StatePosition,
     pub limit: usize,
+    /// Protocol 3: read only these items and what is filed below them, at
+    /// most `MAX_PAGE_RECORDS`; empty reads everything the credential may.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<ItemId>,
 }
 impl StateRequest {
     pub fn validate(&self) -> Result<(), ProtocolError> {
@@ -366,6 +390,13 @@ impl StateRequest {
         }
         if self.limit == 0 || self.limit > MAX_PAGE_RECORDS {
             return Err(ProtocolError::Limit("state page entries"));
+        }
+        if self.roots.len() > MAX_PAGE_RECORDS {
+            return Err(ProtocolError::Limit("state roots"));
+        }
+        let mut roots = std::collections::BTreeSet::new();
+        if !self.roots.iter().all(|root| roots.insert(root)) {
+            return Err(invalid("duplicate state root"));
         }
         Ok(())
     }
@@ -406,15 +437,16 @@ pub struct StateEntry {
 pub struct StatePage {
     pub after: StatePosition,
     pub entries: Vec<StateEntry>,
-    /// Items that left a subtree-limited credential's subtrees, in the
-    /// entries' order. Absent for a credential that reads everything.
+    /// Items that left the request's roots or a subtree-limited
+    /// credential's subtrees, in the entries' order. Absent when the read
+    /// is of everything.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub departed: Vec<StateDeparture>,
     pub through: Cursor,
     pub has_more: bool,
 }
-/// An item, and with it its descendants, that left the credential's subtrees
-/// in the commit at `changed_seq`.
+/// An item, and with it its descendants, that left the request's roots or the
+/// credential's subtrees in the commit at `changed_seq`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateDeparture {
@@ -438,6 +470,8 @@ pub struct ItemCommit {
     pub repo_seq: u64,
     pub commit_id: CommitId,
     pub author_id: AuthorId,
+    /// Sent from protocol 3 on; `None` from a protocol 2 peer.
+    pub committer_id: Option<CommitterId>,
     pub occurred_at: Timestamp,
     pub created_at: Timestamp,
 }
@@ -541,6 +575,67 @@ pub struct CommitSummaryEvent {
     pub item_seq: i64,
     pub commit_event_idx: i32,
     pub event_type: String,
+}
+
+/// `POST /paths` (protocol 3): the live items at 1 to `MAX_PAGE_RECORDS`
+/// repository paths. A path is names joined by `/`, from the top level.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathsRequest {
+    pub repository: RepositoryIdentity,
+    pub paths: Vec<String>,
+}
+impl PathsRequest {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        self.repository.validate()?;
+        if self.paths.is_empty() || self.paths.len() > MAX_PAGE_RECORDS {
+            return Err(ProtocolError::Limit("paths"));
+        }
+        if self
+            .paths
+            .iter()
+            .any(|path| path.split('/').any(str::is_empty))
+        {
+            return Err(invalid("a path has an empty name"));
+        }
+        Ok(())
+    }
+}
+/// One entry per requested path, in order: `None` where no live item is.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathsPage {
+    pub through: Cursor,
+    pub entries: Vec<Option<StateEntry>>,
+}
+/// `POST /children` (protocol 3): a folder's live tree items by name key, or
+/// the live records filed in it by item ID; `parent` absent is the top level
+/// and the records filed nowhere. `after` is the last name key or item ID
+/// read.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChildrenRequest {
+    pub repository: RepositoryIdentity,
+    pub parent: Option<ItemId>,
+    pub records: bool,
+    pub after: Option<String>,
+    pub limit: usize,
+}
+impl ChildrenRequest {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        self.repository.validate()?;
+        if self.limit == 0 || self.limit > MAX_PAGE_RECORDS {
+            return Err(ProtocolError::Limit("children page entries"));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChildrenPage {
+    pub through: Cursor,
+    pub entries: Vec<StateEntry>,
+    pub has_more: bool,
 }
 
 /// `POST /leases`: reserve repository paths, as `synck lock acquire` does.

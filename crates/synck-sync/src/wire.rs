@@ -1,17 +1,19 @@
-//! Protocol 2 message encoding (protocol.md, "Encoding"). Messages use the
+//! Protocol 3 message encoding (protocol.md, "Encoding"), and through
+//! `Protocol2` the two layouts protocol 2 spells differently. Messages use the
 //! format's binary primitives and its strict decoding: one encoding per value,
 //! no trailing bytes, no unknown tags or flag bits. Rows a message carries are
 //! rebuilt from the message's own context; nothing is sent twice.
 
 use crate::{
-    Capabilities, CommitLogPage, CommitLogRequest, CommitMetadata, CommitSummary,
-    CommitSummaryEvent, Cursor, HistoryFragment, HistoryPage, HistoryPosition, HistoryRequest,
-    ItemCommit, ItemHead, ItemHistoriesPage, ItemHistoriesRequest, ItemHistoryPage,
+    Capabilities, ChildrenPage, ChildrenRequest, CommitLogPage, CommitLogRequest, CommitMetadata,
+    CommitSummary, CommitSummaryEvent, Cursor, HistoryFragment, HistoryPage, HistoryPosition,
+    HistoryRequest, ItemCommit, ItemHead, ItemHistoriesPage, ItemHistoriesRequest, ItemHistoryPage,
     ItemHistoryPosition, Lease, LeasePaths, LeaseRenewal, LeaseRequest, LeaseToken, LeasedPath,
-    Leases, MAX_PACK_OBJECTS, MAX_PAGE_RECORDS, ObjectRequest, PROTOCOL_VERSION, PageAck,
-    PendingCommit, PolicyLimit, PolicyLimitName, ProposalPage, ProposalRecord, ProtocolError,
-    PublishedHeader, Receipt, Released, RepositoryIdentity, ServerPolicy, StateDeparture,
-    StateEntry, StatePage, StatePosition, StateRequest, SubmitRequest, SubmitResult, invalid,
+    Leases, MAX_PACK_OBJECTS, MAX_PAGE_RECORDS, MIN_PROTOCOL_VERSION, ObjectRequest,
+    PROTOCOL_VERSION, PageAck, PathsPage, PathsRequest, PendingCommit, PolicyLimit,
+    PolicyLimitName, ProposalPage, ProposalRecord, ProtocolError, PublishedHeader, Receipt,
+    Released, RepositoryIdentity, ServerPolicy, StateDeparture, StateEntry, StatePage,
+    StatePosition, StateRequest, SubmitRequest, SubmitResult, invalid,
 };
 use synck_vcs::codec::{
     Decoder, KIND_ITEM, KIND_REF, canonical_commit_bytes_for_hash, canonical_event_proposal_bytes,
@@ -272,7 +274,7 @@ impl Wire for Capabilities {
     }
     fn get(decoder: &mut Decoder) -> Result<Self> {
         let protocol_version = decoder.u16()?;
-        if protocol_version != PROTOCOL_VERSION {
+        if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol_version) {
             return Err(invalid("unsupported sync protocol version"));
         }
         Ok(Self {
@@ -787,16 +789,58 @@ impl Wire for StatePosition {
     }
 }
 
+/// A message in its protocol 2 layout, for a peer that negotiated protocol 2.
+/// Only `StateRequest`, which has no roots there, and `ItemHistoriesPage`,
+/// whose commits name no committer, differ.
+pub struct Protocol2<T>(pub T);
+
+fn put_state_request(out: &mut Vec<u8>, request: &StateRequest, version: u16) -> Result<()> {
+    request.after.put(out)?;
+    put_limit(out, request.limit)?;
+    if version == 2 {
+        if !request.roots.is_empty() {
+            return Err(invalid("protocol 2 reads state without roots"));
+        }
+        return Ok(());
+    }
+    put_list(out, &request.roots, |out, root| {
+        put_item(out, root);
+        Ok(())
+    })
+}
+
+fn get_state_request(decoder: &mut Decoder, version: u16) -> Result<StateRequest> {
+    let after = StatePosition::get(decoder)?;
+    let limit = get_limit(decoder)?;
+    let roots = match version {
+        2 => Vec::new(),
+        _ => get_list(decoder, get_item)?,
+    };
+    if roots.len() > MAX_PAGE_RECORDS {
+        return Err(ProtocolError::Limit("state roots"));
+    }
+    Ok(StateRequest {
+        after,
+        limit,
+        roots,
+    })
+}
+
 impl Wire for StateRequest {
     fn put(&self, out: &mut Vec<u8>) -> Result<()> {
-        self.after.put(out)?;
-        put_limit(out, self.limit)
+        put_state_request(out, self, 3)
     }
     fn get(decoder: &mut Decoder) -> Result<Self> {
-        Ok(Self {
-            after: StatePosition::get(decoder)?,
-            limit: get_limit(decoder)?,
-        })
+        get_state_request(decoder, 3)
+    }
+}
+
+impl Wire for Protocol2<StateRequest> {
+    fn put(&self, out: &mut Vec<u8>) -> Result<()> {
+        put_state_request(out, &self.0, 2)
+    }
+    fn get(decoder: &mut Decoder) -> Result<Self> {
+        get_state_request(decoder, 2).map(Self)
     }
 }
 
@@ -946,16 +990,42 @@ fn put_item_event(out: &mut Vec<u8>, row: &CommitEventRow) -> Result<()> {
     put_event(out, row)
 }
 
-fn put_item_history_page(out: &mut Vec<u8>, page: &ItemHistoryPage) -> Result<()> {
+/// Protocol 3 adds the committer after the author.
+fn put_item_commit(out: &mut Vec<u8>, commit: &ItemCommit, version: u16) -> Result<()> {
+    put_count(out, commit.repo_seq)?;
+    put_commit_id(out, &commit.commit_id);
+    put_str(out, &commit.author_id)?;
+    if version > 2 {
+        let committer = commit
+            .committer_id
+            .as_ref()
+            .ok_or_else(|| invalid("an item history commit names no committer"))?;
+        put_str(out, committer)?;
+    }
+    put_time(out, commit.occurred_at)?;
+    Ok(put_time(out, commit.created_at)?)
+}
+
+fn get_item_commit(decoder: &mut Decoder, version: u16) -> Result<ItemCommit> {
+    Ok(ItemCommit {
+        repo_seq: get_count(decoder)?,
+        commit_id: get_commit_id(decoder)?,
+        author_id: get_string(decoder)?,
+        committer_id: match version {
+            2 => None,
+            _ => Some(get_string(decoder)?),
+        },
+        occurred_at: decoder.time()?,
+        created_at: decoder.time()?,
+    })
+}
+
+fn put_item_history_page(out: &mut Vec<u8>, page: &ItemHistoryPage, version: u16) -> Result<()> {
     put_item(out, &page.item_id);
     put_list(out, &page.events, put_item_event)?;
     put_list(out, &page.refs, put_item_event)?;
     put_list(out, &page.commits, |out, commit| {
-        put_count(out, commit.repo_seq)?;
-        put_commit_id(out, &commit.commit_id);
-        put_str(out, &commit.author_id)?;
-        put_time(out, commit.occurred_at)?;
-        Ok(put_time(out, commit.created_at)?)
+        put_item_commit(out, commit, version)
     })?;
     put_bool(out, page.has_more);
     Ok(())
@@ -978,19 +1048,15 @@ fn get_item_rows<'a>(
 
 /// Rows name their commit by `repo_seq`; `commits` lists each once, ascending,
 /// and holds the rest of what a row needs.
-fn get_item_history_page(decoder: &mut Decoder, repo_id: &RepoId) -> Result<ItemHistoryPage> {
+fn get_item_history_page(
+    decoder: &mut Decoder,
+    repo_id: &RepoId,
+    version: u16,
+) -> Result<ItemHistoryPage> {
     let item_id = get_item(decoder)?;
     let events = get_item_rows(decoder, KIND_ITEM)?;
     let refs = get_item_rows(decoder, KIND_REF)?;
-    let commits = get_list(decoder, |d| {
-        Ok(ItemCommit {
-            repo_seq: get_count(d)?,
-            commit_id: get_commit_id(d)?,
-            author_id: get_string(d)?,
-            occurred_at: d.time()?,
-            created_at: d.time()?,
-        })
-    })?;
+    let commits = get_list(decoder, |d| get_item_commit(d, version))?;
     if commits
         .windows(2)
         .any(|pair| pair[0].repo_seq >= pair[1].repo_seq)
@@ -1025,15 +1091,110 @@ fn get_item_history_page(decoder: &mut Decoder, repo_id: &RepoId) -> Result<Item
     })
 }
 
+fn put_item_histories_page(
+    out: &mut Vec<u8>,
+    page: &ItemHistoriesPage,
+    version: u16,
+) -> Result<()> {
+    page.repository.put(out)?;
+    put_list(out, &page.pages, |out, page| {
+        put_item_history_page(out, page, version)
+    })
+}
+
+fn get_item_histories_page(decoder: &mut Decoder, version: u16) -> Result<ItemHistoriesPage> {
+    let repository = RepositoryIdentity::get(decoder)?;
+    let pages = get_list(decoder, |d| {
+        get_item_history_page(d, &repository.repo_id, version)
+    })?;
+    Ok(ItemHistoriesPage { repository, pages })
+}
+
 impl Wire for ItemHistoriesPage {
     fn put(&self, out: &mut Vec<u8>) -> Result<()> {
+        put_item_histories_page(out, self, 3)
+    }
+    fn get(decoder: &mut Decoder) -> Result<Self> {
+        get_item_histories_page(decoder, 3)
+    }
+}
+
+impl Wire for Protocol2<ItemHistoriesPage> {
+    fn put(&self, out: &mut Vec<u8>) -> Result<()> {
+        put_item_histories_page(out, &self.0, 2)
+    }
+    fn get(decoder: &mut Decoder) -> Result<Self> {
+        get_item_histories_page(decoder, 2).map(Self)
+    }
+}
+
+// --- Paths and children ---
+
+impl Wire for PathsRequest {
+    fn put(&self, out: &mut Vec<u8>) -> Result<()> {
         self.repository.put(out)?;
-        put_list(out, &self.pages, put_item_history_page)
+        put_strs(out, &self.paths)
     }
     fn get(decoder: &mut Decoder) -> Result<Self> {
         let repository = RepositoryIdentity::get(decoder)?;
-        let pages = get_list(decoder, |d| get_item_history_page(d, &repository.repo_id))?;
-        Ok(Self { repository, pages })
+        let paths = get_strs(decoder)?;
+        if paths.is_empty() || paths.len() > MAX_PAGE_RECORDS {
+            return Err(ProtocolError::Limit("paths"));
+        }
+        Ok(Self { repository, paths })
+    }
+}
+
+impl Wire for PathsPage {
+    fn put(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.through.put(out)?;
+        put_list(out, &self.entries, |out, entry| {
+            put_opt(out, entry.as_ref(), |out, entry| entry.put(out))
+        })
+    }
+    fn get(decoder: &mut Decoder) -> Result<Self> {
+        Ok(Self {
+            through: Cursor::get(decoder)?,
+            entries: get_list(decoder, |d| get_opt(d, StateEntry::get))?,
+        })
+    }
+}
+
+impl Wire for ChildrenRequest {
+    fn put(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.repository.put(out)?;
+        put_opt(out, self.parent.as_ref(), |out, id| {
+            put_item(out, id);
+            Ok(())
+        })?;
+        put_bool(out, self.records);
+        put_opt_str(out, self.after.as_ref())?;
+        put_limit(out, self.limit)
+    }
+    fn get(decoder: &mut Decoder) -> Result<Self> {
+        Ok(Self {
+            repository: RepositoryIdentity::get(decoder)?,
+            parent: get_opt(decoder, get_item)?,
+            records: decoder.bool()?,
+            after: get_opt_str(decoder)?,
+            limit: get_limit(decoder)?,
+        })
+    }
+}
+
+impl Wire for ChildrenPage {
+    fn put(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.through.put(out)?;
+        put_list(out, &self.entries, |out, entry| entry.put(out))?;
+        put_bool(out, self.has_more);
+        Ok(())
+    }
+    fn get(decoder: &mut Decoder) -> Result<Self> {
+        Ok(Self {
+            through: Cursor::get(decoder)?,
+            entries: get_list(decoder, StateEntry::get)?,
+            has_more: decoder.bool()?,
+        })
     }
 }
 
@@ -1363,12 +1524,15 @@ mod tests {
             "HistoryRequest" => return whole::<HistoryRequest>(bytes),
             "HistoryPosition" => return whole::<HistoryPosition>(bytes),
             "HistoryPage" => return whole::<HistoryPage>(bytes),
-            "StateRequest" => return whole::<StateRequest>(bytes),
+            // The vectors are protocol 2's.
+            "StateRequest" => return Ok(encode(&decode::<Protocol2<StateRequest>>(bytes)?)?),
             "StatePosition" => return whole::<StatePosition>(bytes),
             "StatePage" => return whole::<StatePage>(bytes),
             "StateEntry" => return whole::<StateEntry>(bytes),
             "ItemHistoriesRequest" => return whole::<ItemHistoriesRequest>(bytes),
-            "ItemHistoriesPage" => return whole::<ItemHistoriesPage>(bytes),
+            "ItemHistoriesPage" => {
+                return Ok(encode(&decode::<Protocol2<ItemHistoriesPage>>(bytes)?)?);
+            }
             "CommitLogRequest" => return whole::<CommitLogRequest>(bytes),
             "CommitLogPage" => return whole::<CommitLogPage>(bytes),
             "CommitSummary" => return whole::<CommitSummary>(bytes),
@@ -1404,15 +1568,9 @@ mod tests {
                     get_event(d)?.row(&repo_id, &commit_id, repo_seq, Timestamp::UNIX_EPOCH, index);
                 put_item_event(&mut out, &row)?;
             }
-            "ItemCommit" => {
-                put_count(&mut out, get_count(d)?)?;
-                put_commit_id(&mut out, &get_commit_id(d)?);
-                put_str(&mut out, &get_string(d)?)?;
-                put_time(&mut out, d.time()?)?;
-                put_time(&mut out, d.time()?)?;
-            }
+            "ItemCommit" => put_item_commit(&mut out, &get_item_commit(d, 2)?, 2)?,
             "ItemHistoryPage" => {
-                put_item_history_page(&mut out, &get_item_history_page(d, &repo_id)?)?;
+                put_item_history_page(&mut out, &get_item_history_page(d, &repo_id, 2)?, 2)?;
             }
             other => panic!("unknown vector type {other}"),
         }
