@@ -1,6 +1,6 @@
 # The sync server
 
-`synck serve` serves repositories over protocol 2 ([spec/protocol.md](spec/protocol.md))
+`synck serve` serves repositories over protocols 2 and 3 ([spec/protocol.md](spec/protocol.md))
 to one owner's devices and agents and to the people they give a token. It is to
 a hosted service what a plain Git server is to GitHub: no users, folder
 permissions, encryption, mail or web UI. The code is `synck_local::server`.
@@ -185,7 +185,17 @@ All under `/v2/repositories/{repo_id}/sync`:
 | `PUT /objects` | write |
 | `POST /objects` | read |
 | `POST /history` | read |
+| `POST /state`, `/items/histories`, `/commits` | read |
+| `POST /paths`, `/children` (protocol 3) | read |
 | `GET /leases` | read |
 | `POST /leases`, `/leases/renew`, `/leases/release`, `/leases/break` | write |
 
-The state reads (`/state`, `/items/histories`, `/commits`) are `NOT_FOUND`.
+A request names its protocol in the `synck-protocol` header and is answered
+in the lower of that and 3; without the header it is protocol 2, where
+`/paths` and `/children` are `NOT_FOUND`. The state reads read a map of the
+repository's items kept in its local database (`.synck/repository.local.sqlite3`,
+schema 17). Each read first extends it with the commits published since, so
+the first read after a long time without one costs a pass over those commits;
+the map is rebuilt from history whenever it no longer matches it. A token
+reads the whole repository: a rooted `/state` read narrows what is sent, not
+what may be read.

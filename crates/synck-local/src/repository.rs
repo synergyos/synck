@@ -27,7 +27,7 @@ use crate::chunk_store::{ChunkStore, OBJECT_STORE_FILE, StorageMode};
 use crate::error::{IoContext, LocalError, Result};
 
 use crate::portable::FORMAT_VERSION;
-const LOCAL_SCHEMA_VERSION: i64 = 16;
+const LOCAL_SCHEMA_VERSION: i64 = 17;
 pub(crate) const MONITOR_LOCK_FILE: &str = "monitor.lock";
 const PAGE_SIZE: usize = 1_024;
 const SQLITE_ITEM_ID_CHUNK_SIZE: usize = 900;
@@ -116,6 +116,31 @@ const LOCAL_SCHEMA_15_TO_16: &str = "
         path TEXT PRIMARY KEY CHECK (path <> '')
     ) STRICT, WITHOUT ROWID;
     UPDATE local_schema_meta SET version = 16;
+";
+
+/// Version 17 adds the state a sync server reads its state feed from
+/// (`portable/state_read.rs`). It starts empty and is built from history.
+const LOCAL_SCHEMA_16_TO_17: &str = "
+    CREATE TABLE local_state_position (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        repo_seq INTEGER NOT NULL CHECK (repo_seq >= 0),
+        checkpoint BLOB CHECK (checkpoint IS NULL OR length(checkpoint) = 32)
+    ) STRICT;
+    CREATE TABLE local_state_items (
+        item_id TEXT PRIMARY KEY,
+        location_id TEXT,
+        changed_seq INTEGER NOT NULL CHECK (changed_seq > 0),
+        moved_seq INTEGER NOT NULL CHECK (moved_seq >= 0),
+        content TEXT NOT NULL,
+        metadata_id TEXT,
+        name_metadata_id TEXT
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX local_state_items_by_change ON local_state_items (changed_seq, item_id);
+    CREATE INDEX local_state_items_by_move ON local_state_items (moved_seq, item_id)
+    WHERE moved_seq > 0;
+    CREATE INDEX local_state_items_by_location ON local_state_items (location_id)
+    WHERE location_id IS NOT NULL;
+    UPDATE local_schema_meta SET version = 17;
 ";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -2881,7 +2906,11 @@ pub(crate) fn initialize_checkout_schema(
     };
     match version {
         LOCAL_SCHEMA_VERSION => {}
-        15 => transaction.execute_batch(LOCAL_SCHEMA_15_TO_16)?,
+        16 => transaction.execute_batch(LOCAL_SCHEMA_16_TO_17)?,
+        15 => {
+            transaction.execute_batch(LOCAL_SCHEMA_15_TO_16)?;
+            transaction.execute_batch(LOCAL_SCHEMA_16_TO_17)?;
+        }
         14 => {
             transaction.execute_batch(LOCAL_SCHEMA_14_OUT)?;
             transaction.execute_batch(LOCAL_SCHEMA)?;

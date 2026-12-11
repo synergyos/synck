@@ -98,4 +98,28 @@ CREATE TABLE local_worktree_skipped (
     path TEXT PRIMARY KEY CHECK (path <> '')
 ) STRICT, WITHOUT ROWID;
 
-INSERT INTO local_schema_meta(singleton, version) VALUES (1, 16);
+CREATE TABLE local_state_position (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    repo_seq INTEGER NOT NULL CHECK (repo_seq >= 0),
+    checkpoint BLOB CHECK (checkpoint IS NULL OR length(checkpoint) = 32)
+) STRICT;
+
+CREATE TABLE local_state_items (
+    item_id TEXT PRIMARY KEY,
+    location_id TEXT,
+    changed_seq INTEGER NOT NULL CHECK (changed_seq > 0),
+    moved_seq INTEGER NOT NULL CHECK (moved_seq >= 0),
+    content TEXT NOT NULL,
+    metadata_id TEXT,
+    name_metadata_id TEXT
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX local_state_items_by_change ON local_state_items (changed_seq, item_id);
+
+CREATE INDEX local_state_items_by_move ON local_state_items (moved_seq, item_id)
+WHERE moved_seq > 0;
+
+CREATE INDEX local_state_items_by_location ON local_state_items (location_id)
+WHERE location_id IS NOT NULL;
+
+INSERT INTO local_schema_meta(singleton, version) VALUES (1, 17);
