@@ -151,6 +151,22 @@ pulls and pushes over these routes ([HTTPS clones](local-repository.md)). The
 server's own repository directory keeps working as before; its working tree
 takes in remote commits at its next `synck pull`.
 
+Without a clone, `synck ls`, `stat`, `cat`, `tree` and `find -name` read the
+current tree over protocol 3, with the token in `SYNCK_TOKEN`:
+
+```sh
+export SYNCK_TOKEN=...
+synck ls -l https://sync.example/v2/repositories/0190.../Drafts
+synck cat https://sync.example/v2/repositories/0190.../Drafts/brief.txt
+synck find https://sync.example/v2/repositories/0190... --name '*.pdf'
+```
+
+`ls` lists a folder's files and folders and then its records (email, chats)
+by item ID; `cat FOLDER/ITEM_ID` renders a record from its own history as
+`synck item show` does. `tree` and `find` walk files and folders only.
+`--json` prints each entry's path and protocol state. An encrypted repository
+cannot be read this way. The reading code is `synck_local::remote_read`.
+
 ## History and leases
 
 - `POST /history` packs published history pages straight from the

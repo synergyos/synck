@@ -29,6 +29,7 @@ mod pdf_text;
 pub mod portable;
 mod raw_object;
 mod remote;
+pub mod remote_read;
 mod repository;
 mod tree_materialization;
 mod versions;

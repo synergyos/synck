@@ -20,9 +20,9 @@ use synck_sync::{
     Capabilities, CommitMetadata, Cursor, HistoryFragment, HistoryPage, HistoryPosition,
     HistoryRequest, HistoryVerifier, Lease, LeasePaths, LeaseRenewal, LeaseRequest, LeaseToken,
     Leases, MAX_PACK_OBJECTS, MAX_PAGE_BYTES, MAX_PAGE_RECORDS, ObjectRequest, PACK_BYTES,
-    PACK_HEADER_BYTES, PageAck, PendingCommit, ProposalPage, ProposalRecord, ProposalVerifier,
-    PublishedHeader, Receipt, Refusal, Released, RepositoryIdentity, SubmitRequest, SubmitResult,
-    Wire,
+    PACK_HEADER_BYTES, PROTOCOL_HEADER, PageAck, PendingCommit, ProposalPage, ProposalRecord,
+    ProposalVerifier, PublishedHeader, Receipt, Refusal, Released, RepositoryIdentity,
+    SubmitRequest, SubmitResult, Wire,
 };
 use synck_vcs::object::{EncryptedFrameCheck, Form, SaltedFrame, VerifyingWriter, content_form};
 use synck_vcs::storage::StorageBackend as _;
@@ -144,6 +144,8 @@ pub(crate) struct Remote {
     agent: ureq::Agent,
     sync: String,
     authorization: String,
+    /// The protocol requests name in `synck-protocol`; none is protocol 2.
+    protocol: Option<&'static str>,
 }
 
 /// An object pack read from staged files, one open at a time.
@@ -196,7 +198,14 @@ impl Remote {
             agent,
             sync: format!("{url}/sync"),
             authorization: format!("Bearer {}", token.trim()),
+            protocol: None,
         })
+    }
+
+    /// Ask for protocol 3 in every request.
+    pub(crate) fn speaking_3(mut self) -> Self {
+        self.protocol = Some("3");
+        self
     }
 
     fn url(&self, path: &str) -> String {
@@ -204,11 +213,14 @@ impl Remote {
     }
 
     fn get(&self, path: &str) -> Result<Response<ureq::Body>> {
-        self.agent
+        let mut request = self
+            .agent
             .get(self.url(path))
-            .header("authorization", &self.authorization)
-            .call()
-            .map_err(unreachable)
+            .header("authorization", &self.authorization);
+        if let Some(protocol) = self.protocol {
+            request = request.header(PROTOCOL_HEADER, protocol);
+        }
+        request.call().map_err(unreachable)
     }
 
     fn post(
@@ -224,6 +236,9 @@ impl Remote {
             .header("content-type", "application/octet-stream");
         for token in lock_tokens {
             request = request.header(LOCK_TOKEN, token);
+        }
+        if let Some(protocol) = self.protocol {
+            request = request.header(PROTOCOL_HEADER, protocol);
         }
         request
             .send(&synck_sync::encode(body).map_err(integrity)?[..])
@@ -282,6 +297,27 @@ impl Remote {
         Self::message(self.post("history", request, &[])?)
     }
 
+    pub(crate) fn item_histories(
+        &self,
+        request: &synck_sync::ItemHistoriesRequest,
+    ) -> Result<synck_sync::ItemHistoriesPage> {
+        Self::message(self.post("items/histories", request, &[])?)
+    }
+
+    pub(crate) fn paths(
+        &self,
+        request: &synck_sync::PathsRequest,
+    ) -> Result<synck_sync::PathsPage> {
+        Self::message(self.post("paths", request, &[])?)
+    }
+
+    pub(crate) fn children(
+        &self,
+        request: &synck_sync::ChildrenRequest,
+    ) -> Result<synck_sync::ChildrenPage> {
+        Self::message(self.post("children", request, &[])?)
+    }
+
     fn receipt(&self, operation_id: &str) -> Result<Option<Receipt>> {
         let response = self.get(&format!("receipts/{operation_id}"))?;
         if response.status() == StatusCode::NOT_FOUND {
@@ -337,7 +373,7 @@ impl Remote {
     /// Download `ids` in packs, handing each object's bytes to `each` in
     /// order. A pack may end early, at `PACK_BYTES`; the rest are asked for
     /// again.
-    fn get_objects(
+    pub(crate) fn get_objects(
         &self,
         ids: &[ObjectId],
         mut each: impl FnMut(&ObjectId, u64, &mut dyn Read) -> Result<()>,

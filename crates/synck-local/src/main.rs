@@ -156,6 +156,31 @@ enum Command {
         #[arg(long)]
         repo_id: String,
     },
+    /// List a folder of a served repository without cloning it.
+    ///
+    /// URL is https://HOST/v2/repositories/REPO_ID, then the path, with the
+    /// token in SYNCK_TOKEN. Records (email, chats) are listed by item ID
+    /// after the folder's files and folders; FOLDER/ITEM_ID names one.
+    Ls {
+        url: String,
+        /// Show type, size, last change and who made it.
+        #[arg(short = 'l')]
+        long: bool,
+    },
+    /// Show what a served repository holds at a path, without cloning it.
+    Stat { url: String },
+    /// Print a served file's bytes, or render a served email or chat from
+    /// its history as `synck item show` does, without cloning.
+    Cat { url: String },
+    /// List everything under a folder of a served repository, without its records.
+    Tree { url: String },
+    /// Find files and folders by name under a folder of a served repository.
+    Find {
+        url: String,
+        /// Name pattern: `*` is any run of characters, `?` any one.
+        #[arg(long = "name", short = 'n')]
+        name: String,
+    },
     /// Explain local Synck workflows.
     Instructions,
     /// Create a complete repository in a directory and commit its default .synckignore.
@@ -946,6 +971,17 @@ async fn run(cli: Cli) -> Result<ExitCode, (LocalError, bool)> {
         );
         return Ok(ExitCode::SUCCESS);
     }
+    if matches!(
+        &cli.command,
+        Command::Ls { .. }
+            | Command::Stat { .. }
+            | Command::Cat { .. }
+            | Command::Tree { .. }
+            | Command::Find { .. }
+    ) {
+        run_remote_read(&cli.command, cli.json).map_err(|error| (error, false))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Command::Clone {
         origin,
         destination,
@@ -1124,6 +1160,11 @@ async fn run_checkout(
         Command::MonitorServer { .. } => unreachable!(),
         Command::Instructions => unreachable!(),
         Command::Init { .. } | Command::Clone { .. } => unreachable!(),
+        Command::Ls { .. }
+        | Command::Stat { .. }
+        | Command::Cat { .. }
+        | Command::Tree { .. }
+        | Command::Find { .. } => unreachable!(),
         Command::Info => async {
             let info = repository.info();
             let held = repository.held_commits().await.map_err(|error| (error, false))?;
@@ -2273,6 +2314,154 @@ fn parse_storage_mode(value: &str) -> Result<synck_local::StorageMode, String> {
 
 /// Prints a command's outcome: under `--json` one versioned document holding
 /// `fields`, otherwise `text`.
+/// `ls`, `stat`, `cat`, `tree` and `find` against a sync server.
+fn run_remote_read(command: &Command, json: bool) -> synck_local::Result<()> {
+    use synck_local::remote_read::{Content, RemoteEntry, RemoteRepository, split_url};
+    let url = match command {
+        Command::Ls { url, .. }
+        | Command::Stat { url }
+        | Command::Cat { url }
+        | Command::Tree { url }
+        | Command::Find { url, .. } => url,
+        _ => unreachable!("not a remote read"),
+    };
+    let token = std::env::var("SYNCK_TOKEN")
+        .map_err(|_| LocalError::Invalid("give the server token in SYNCK_TOKEN".into()))?;
+    let (repository_url, path) = split_url(url)?;
+    let repository = RemoteRepository::open(&repository_url, &token)?;
+    let entry = repository.entry(&path)?;
+    let folder = |entry: &Option<RemoteEntry>| -> synck_local::Result<()> {
+        match entry {
+            Some(entry) if !entry.is_folder() => Err(LocalError::Invalid(format!(
+                "{} is not a folder",
+                entry.path
+            ))),
+            _ => Ok(()),
+        }
+    };
+    let long_line = |entry: &RemoteEntry| {
+        format!(
+            "{:<8} {:>12} {} {:<16} {}{}",
+            entry.state.item_type,
+            entry
+                .size()
+                .map_or("-".to_string(), |size| size.to_string()),
+            entry.state.changed_at.format("%Y-%m-%d %H:%M"),
+            entry.state.changed_by,
+            entry.name(),
+            if entry.is_folder() { "/" } else { "" }
+        )
+    };
+    let short = |entry: &RemoteEntry| {
+        format!(
+            "{}{}",
+            entry.name(),
+            if entry.is_folder() { "/" } else { "" }
+        )
+    };
+    match command {
+        Command::Ls { long, .. } => {
+            let entries = match &entry {
+                Some(entry) if !entry.is_folder() => vec![entry.clone()],
+                _ => repository.children(entry.as_ref(), true)?,
+            };
+            let lines: Vec<String> = entries
+                .iter()
+                .map(|entry| {
+                    if *long {
+                        long_line(entry)
+                    } else {
+                        short(entry)
+                    }
+                })
+                .collect();
+            print_outcome(
+                json,
+                json!({"path": path, "entries": entries}),
+                format_args!("{}", lines.join("\n")),
+            );
+        }
+        Command::Stat { .. } => {
+            let Some(entry) = entry else {
+                return Err(LocalError::Invalid("give a path in the repository".into()));
+            };
+            let state = &entry.state;
+            print_outcome(
+                json,
+                json!({"entry": entry}),
+                format_args!(
+                    "path: {}\nitem_id: {}\ntype: {}\nsize: {}\nstate: {:?}\ncreated: {} by {}\nchanged: {} by {}{}",
+                    entry.path,
+                    state.item_id,
+                    state.item_type,
+                    entry
+                        .size()
+                        .map_or("-".to_string(), |size| size.to_string()),
+                    state.lifecycle_state,
+                    state.created_at.to_rfc3339(),
+                    state.created_by,
+                    state.changed_at.to_rfc3339(),
+                    state.changed_by,
+                    state
+                        .content
+                        .get("bytes")
+                        .map_or(String::new(), |content| format!(
+                            "\ncontent: {}",
+                            content.id
+                        )),
+                ),
+            );
+        }
+        Command::Cat { .. } => {
+            let Some(entry) = entry else {
+                return Err(LocalError::Invalid("give a path in the repository".into()));
+            };
+            let mut out = std::io::stdout().lock();
+            match repository.read(&entry, &mut out)? {
+                Content::Bytes(_) => {}
+                Content::Item(item) => {
+                    use std::io::Write as _;
+                    writeln!(out, "{}", serde_json::to_string(&item)?).map_err(|source| {
+                        LocalError::Io {
+                            action: "write",
+                            path: PathBuf::from("<stdout>"),
+                            source,
+                        }
+                    })?;
+                }
+            }
+        }
+        Command::Tree { .. } | Command::Find { .. } => {
+            folder(&entry)?;
+            let pattern = match command {
+                Command::Find { name, .. } => Some(name.as_str()),
+                _ => None,
+            };
+            let mut entries = Vec::new();
+            let mut lines = Vec::new();
+            repository.walk(entry.as_ref(), &mut |child, depth| match pattern {
+                Some(pattern) => {
+                    if synck_local::remote_read::name_matches(pattern, child.name()) {
+                        lines.push(child.path.clone());
+                        entries.push(child.clone());
+                    }
+                }
+                None => {
+                    lines.push(format!("{}{}", "  ".repeat(depth), short(child)));
+                    entries.push(child.clone());
+                }
+            })?;
+            print_outcome(
+                json,
+                json!({"path": path, "entries": entries}),
+                format_args!("{}", lines.join("\n")),
+            );
+        }
+        _ => unreachable!("not a remote read"),
+    }
+    Ok(())
+}
+
 fn print_outcome(json: bool, fields: Value, text: std::fmt::Arguments<'_>) {
     if json {
         let Value::Object(mut document) = fields else {
