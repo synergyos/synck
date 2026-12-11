@@ -122,4 +122,31 @@ WHERE moved_seq > 0;
 CREATE INDEX local_state_items_by_location ON local_state_items (location_id)
 WHERE location_id IS NOT NULL;
 
-INSERT INTO local_schema_meta(singleton, version) VALUES (1, 17);
+CREATE TABLE local_checkout_items (
+    item_id TEXT PRIMARY KEY,
+    item_type TEXT NOT NULL CHECK (item_type IN ('FILE', 'FOLDER')),
+    parent_id TEXT,
+    name TEXT NOT NULL CHECK (name <> ''),
+    head_seq INTEGER NOT NULL CHECK (head_seq > 0),
+    lifecycle_state INTEGER NOT NULL CHECK (lifecycle_state IN (1, 2, 3)),
+    content_id TEXT,
+    content_size INTEGER,
+    changed_seq INTEGER NOT NULL CHECK (changed_seq >= 0),
+    ancestor INTEGER NOT NULL CHECK (ancestor IN (0, 1)),
+    CHECK ((item_type = 'FILE') = (content_id IS NOT NULL)),
+    CHECK ((content_id IS NULL) = (content_size IS NULL)),
+    CHECK (content_size IS NULL OR content_size >= 0)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE local_checkout_roots (
+    item_id TEXT PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE CHECK (path <> '')
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE local_checkout_position (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    position TEXT NOT NULL,
+    through TEXT
+) STRICT;
+
+INSERT INTO local_schema_meta(singleton, version) VALUES (1, 18);

@@ -217,7 +217,7 @@ fn compared_revision(commit: &synck_vcs::types::CommitRow) -> Result<ComparedRev
     })
 }
 
-fn historical_file_for_change<'a>(
+pub(crate) fn historical_file_for_change<'a>(
     tree: &'a BTreeMap<String, CommittedNode>,
     change: &Change,
 ) -> Option<(&'a str, &'a CommittedNode)> {
@@ -227,7 +227,7 @@ fn historical_file_for_change<'a>(
         .map(|(path, node)| (path.as_str(), node))
 }
 
-fn text_diff_entry(
+pub(crate) fn text_diff_entry(
     old_path: Option<String>,
     new_path: Option<String>,
     old: Option<FileBytes>,

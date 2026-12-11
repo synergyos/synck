@@ -175,7 +175,7 @@ impl Read for PackReader<'_> {
 }
 
 /// What a page upload or submission met besides its answer.
-enum Submitted {
+pub(crate) enum Submitted {
     Result(SubmitResult),
     Missing(Vec<ObjectId>),
     Expired,
@@ -297,6 +297,13 @@ impl Remote {
         Self::message(self.post("history", request, &[])?)
     }
 
+    pub(crate) fn state(
+        &self,
+        request: &synck_sync::StateRequest,
+    ) -> Result<synck_sync::StatePage> {
+        Self::message(self.post("state", request, &[])?)
+    }
+
     pub(crate) fn item_histories(
         &self,
         request: &synck_sync::ItemHistoriesRequest,
@@ -318,7 +325,7 @@ impl Remote {
         Self::message(self.post("children", request, &[])?)
     }
 
-    fn receipt(&self, operation_id: &str) -> Result<Option<Receipt>> {
+    pub(crate) fn receipt(&self, operation_id: &str) -> Result<Option<Receipt>> {
         let response = self.get(&format!("receipts/{operation_id}"))?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -326,7 +333,7 @@ impl Remote {
         Self::message(response).map(Some)
     }
 
-    fn put_page(&self, page: &ProposalPage) -> Result<Option<PageAck>> {
+    pub(crate) fn put_page(&self, page: &ProposalPage) -> Result<Option<PageAck>> {
         let body = synck_sync::encode(page).map_err(integrity)?;
         let response = self.put(
             &format!("uploads/{}/pages/{}", page.operation_id, page.offset),
@@ -342,7 +349,11 @@ impl Remote {
         }
     }
 
-    fn submit(&self, request: &SubmitRequest, lock_tokens: &[String]) -> Result<Submitted> {
+    pub(crate) fn submit(
+        &self,
+        request: &SubmitRequest,
+        lock_tokens: &[String],
+    ) -> Result<Submitted> {
         let (status, body) = Self::read(self.post("proposals", request, lock_tokens)?)?;
         if status.is_success() {
             return synck_sync::decode(&body)
@@ -357,7 +368,7 @@ impl Remote {
     }
 
     /// Upload one object pack of staged files.
-    fn put_objects(&self, objects: &[(ObjectId, PathBuf, u64)]) -> Result<()> {
+    pub(crate) fn put_objects(&self, objects: &[(ObjectId, PathBuf, u64)]) -> Result<()> {
         let mut reader = PackReader {
             objects: objects.iter(),
             current: None,
@@ -1104,7 +1115,7 @@ impl RemoteHistory {
     }
 }
 
-fn write_token(metadata: &Path, token: &str) -> Result<()> {
+pub(crate) fn write_token(metadata: &Path, token: &str) -> Result<()> {
     let path = metadata.join("tmp").join(TOKEN_FILE);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -1527,7 +1538,7 @@ pub(crate) async fn validate_clone_worktree(repository: &Repository) -> Result<(
 
 /// A held commit as one proposal: pages of at most `MAX_PAGE_RECORDS`
 /// records and `MAX_PAGE_BYTES`, and the request that names them.
-fn proposal_pages(
+pub(crate) fn proposal_pages(
     repository: &RepositoryIdentity,
     operation_id: &str,
     records: &[ProposalRecord],
@@ -1571,7 +1582,7 @@ fn proposal_pages(
     Ok((pages, request))
 }
 
-fn remote_client(metadata: &Path, url: &str) -> Result<Remote> {
+pub(crate) fn remote_client(metadata: &Path, url: &str) -> Result<Remote> {
     let path = metadata.join(TOKEN_FILE);
     let mut token = String::new();
     crate::repository::open_regular_file_nofollow(&path)?

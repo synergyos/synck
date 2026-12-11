@@ -30,24 +30,24 @@ pub(super) struct DurableSubtreeGuard {
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RevertIntentItem {
-    pub(super) item_id: ItemId,
-    pub(super) item_type: String,
-    pub(super) before: Option<RevertItemState>,
-    pub(super) after: RevertItemState,
+pub(crate) struct RevertIntentItem {
+    pub(crate) item_id: ItemId,
+    pub(crate) item_type: String,
+    pub(crate) before: Option<RevertItemState>,
+    pub(crate) after: RevertItemState,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RevertItemState {
-    pub(super) plain_digest: Option<String>,
-    pub(super) parent_id: Option<ItemId>,
-    pub(super) name: String,
-    pub(super) path: String,
-    pub(super) live: bool,
-    pub(super) head_seq: i64,
-    pub(super) blob_id: Option<ObjectId>,
-    pub(super) size: Option<i64>,
+pub(crate) struct RevertItemState {
+    pub(crate) plain_digest: Option<String>,
+    pub(crate) parent_id: Option<ItemId>,
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) live: bool,
+    pub(crate) head_seq: i64,
+    pub(crate) blob_id: Option<ObjectId>,
+    pub(crate) size: Option<i64>,
 }
 
 pub(super) fn build_revert_intent(
@@ -659,7 +659,6 @@ pub(super) fn validate_inverse_stage_entries(
 }
 
 pub(super) fn entry_matches_revert_state(
-    repository: &Repository,
     path: &Path,
     item_type: &str,
     state: &RevertItemState,
@@ -683,7 +682,7 @@ pub(super) fn entry_matches_revert_state(
             }
             let digest = match &state.plain_digest {
                 Some(digest) => digest.clone(),
-                None => repository.plain_digest(state.blob_id.as_ref().ok_or_else(|| {
+                None => crate::objects::plain_digest(state.blob_id.as_ref().ok_or_else(|| {
                     LocalError::Integrity(
                         "revert FILE has neither content nor plaintext digest".into(),
                     )
@@ -1009,7 +1008,35 @@ impl Repository {
         self.validate_inverse_objects(&intent.items)
     }
 
-    pub(super) fn validate_inverse_destinations(&self, items: &[RevertIntentItem]) -> Result<()> {
+    #[cfg(test)]
+    pub(super) fn ensure_revert_stage(&self) -> Result<PathBuf> {
+        self.ensure_inverse_stage(REVERT_STAGE_NAME)
+    }
+
+    pub(super) fn write_revert_intent(&self, intent: &RevertIntent) -> Result<()> {
+        self.write_json_intent(REVERT_INTENT_NAME, "revert", intent)
+    }
+
+    pub(super) fn read_revert_intent(&self) -> Result<Option<RevertIntent>> {
+        self.read_json_intent(REVERT_INTENT_NAME, "revert")
+    }
+
+    pub(super) fn clear_revert_intent(&self) -> Result<()> {
+        self.clear_intent(REVERT_INTENT_NAME)
+    }
+}
+
+/// Where inverse items are written: a repository's working tree, or a
+/// server checkout's. Staging lives in `target_metadata`.
+pub(crate) trait InverseTarget: Sync {
+    fn target_root(&self) -> &Path;
+    fn target_metadata(&self) -> &Path;
+    /// Write a new file at `display` holding the object's bytes.
+    fn write_target_file(&self, display: &str, blob_id: &ObjectId, size: i64) -> Result<()>;
+    /// Make sure a folder is at `display`.
+    fn create_target_folder(&self, display: &str) -> Result<()>;
+
+    fn validate_inverse_destinations(&self, items: &[RevertIntentItem]) -> Result<()> {
         let sources: HashSet<&str> = items
             .iter()
             .filter(|item| item.after.live)
@@ -1028,8 +1055,8 @@ impl Repository {
         }
         for (parent, desired) in targets {
             let parent_path = parent.as_deref().map_or_else(
-                || self.root_path().to_path_buf(),
-                |parent| self.root_path().join(display_to_path(parent)),
+                || self.target_root().to_path_buf(),
+                |parent| self.target_root().join(display_to_path(parent)),
             );
             let metadata = match std::fs::symlink_metadata(&parent_path) {
                 Ok(metadata) => metadata,
@@ -1097,7 +1124,7 @@ impl Repository {
         Ok(())
     }
 
-    pub(super) fn materialize_inverse_items(
+    fn materialize_inverse_items(
         &self,
         items: &[RevertIntentItem],
         stage_name: &str,
@@ -1179,8 +1206,8 @@ impl Repository {
         })
     }
 
-    pub(super) fn ensure_inverse_stage(&self, stage_name: &str) -> Result<PathBuf> {
-        let stage = self.metadata_path().join(stage_name);
+    fn ensure_inverse_stage(&self, stage_name: &str) -> Result<PathBuf> {
+        let stage = self.target_metadata().join(stage_name);
         match std::fs::symlink_metadata(&stage) {
             Ok(metadata) if metadata.file_type().is_dir() && !is_link_or_reparse(&metadata) => {}
             Ok(_) => {
@@ -1190,7 +1217,7 @@ impl Repository {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir(&stage).at("create inverse staging", &stage)?;
-                sync_directory(self.metadata_path())?;
+                sync_directory(self.target_metadata())?;
             }
             Err(source) => {
                 return Err(LocalError::Io {
@@ -1203,14 +1230,9 @@ impl Repository {
         Ok(stage)
     }
 
-    #[cfg(test)]
-    pub(super) fn ensure_revert_stage(&self) -> Result<PathBuf> {
-        self.ensure_inverse_stage(REVERT_STAGE_NAME)
-    }
-
-    pub(super) fn stage_revert_item(&self, stage: &Path, item: &RevertIntentItem) -> Result<()> {
+    fn stage_revert_item(&self, stage: &Path, item: &RevertIntentItem) -> Result<()> {
         let staged = stage.join(item.item_id.as_str());
-        if entry_matches_revert_state(self, &staged, &item.item_type, &item.after)? {
+        if entry_matches_revert_state(&staged, &item.item_type, &item.after)? {
             return Ok(());
         }
         if path_exists_nofollow(&staged)? {
@@ -1220,10 +1242,10 @@ impl Repository {
             )));
         }
 
-        let source = self.root_path().join(display_to_path(&item.after.path));
-        if entry_matches_revert_state(self, &source, &item.item_type, &item.after)? {
+        let source = self.target_root().join(display_to_path(&item.after.path));
+        if entry_matches_revert_state(&source, &item.item_type, &item.after)? {
             rename_noreplace(&source, &staged).at("stage reverted item", &source)?;
-            sync_display_parent(self.root_path(), &item.after.path)?;
+            sync_display_parent(self.target_root(), &item.after.path)?;
             sync_directory(stage)?;
             return Ok(());
         }
@@ -1232,7 +1254,7 @@ impl Repository {
                 .before
                 .as_ref()
                 .filter(|before| before.live && before.path == item.after.path)
-                && entry_matches_revert_state(self, &source, &item.item_type, before)?
+                && entry_matches_revert_state(&source, &item.item_type, before)?
             {
                 return Ok(());
             }
@@ -1243,8 +1265,8 @@ impl Repository {
         }
 
         if let Some(before) = item.before.as_ref().filter(|state| state.live) {
-            let target = self.root_path().join(display_to_path(&before.path));
-            if entry_matches_revert_state(self, &target, &item.item_type, before)? {
+            let target = self.target_root().join(display_to_path(&before.path));
+            if entry_matches_revert_state(&target, &item.item_type, before)? {
                 return Ok(());
             }
             return Err(LocalError::Integrity(format!(
@@ -1255,14 +1277,10 @@ impl Repository {
         Ok(())
     }
 
-    pub(super) fn publish_revert_folder(
-        &self,
-        stage: &Path,
-        item: &RevertIntentItem,
-    ) -> Result<()> {
+    fn publish_revert_folder(&self, stage: &Path, item: &RevertIntentItem) -> Result<()> {
         let before = item.before.as_ref().expect("filtered revert folder");
-        let target = self.root_path().join(display_to_path(&before.path));
-        if entry_matches_revert_state(self, &target, "FOLDER", before)? {
+        let target = self.target_root().join(display_to_path(&before.path));
+        if entry_matches_revert_state(&target, "FOLDER", before)? {
             return Ok(());
         }
         if path_exists_nofollow(&target)? {
@@ -1272,19 +1290,19 @@ impl Repository {
             )));
         }
         let staged = stage.join(item.item_id.as_str());
-        if entry_matches_revert_state(self, &staged, "FOLDER", &item.after)? {
+        if entry_matches_revert_state(&staged, "FOLDER", &item.after)? {
             rename_noreplace(&staged, &target).at("publish reverted folder", &target)?;
             sync_directory(stage)?;
-            sync_display_parent(self.root_path(), &before.path)
+            sync_display_parent(self.target_root(), &before.path)
         } else {
-            self.materialize_recovered_folder(&before.path)
+            self.create_target_folder(&before.path)
         }
     }
 
-    pub(super) fn publish_revert_file(&self, stage: &Path, item: &RevertIntentItem) -> Result<()> {
+    fn publish_revert_file(&self, stage: &Path, item: &RevertIntentItem) -> Result<()> {
         let before = item.before.as_ref().expect("filtered revert file");
-        let target = self.root_path().join(display_to_path(&before.path));
-        if entry_matches_revert_state(self, &target, "FILE", before)? {
+        let target = self.target_root().join(display_to_path(&before.path));
+        if entry_matches_revert_state(&target, "FILE", before)? {
             return Ok(());
         }
         if path_exists_nofollow(&target)? {
@@ -1294,29 +1312,28 @@ impl Repository {
             )));
         }
         let staged = stage.join(item.item_id.as_str());
-        if entry_matches_revert_state(self, &staged, "FILE", before)? {
+        if entry_matches_revert_state(&staged, "FILE", before)? {
             rename_noreplace(&staged, &target).at("publish reverted file", &target)?;
             sync_directory(stage)?;
-            sync_display_parent(self.root_path(), &before.path)
+            sync_display_parent(self.target_root(), &before.path)
         } else {
-            self.write_working_file(
+            self.write_target_file(
                 &before.path,
                 before
                     .blob_id
                     .as_ref()
                     .expect("validated reverted FILE has a blob"),
                 before.size.expect("validated reverted FILE has a size"),
-                false,
             )
         }
     }
 
-    pub(super) fn remove_inverse_stage(&self, stage_name: &str) -> Result<()> {
-        let stage = self.metadata_path().join(stage_name);
+    fn remove_inverse_stage(&self, stage_name: &str) -> Result<()> {
+        let stage = self.target_metadata().join(stage_name);
         match std::fs::symlink_metadata(&stage) {
             Ok(_) => {
                 remove_tree_nofollow(&stage)?;
-                sync_directory(self.metadata_path())
+                sync_directory(self.target_metadata())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(source) => Err(LocalError::Io {
@@ -1326,16 +1343,22 @@ impl Repository {
             }),
         }
     }
+}
 
-    pub(super) fn write_revert_intent(&self, intent: &RevertIntent) -> Result<()> {
-        self.write_json_intent(REVERT_INTENT_NAME, "revert", intent)
+impl InverseTarget for Repository {
+    fn target_root(&self) -> &Path {
+        self.root_path()
     }
 
-    pub(super) fn read_revert_intent(&self) -> Result<Option<RevertIntent>> {
-        self.read_json_intent(REVERT_INTENT_NAME, "revert")
+    fn target_metadata(&self) -> &Path {
+        self.metadata_path()
     }
 
-    pub(super) fn clear_revert_intent(&self) -> Result<()> {
-        self.clear_intent(REVERT_INTENT_NAME)
+    fn write_target_file(&self, display: &str, blob_id: &ObjectId, size: i64) -> Result<()> {
+        self.write_working_file(display, blob_id, size, false)
+    }
+
+    fn create_target_folder(&self, display: &str) -> Result<()> {
+        self.materialize_recovered_folder(display)
     }
 }

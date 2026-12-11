@@ -10,10 +10,11 @@ use synck_vcs_sqlite::{
 use crate::error::{LocalError, Result};
 
 /// One working tree's database. It attaches the history it is based on
-/// read-only: beside it in a repository, the origin's in a clone.
+/// read-only: beside it in a repository, the origin's in a clone. A server
+/// checkout keeps no history, so its database attaches none.
 #[derive(Clone)]
 pub(crate) struct LocalDatabase {
-    history: SqliteStorage,
+    history: Option<SqliteStorage>,
     path: PathBuf,
 }
 
@@ -26,7 +27,18 @@ impl LocalDatabase {
     }
 
     pub(crate) fn new(history: SqliteStorage, path: PathBuf) -> Self {
-        Self { history, path }
+        Self {
+            history: Some(history),
+            path,
+        }
+    }
+
+    /// A server checkout's database, with no history to attach.
+    pub(crate) fn without_history(path: PathBuf) -> Self {
+        Self {
+            history: None,
+            path,
+        }
     }
 
     #[cfg(test)]
@@ -49,11 +61,13 @@ impl LocalDatabase {
     fn open(&self, writable: bool, create: bool) -> Result<Connection> {
         // Validate history independently. Local transactions can read it through the
         // attachment, but cannot write it or couple acceptance to a cache update.
-        drop(
-            self.history
-                .open_readonly()
-                .map_err(|e| LocalError::Integrity(e.to_string()))?,
-        );
+        if let Some(history) = &self.history {
+            drop(
+                history
+                    .open_readonly()
+                    .map_err(|e| LocalError::Integrity(e.to_string()))?,
+            );
+        }
         let path = &self.path;
         if create {
             remove_stale_sidecars(path)?;
@@ -84,8 +98,10 @@ impl LocalDatabase {
             connection.pragma_update(None, "synchronous", "NORMAL")?;
             keep_wal_on_close(&connection)?;
         }
-        let history = self
-            .history
+        let Some(history) = &self.history else {
+            return Ok(connection);
+        };
+        let history = history
             .path()
             .canonicalize()
             .map_err(|e| LocalError::Invalid(format!("cannot resolve history path: {e}")))?;

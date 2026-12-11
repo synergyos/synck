@@ -167,6 +167,12 @@ by item ID; `cat FOLDER/ITEM_ID` renders a record from its own history as
 `--json` prints each entry's path and protocol state. An encrypted repository
 cannot be read this way. The reading code is `synck_local::remote_read`.
 
+`synck checkout URL [DIR] --include PATH` writes working files without the
+history ([server checkouts](local-repository.md#server-checkouts-working-files-without-history)):
+it follows its paths through rooted `/state` reads, resolves them with
+`/paths`, reads file versions with `/items/histories`, fetches content with
+`/objects` and commits through `/proposals`. It needs protocol 3.
+
 ## History and leases
 
 - `POST /history` packs published history pages straight from the
@@ -210,7 +216,7 @@ A request names its protocol in the `synck-protocol` header and is answered
 in the lower of that and 3; without the header it is protocol 2, where
 `/paths` and `/children` are `NOT_FOUND`. The state reads read a map of the
 repository's items kept in its local database (`.synck/repository.local.sqlite3`,
-schema 17). Each read first extends it with the commits published since, so
+schema 18). Each read first extends it with the commits published since, so
 the first read after a long time without one costs a pass over those commits;
 the map is rebuilt from history whenever it no longer matches it. A token
 reads the whole repository: a rooted `/state` read narrows what is sent, not

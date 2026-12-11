@@ -94,6 +94,12 @@ makes a clone that commits, pulls and pushes through the server and keeps
 working offline. Caddy in front provides TLS ([`deploy/Caddyfile`](deploy/Caddyfile));
 see [the sync server](docs/sync-server.md).
 
+`synck checkout URL` is the exception to the promise, by request: it writes the
+working files of a served repository, or only the paths given with
+`--include`, without its history. It trusts the server, sends each commit at
+once and refuses commands that need the history; `synck clone` keeps a
+complete copy instead.
+
 [Items, events and commits](https://synckhub.com/synck/internals) and the
 [system design](https://synckhub.com/synck/internals/system-design) explain the
 model in depth, including its [trade-offs against Git, Lore, Perforce and plain

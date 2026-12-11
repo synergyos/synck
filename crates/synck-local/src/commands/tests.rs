@@ -11,6 +11,7 @@ use synck_vcs::types::{
     canonical_commit_bytes_for_hash, canonical_event_proposal_bytes, compute_commit_id,
 };
 
+use super::InverseTarget;
 use super::{
     CommitOutcome, WORKTREE_RESTORE_INTENT_NAME, WORKTREE_RESTORE_INTENT_VERSION,
     WORKTREE_RESTORE_STAGE_NAME, WorktreeRestoreIntent, build_recover_intent, build_revert_intent,
@@ -244,10 +245,7 @@ async fn inverse_stage_rejects_a_windows_junction() {
         blob_id: None,
         size: None,
     };
-    let repo_root = tempfile::tempdir().unwrap();
-    init(repo_root.path(), "author").await.unwrap();
-    let repository = Repository::discover(repo_root.path()).await.unwrap();
-    assert!(!entry_matches_revert_state(&repository, &junction, "FOLDER", &state).unwrap());
+    assert!(!entry_matches_revert_state(&junction, "FOLDER", &state).unwrap());
 }
 
 #[tokio::test]

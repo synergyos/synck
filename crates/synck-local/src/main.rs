@@ -14,6 +14,7 @@ use synck_local::{
 const CLEAN_STATUS_MESSAGE: &str = "nothing to commit, working tree clean";
 
 mod cli_json;
+mod server_checkout_cli;
 
 const CONTEXT_CHANGE_LIMIT: usize = 100;
 /// Each command holds the repository lock for its whole run, so commands
@@ -231,14 +232,58 @@ enum Command {
         #[arg(long)]
         on_demand: bool,
     },
+    /// Write the working files of a repository a sync server holds, without
+    /// its history.
+    ///
+    /// URL is https://HOST/v2/repositories/REPO_ID, with the token in
+    /// SYNCK_TOKEN. A server checkout keeps only the state it last read and
+    /// trusts the server: status, diff, pull, commit, resolve, restore, edit,
+    /// versions and history work; commands that need the whole history
+    /// refuse. `synck clone URL` makes a complete copy instead. Each commit is
+    /// sent at once. To resume an interrupted checkout, repeat the command.
+    Checkout {
+        url: String,
+        /// New or empty directory; the current one by default.
+        directory: Option<PathBuf>,
+        /// Check out only this file or folder; repeat for more.
+        #[arg(long = "include")]
+        include: Vec<String>,
+        /// Name recorded on commits from the checkout.
+        #[arg(long)]
+        author: String,
+    },
+    /// Replace exact text in a working file, checking it out first if needed.
+    ///
+    /// `--old` must occur exactly once, or with `--all` at least once. The
+    /// file is replaced in one step: it holds the old text or the new.
+    Edit {
+        path: PathBuf,
+        /// Text to replace, exactly as in the file.
+        #[arg(long, allow_hyphen_values = true)]
+        old: String,
+        /// Replacement text.
+        #[arg(long, allow_hyphen_values = true)]
+        new: String,
+        /// Replace every occurrence.
+        #[arg(long)]
+        all: bool,
+    },
     /// Bring in commits from other working trees or the sync server, keeping local changes.
     Pull {
         /// Then check out only these files and folders; repeat for more.
         #[arg(long = "include")]
         include: Vec<String>,
+        /// Then check out these files and folders as well; repeat for more.
+        /// Local changes may stay.
+        #[arg(long = "add", conflicts_with = "include")]
+        add: Vec<String>,
     },
     /// Send a clone's held commits to its origin or sync server, after pulling.
-    Push,
+    Push {
+        /// List what would be sent, and send nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Copy a committed file or folder as an alternative in the same history.
     ///
     /// Each copy records the revision it began as. Work on the alternative,
@@ -293,6 +338,10 @@ enum Command {
         /// Commit message.
         #[arg(short = 'm', long)]
         message: Option<String>,
+        /// In a server checkout, list what the commit would send, and send
+        /// nothing.
+        #[arg(long)]
+        dry_run: bool,
         /// Commit only changes under these paths.
         paths: Vec<PathBuf>,
     },
@@ -982,6 +1031,27 @@ async fn run(cli: Cli) -> Result<ExitCode, (LocalError, bool)> {
         run_remote_read(&cli.command, cli.json).map_err(|error| (error, false))?;
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::Checkout {
+        url,
+        directory,
+        include,
+        author,
+    } = &cli.command
+    {
+        let directory = directory.as_deref().unwrap_or(Path::new("."));
+        return server_checkout_cli::checkout(cli.json, url, directory, include, author);
+    }
+    if let Some(root) =
+        synck_local::server_checkout::discover(&current).map_err(|error| (error, false))?
+    {
+        return server_checkout_cli::run(
+            cli.command,
+            cli.json,
+            &root,
+            current,
+            align_change_markers,
+        );
+    }
     if let Command::Clone {
         origin,
         destination,
@@ -1421,6 +1491,10 @@ async fn run_checkout(
             Ok(ExitCode::SUCCESS)
         }
         .await,
+        Command::Commit { dry_run: true, .. } => Err((
+            LocalError::Invalid("--dry-run is for server checkouts; synck status shows what a commit takes".into()),
+            false,
+        )),
         Command::Commit { message, paths, .. } => async {
                 // Non-portable names are renamed and the commit retried. Checking
                 // first would scan the checkout twice on every commit.
@@ -2013,8 +2087,15 @@ async fn run_checkout(
             Ok(ExitCode::SUCCESS)
         }
         .await,
-        Command::Pull { include } => async {
+        Command::Pull { include, add } => async {
             let outcome = repository.pull().await.map_err(|error| (error, false))?;
+            if let Some(paths) = repository.checkout_paths().filter(|_| !add.is_empty()) {
+                let paths = paths.iter().chain(&add).cloned().collect::<Vec<_>>();
+                repository
+                    .set_checkout_paths(&paths)
+                    .await
+                    .map_err(|error| (error, false))?;
+            }
             if !include.is_empty() {
                 repository
                     .set_checkout_paths(&include)
@@ -2110,7 +2191,41 @@ async fn run_checkout(
             Ok(ExitCode::SUCCESS)
         }
         .await,
-        Command::Push => async {
+        Command::Push { dry_run: true } => async {
+            let held = repository.held_commits().await.map_err(|error| (error, false))?.unwrap_or_default();
+            print_outcome(
+                json,
+                json!({"held_commits": held}),
+                format_args!("would push {} commits{}{}", held.len(), if held.is_empty() { "" } else { ": " }, held.join(", ")),
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        .await,
+        Command::Edit { path, old, new, all } => async {
+            let root = repository.repository_root().to_path_buf();
+            let display = synck_local::server_checkout::repository_path(&root, &current, &path)
+                .map_err(|error| (error, false))?;
+            if let Some(paths) = repository.checkout_paths()
+                && !paths.iter().any(|root| display == *root || display.starts_with(&format!("{root}/")))
+            {
+                let paths = paths.iter().cloned().chain([display.clone()]).collect::<Vec<_>>();
+                repository
+                    .set_checkout_paths(&paths)
+                    .await
+                    .map_err(|error| (error, false))?;
+            }
+            let replaced = synck_local::server_checkout::edit_text(&root, &display, &old, &new, all)
+                .map_err(|error| (error, false))?;
+            print_outcome(
+                json,
+                json!({"edited": path, "replaced": replaced}),
+                format_args!("edited {} ({replaced} replaced)", path.display()),
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        .await,
+        Command::Checkout { .. } => unreachable!("a checkout runs before any repository opens"),
+        Command::Push { .. } => async {
             let outcome = repository.push().await.map_err(|error| (error, false))?;
             print_outcome(
                 json,
@@ -2940,7 +3055,8 @@ fn uses_worktree(command: &Command) -> bool {
                 | Command::Restore { .. }
                 | Command::RestoreTree { .. }
                 | Command::Pull { .. }
-                | Command::Push
+                | Command::Push { .. }
+                | Command::Edit { .. }
                 | Command::Duplicate { .. }
                 | Command::Adopt { .. }
                 | Command::Version {

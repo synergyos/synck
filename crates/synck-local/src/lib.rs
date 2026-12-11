@@ -31,6 +31,7 @@ mod raw_object;
 mod remote;
 pub mod remote_read;
 mod repository;
+pub mod server_checkout;
 mod tree_materialization;
 mod versions;
 mod working_tree_edit;

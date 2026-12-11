@@ -27,7 +27,7 @@ use crate::chunk_store::{ChunkStore, OBJECT_STORE_FILE, StorageMode};
 use crate::error::{IoContext, LocalError, Result};
 
 use crate::portable::FORMAT_VERSION;
-const LOCAL_SCHEMA_VERSION: i64 = 17;
+const LOCAL_SCHEMA_VERSION: i64 = 18;
 pub(crate) const MONITOR_LOCK_FILE: &str = "monitor.lock";
 const PAGE_SIZE: usize = 1_024;
 const SQLITE_ITEM_ID_CHUNK_SIZE: usize = 900;
@@ -141,6 +141,39 @@ const LOCAL_SCHEMA_16_TO_17: &str = "
     CREATE INDEX local_state_items_by_location ON local_state_items (location_id)
     WHERE location_id IS NOT NULL;
     UPDATE local_schema_meta SET version = 17;
+";
+
+/// Version 18 adds a server checkout's base: one row per file and folder it
+/// follows, the subtrees it follows and its state feed position
+/// (`server_checkout.rs`). Other working trees leave them empty.
+const LOCAL_SCHEMA_17_TO_18: &str = "
+    CREATE TABLE local_checkout_items (
+        item_id TEXT PRIMARY KEY,
+        item_type TEXT NOT NULL CHECK (item_type IN ('FILE', 'FOLDER')),
+        parent_id TEXT,
+        name TEXT NOT NULL CHECK (name <> ''),
+        head_seq INTEGER NOT NULL CHECK (head_seq > 0),
+        lifecycle_state INTEGER NOT NULL CHECK (lifecycle_state IN (1, 2, 3)),
+        content_id TEXT,
+        content_size INTEGER,
+        changed_seq INTEGER NOT NULL CHECK (changed_seq >= 0),
+        ancestor INTEGER NOT NULL CHECK (ancestor IN (0, 1)),
+        CHECK ((item_type = 'FILE') = (content_id IS NOT NULL)),
+        CHECK ((content_id IS NULL) = (content_size IS NULL)),
+        CHECK (content_size IS NULL OR content_size >= 0)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE local_checkout_roots (
+        item_id TEXT PRIMARY KEY,
+        path TEXT NOT NULL UNIQUE CHECK (path <> '')
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE local_checkout_position (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        position TEXT NOT NULL,
+        through TEXT
+    ) STRICT;
+    UPDATE local_schema_meta SET version = 18;
 ";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -2906,10 +2939,15 @@ pub(crate) fn initialize_checkout_schema(
     };
     match version {
         LOCAL_SCHEMA_VERSION => {}
-        16 => transaction.execute_batch(LOCAL_SCHEMA_16_TO_17)?,
+        17 => transaction.execute_batch(LOCAL_SCHEMA_17_TO_18)?,
+        16 => {
+            transaction.execute_batch(LOCAL_SCHEMA_16_TO_17)?;
+            transaction.execute_batch(LOCAL_SCHEMA_17_TO_18)?;
+        }
         15 => {
             transaction.execute_batch(LOCAL_SCHEMA_15_TO_16)?;
             transaction.execute_batch(LOCAL_SCHEMA_16_TO_17)?;
+            transaction.execute_batch(LOCAL_SCHEMA_17_TO_18)?;
         }
         14 => {
             transaction.execute_batch(LOCAL_SCHEMA_14_OUT)?;

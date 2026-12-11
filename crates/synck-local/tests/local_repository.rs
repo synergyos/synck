@@ -2404,7 +2404,7 @@ async fn repository_open_rejects_unknown_local_schema_objects() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
     assert_eq!(storage_tables, 1);
     assert_eq!(foreign_views, 1);
 }
@@ -2463,7 +2463,10 @@ async fn repository_open_migrates_local_schema_15_to_record_skipped_entries() {
     let connection = rusqlite::Connection::open(&database).unwrap();
     connection
         .execute_batch(
-            "DROP TABLE local_worktree_skipped;
+            "DROP TABLE local_checkout_items;
+             DROP TABLE local_checkout_roots;
+             DROP TABLE local_checkout_position;
+             DROP TABLE local_worktree_skipped;
              DROP TABLE local_state_position;
              DROP TABLE local_state_items;
              UPDATE local_schema_meta SET version = 15;",
@@ -2481,7 +2484,7 @@ async fn repository_open_migrates_local_schema_15_to_record_skipped_entries() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
 }
 
 #[tokio::test]
@@ -2562,7 +2565,7 @@ async fn repository_open_migrates_local_schema_14_keeping_every_row() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
     for (table, expected) in tables.into_iter().zip(counts) {
         assert_eq!(count(&connection, table), expected, "{table}");
     }

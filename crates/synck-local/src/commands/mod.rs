@@ -82,10 +82,12 @@ pub(crate) use held::{
 pub use history::*;
 use moves::*;
 pub use pull::{Conflict, PullOutcome};
+pub(crate) use pull::{Merged, plan_pull, read_conflicts, write_conflicts};
 use pull::{PULL_INTENT_NAME, PULL_STAGE_NAME};
 pub use recover::*;
 pub(crate) use restore::*;
 use revert::*;
+pub(crate) use revert::{InverseTarget, RevertIntentItem};
 pub(crate) use withdrawn::live_withdrawn_objects;
 pub use withdrawn::{WITHDRAWN_DAYS, WithdrawnFileVersion, WithdrawnSave};
 
@@ -566,7 +568,7 @@ fn validate_historical_item_event(event: &EventRow, item_id: &ItemId) -> Result<
     Ok(proposal)
 }
 
-fn content_from_event(event: &EventProposal) -> Result<(ObjectId, i64)> {
+pub(crate) fn content_from_event(event: &EventProposal) -> Result<(ObjectId, i64)> {
     crate::event_profile::parse_content(event).map_err(LocalError::Integrity)
 }
 

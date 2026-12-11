@@ -277,11 +277,16 @@ impl Repository {
     /// A FILE's content object holds its plain bytes, so its ID is their SHA-256:
     /// capture names it so, and every read refuses other bytes.
     pub(crate) fn plain_digest(&self, id: &ObjectId) -> Result<String> {
-        id.as_str()
-            .strip_prefix("sha256:")
-            .map(str::to_string)
-            .ok_or_else(|| LocalError::Integrity(format!("object ID has no SHA-256 digest: {id}")))
+        plain_digest(id)
     }
+}
+
+/// The SHA-256 of an unencrypted content object's bytes: its ID's digest.
+pub(crate) fn plain_digest(id: &ObjectId) -> Result<String> {
+    id.as_str()
+        .strip_prefix("sha256:")
+        .map(str::to_string)
+        .ok_or_else(|| LocalError::Integrity(format!("object ID has no SHA-256 digest: {id}")))
 }
 
 #[cfg(test)]

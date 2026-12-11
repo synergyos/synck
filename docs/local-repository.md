@@ -328,6 +328,57 @@ To obtain a complete copy directly from the server, use
   (see [portable repositories](portable-repository.md#copies-from-a-sync-server)).
   An HTTPS clone cannot be cloned again or served; clone the server URL instead.
 
+### Server checkouts: working files without history
+
+`synck checkout https://HOST/v2/repositories/REPO_ID [DIRECTORY] --author NAME`
+writes the working files of a repository a [sync server](sync-server.md) holds,
+with the token in `SYNCK_TOKEN`; `--include PATH`, repeated, writes only those
+files and folders. It keeps no history: only each file and folder as the
+server last served it, and the content of those versions, verified by hash. It
+trusts the server for everything else, which is why `synck clone` is the
+default way to work and this is not. To resume an interrupted checkout, repeat
+the same command.
+
+```sh
+SYNCK_TOKEN=... synck checkout https://sync.example/v2/repositories/0190... work --include Drafts --author agent
+cd work
+synck edit Drafts/brief.txt --old "first draft" --new "second draft"
+synck commit -m "Revise the brief"   # one proposal, sent at once
+```
+
+- `status` says it is a server checkout (`"kind": "server_checkout"` in
+  `--json`); `diff` compares the working files with the versions last read,
+  Office documents and PDFs by their text.
+- `pull` reads the server's changes since the last read and merges them with
+  local changes as a clone's pull does: text three ways, other files with a
+  `~theirs` copy, and a move or delete against an edit stops with `CONFLICT`.
+  `resolve` marks a conflict done. `pull --add PATH` writes more paths and may
+  run with local changes; `pull --include PATH` replaces the paths and needs a
+  clean working tree.
+- `commit -m MSG` sends one commit at once, based on the versions last read.
+  If the server has a newer version of an item it changes, the commit is
+  refused (`CONFLICT`, listing the paths) and nothing here changes: `pull`,
+  then commit again. `commit --dry-run` lists what it would send. A commit cut
+  off before its answer is finished by the next `commit`, `pull` or `push`
+  under the same operation ID; `status` shows it as `pending_commit`.
+- `restore PATH` puts back the version last read, or with `--item-seq` an
+  older one; `versions` and `history` read a file's history from the server.
+- `edit PATH --old TEXT --new TEXT [--all]` replaces exact text in one step,
+  writing the file first if the checkout does not hold it. `--old` must occur
+  once, or with `--all` at least once. It works in any working tree.
+- `log`, `show`, `compare`, `diff A B`, `restore-tree`, `revert`, `recover`,
+  `deleted`, `export`, `fsck`, `archive` and the other history commands refuse
+  and point to `synck clone`.
+
+The checkout's state is in `.synck`: `config.json` (`"kind":
+"server_checkout"`), `remote-token`, the versions last read in
+`repository.local.sqlite3` (tables `local_checkout_items`, `local_checkout_roots`
+and `local_checkout_position`; unlike a clone's, not rebuilt from history),
+their content in `objects/`, and while unfinished `pull.json` or
+`commit.json`. A pull writes its files from content already fetched, so one cut
+off is finished by the next command without the server. Folders above the
+included paths are kept as they were when the path was added.
+
 ## Alternatives instead of branches
 
 An alternative is a copy of a file or folder inside the same history: a design

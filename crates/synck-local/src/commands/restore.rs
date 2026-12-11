@@ -216,7 +216,7 @@ pub(crate) fn worktree_restore_manifest(
         .collect()
 }
 
-pub(super) fn reject_ignored_restore_descendants(
+pub(crate) fn reject_ignored_restore_descendants(
     root: &Dir,
     committed: &BTreeMap<String, CommittedNode>,
     items: &[RevertIntentItem],

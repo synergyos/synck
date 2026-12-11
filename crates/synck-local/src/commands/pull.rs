@@ -28,17 +28,17 @@ pub(super) const CONFLICTS_FILE: &str = "conflicts.json";
 /// A file a pull merged.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Merged {
-    pub(super) path: String,
-    pub(super) item_id: ItemId,
+pub(crate) struct Merged {
+    pub(crate) path: String,
+    pub(crate) item_id: ItemId,
     /// The repository's head of the item that this merge took in.
-    pub(super) head_seq: i64,
+    pub(crate) head_seq: i64,
     /// SHA-256 of the working file as the merge left it.
-    pub(super) digest: String,
+    pub(crate) digest: String,
     /// Where the repository's version was written, when the file is not text.
-    pub(super) theirs: Option<String>,
+    pub(crate) theirs: Option<String>,
     /// Both sides changed the same lines, or the file is not text.
-    pub(super) conflicted: bool,
+    pub(crate) conflicted: bool,
 }
 
 /// An unresolved conflict, for `status`.
@@ -54,13 +54,13 @@ enum Resolution {
     Both { theirs: String },
 }
 
-struct PullPlan {
-    items: Vec<RevertIntentItem>,
-    merges: Vec<String>,
-    conflicts: Vec<String>,
+pub(crate) struct PullPlan {
+    pub(crate) items: Vec<RevertIntentItem>,
+    pub(crate) merges: Vec<String>,
+    pub(crate) conflicts: Vec<String>,
 }
 
-fn read_conflicts(metadata: &Path) -> Result<Vec<Merged>> {
+pub(crate) fn read_conflicts(metadata: &Path) -> Result<Vec<Merged>> {
     let path = metadata.join(CONFLICTS_FILE);
     match std::fs::read(&path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
@@ -73,7 +73,7 @@ fn read_conflicts(metadata: &Path) -> Result<Vec<Merged>> {
     }
 }
 
-fn write_conflicts(metadata: &Path, records: &[Merged]) -> Result<()> {
+pub(crate) fn write_conflicts(metadata: &Path, records: &[Merged]) -> Result<()> {
     let target = metadata.join(CONFLICTS_FILE);
     if records.is_empty() {
         return match std::fs::remove_file(&target) {
@@ -155,7 +155,7 @@ fn under(path: &str, ancestor: &str) -> bool {
 /// The writes that take `working` from `base` to `head` without touching a
 /// local change, the files to merge when `merge` is set, and every other path
 /// changed on both sides. Items in `settled` were merged already.
-fn plan_pull(
+pub(crate) fn plan_pull(
     base: &BTreeMap<String, CommittedNode>,
     head: &BTreeMap<String, CommittedNode>,
     working: &BTreeMap<String, WorkingNode>,

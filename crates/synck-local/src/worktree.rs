@@ -1002,6 +1002,75 @@ impl Repository {
     }
 }
 
+/// What a server checkout's working files hold against `committed`, its base:
+/// the files and folders inside `selection` (every path when empty), their
+/// changes and the item each matched. The same scan, cache and identity
+/// matching as a repository's working tree, without a monitor.
+pub(crate) fn observe_server_checkout(
+    local: &crate::local_database::LocalDatabase,
+    root: &Dir,
+    committed: &BTreeMap<String, CommittedNode>,
+    selection: &[String],
+) -> Result<(
+    BTreeMap<String, WorkingNode>,
+    Vec<Change>,
+    HashMap<String, ItemId>,
+)> {
+    let cache = load_worktree_cache(local)?;
+    let (ignore, ignore_sha256) = load_ignore(root)?;
+    let tracked: BTreeSet<String> = committed.keys().cloned().collect();
+    let cache_by_identity = unique_cache_entries_by_identity(&cache.entries);
+    let mut working = BTreeMap::new();
+    let mut skipped = BTreeSet::new();
+    scan_dir(
+        root,
+        Path::new("."),
+        "",
+        true,
+        &tracked,
+        &ignore,
+        NativeHiddenMode::Ignore,
+        false,
+        true,
+        &cache.entries,
+        &cache_by_identity,
+        normalized_time(SystemTime::now())?,
+        &mut working,
+        &mut skipped,
+    )?;
+    crate::name_repairs::validate(root, &working)?;
+    let records = load_identity_records(local)?;
+    let selected = |path: &str| crate::checkout::selected(selection, path);
+    let matched = reconcile_identities(committed, &working, &records);
+    if let Some((item_id, moved_to)) = matched.iter().find(|(_, path)| !selected(path)) {
+        let moved_from = committed
+            .iter()
+            .find(|(_, node)| &node.item_id == item_id)
+            .map_or("a checked-out item", |(path, _)| path.as_str());
+        return Err(LocalError::Invalid(format!(
+            "{moved_from} was moved to {moved_to}, outside the checkout; move it back, \
+             or add that path with synck pull --add before moving it"
+        )));
+    }
+    working.retain(|path, _| selected(path));
+    skipped.retain(|path| selected(path));
+    let working_ids = matched
+        .iter()
+        .map(|(item_id, path)| (path.clone(), item_id.clone()))
+        .collect();
+    let changes = diff(committed, &working, &matched, &working_ids);
+    let identities = next_identity_records(committed, &working, &records, &matched);
+    let scan = ScanResult {
+        working,
+        skipped,
+        ignore_sha256,
+        monitor_token: None,
+        incremental_scopes: None,
+    };
+    publish_worktree_observation(local, &scan, &identities, &records)?;
+    Ok((scan.working, changes, working_ids))
+}
+
 pub(crate) fn scan_entry_without_ignore(
     root: &Dir,
     path: &str,
