@@ -18,6 +18,7 @@
 use super::*;
 use crate::comparison::{FileBytes, TEXT_DIFF_MAX_BYTES};
 use crate::history_install::ReplayConflict;
+use crate::merge::{Decision, decide};
 
 pub(super) const PULL_INTENT_VERSION: u32 = 1;
 pub(super) const PULL_INTENT_NAME: &str = "pull.json";
@@ -95,14 +96,10 @@ fn write_conflicts(metadata: &Path, records: &[Merged]) -> Result<()> {
 
 fn text(bytes: FileBytes) -> Option<String> {
     match bytes {
-        FileBytes::Bytes(bytes) => String::from_utf8(bytes)
-            .ok()
-            .filter(|text| !text.contains('\0')),
+        FileBytes::Bytes(bytes) => crate::merge::text(bytes),
         FileBytes::TooLarge => None,
     }
 }
-
-const CONFLICT_MARKERS: [&str; 2] = ["<<<<<<< ours", ">>>>>>> theirs"];
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -205,14 +202,16 @@ fn plan_pull(
             let file = item.item_type == "FILE";
             if local_ids.contains(&item.item_id) {
                 // Content changed on both sides, in place: merge it.
+                let base_path = base_states
+                    .get(&item.item_id)
+                    .map(|(path, _)| path.as_str());
                 if merge
-                    && file
-                    && before.live
-                    && item.after.live
-                    && item.after.path == *path
-                    && base
-                        .get(path)
-                        .is_some_and(|node| node.item_id == item.item_id)
+                    && decide(
+                        file,
+                        base_path,
+                        before.live.then_some(path.as_str()),
+                        item.after.live.then_some(item.after.path.as_str()),
+                    ) == Decision::Merge
                 {
                     merges.push(path.clone());
                 } else {
@@ -228,7 +227,11 @@ fn plan_pull(
                 if !working_restore_state(path, node, before.head_seq, &head_ids)
                     .is_ok_and(|local| same_revert_value(&local, before))
                 {
-                    if merge && file && node.kind == NodeKind::File {
+                    let file = file && node.kind == NodeKind::File;
+                    if merge
+                        && decide(file, None, Some(path.as_str()), Some(path.as_str()))
+                            == Decision::Merge
+                    {
                         merges.push(path.clone());
                     } else {
                         conflicts.insert(path.clone());
@@ -545,17 +548,10 @@ impl Repository {
                 text(self.read_working_bytes(path, mine)?),
                 text(self.read_object_bytes(&objects, path, theirs)?),
             ) {
-                let mut options = diffy::MergeOptions::new();
-                options.set_conflict_style(diffy::ConflictStyle::Merge);
-                return Ok(match options.merge(&base, &mine, &theirs) {
-                    Ok(merged) => Resolution::Text {
-                        bytes: merged.into_bytes(),
-                        conflicted: false,
-                    },
-                    Err(marked) => Resolution::Text {
-                        bytes: marked.into_bytes(),
-                        conflicted: true,
-                    },
+                let merged = crate::merge::merge_text(&base, &mine, &theirs);
+                return Ok(Resolution::Text {
+                    bytes: merged.text.into_bytes(),
+                    conflicted: merged.conflicted,
                 });
             }
         }
@@ -566,37 +562,14 @@ impl Repository {
 
     /// `<stem>.~theirs.<ext>` beside `path`, numbered when taken.
     fn theirs_path(&self, path: &str) -> Result<String> {
-        let (folder, name) = match path.rsplit_once('/') {
-            Some((folder, name)) => (Some(folder), name),
-            None => (None, path),
-        };
-        let (stem, extension) = match name.rsplit_once('.') {
-            Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
-            _ => (name, None),
-        };
-        for number in 1..=100 {
-            let tag = if number == 1 {
-                "~theirs".to_string()
-            } else {
-                format!("~theirs-{number}")
-            };
-            let name = match extension {
-                Some(extension) => format!("{stem}.{tag}.{extension}"),
-                None => format!("{stem}.{tag}"),
-            };
-            let candidate = match folder {
-                Some(folder) => format!("{folder}/{name}"),
-                None => name,
-            };
-            if std::fs::symlink_metadata(self.root_path().join(display_to_path(&candidate)))
-                .is_err()
-            {
-                return Ok(candidate);
-            }
-        }
-        Err(LocalError::Invalid(format!(
-            "no free name beside {path} for the repository's version"
-        )))
+        crate::merge::theirs_path(path, |candidate| {
+            std::fs::symlink_metadata(self.root_path().join(display_to_path(candidate))).is_ok()
+        })
+        .ok_or_else(|| {
+            LocalError::Invalid(format!(
+                "no free name beside {path} for the repository's version"
+            ))
+        })
     }
 
     /// Replace a working file with `bytes`, atomically.
@@ -685,10 +658,7 @@ impl Repository {
             if records[index].theirs.is_none() {
                 let file = self.root_path().join(display_to_path(&path));
                 let content = std::fs::read(&file).at("read", &file)?;
-                if String::from_utf8_lossy(&content)
-                    .lines()
-                    .any(|line| CONFLICT_MARKERS.contains(&line))
-                {
+                if crate::merge::has_conflict_markers(&content) {
                     return Err(LocalError::Invalid(format!(
                         "{path} still has conflict markers"
                     )));

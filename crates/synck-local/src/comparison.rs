@@ -303,7 +303,7 @@ fn text_diff_entry(
 /// The text of an Office document or a PDF at `path`, or "" for an absent
 /// side, and whether its lines fall under section lines: `Slide N`, `Sheet N`
 /// or `Page N`. None when the present side is not a readable document.
-fn document_text(path: Option<&str>, bytes: &[u8]) -> Option<(String, bool)> {
+pub(crate) fn document_text(path: Option<&str>, bytes: &[u8]) -> Option<(String, bool)> {
     let Some(path) = path.map(Path::new) else {
         return Some((String::new(), false));
     };
