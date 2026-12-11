@@ -1180,8 +1180,8 @@
     },
     {
       "type": "Refusal",
-      "bytes_hex": "0e",
-      "reason": "refusal code 14"
+      "bytes_hex": "0f",
+      "reason": "refusal code 15"
     },
     {
       "type": "Refusal",

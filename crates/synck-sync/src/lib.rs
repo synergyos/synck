@@ -56,6 +56,8 @@ pub const PACK_BYTES: u64 = 64 * 1024 * 1024;
 /// A pack entry's header: the object ID's 32 digest bytes, then its size as
 /// eight big-endian bytes. The object's exact bytes follow.
 pub const PACK_HEADER_BYTES: usize = 32 + 8;
+/// The most bytes a state read's `view` holds (protocol 3).
+pub const MAX_STATE_VIEW_BYTES: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
@@ -381,6 +383,10 @@ pub struct StateRequest {
     /// most `MAX_PAGE_RECORDS`; empty reads everything the credential may.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<ItemId>,
+    /// Protocol 3: the `view` of the page the position was taken from; empty
+    /// at bootstrap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub view: Vec<u8>,
 }
 impl StateRequest {
     pub fn validate(&self) -> Result<(), ProtocolError> {
@@ -397,6 +403,9 @@ impl StateRequest {
         let mut roots = std::collections::BTreeSet::new();
         if !self.roots.iter().all(|root| roots.insert(root)) {
             return Err(invalid("duplicate state root"));
+        }
+        if self.view.len() > MAX_STATE_VIEW_BYTES {
+            return Err(ProtocolError::Limit("state view"));
         }
         Ok(())
     }
@@ -444,6 +453,10 @@ pub struct StatePage {
     pub departed: Vec<StateDeparture>,
     pub through: Cursor,
     pub has_more: bool,
+    /// Protocol 3: the server's version of what the credential may read
+    /// under the roots, opaque to the client; empty when it never changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub view: Vec<u8>,
 }
 /// An item, and with it its descendants, that left the request's roots or the
 /// credential's subtrees in the commit at `changed_seq`.

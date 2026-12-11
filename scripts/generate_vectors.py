@@ -1271,7 +1271,7 @@ LIMITS = ["events_per_commit", "object_bytes", "quota_bytes"]
 REFUSALS = [
     "INVALID", "UNAUTHENTICATED", "FORBIDDEN", "NOT_FOUND", "OBJECT_MISSING", "CHECKPOINT",
     "LOCKED", "LOCK_LOST", "GENERATION", "OPERATION_REUSED", "OBJECTS_MISSING",
-    "UPLOAD_EXPIRED", "SERVER_OVERLOADED",
+    "UPLOAD_EXPIRED", "SERVER_OVERLOADED", "STATE_RESET",
 ]
 
 
@@ -1873,7 +1873,7 @@ def new_sync_wire():
          "no items"),
         ("Leases", u32(2) + enc("LeasedPath", leased), "list count past the end"),
         ("Refusal", u8(0), "refusal code 0"),
-        ("Refusal", u8(14), "refusal code 14"),
+        ("Refusal", u8(15), "refusal code 15"),
         ("Refusal", u8(1) + b"\0", "trailing byte"),
         ("ObjectPack", b"", "no objects"),
         ("ObjectPack", digest_bytes(sha_id(one)) + u64(5) + one, "size runs past the end"),

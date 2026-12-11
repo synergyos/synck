@@ -105,7 +105,9 @@ fn check_content_form(
 }
 
 /// `https://HOST/v2/repositories/REPO_ID`, or `http://` to a loopback host.
-/// Returns the URL without a trailing slash and the repository ID it names.
+/// A base path may come before `/v2/repositories/` (a server behind a path
+/// prefix). Returns the URL without a trailing slash and the repository ID it
+/// names.
 pub(crate) fn parse_url(url: &str) -> Result<(String, RepoId)> {
     let invalid = |reason: &str| {
         LocalError::Invalid(format!(
@@ -132,9 +134,16 @@ pub(crate) fn parse_url(url: &str) -> Result<(String, RepoId)> {
     }
     let repo_id = uri
         .path()
-        .strip_prefix("/v2/repositories/")
-        .filter(|id| !id.contains('/'))
-        .ok_or_else(|| invalid("its path is not /v2/repositories/REPO_ID"))?;
+        .rsplit_once("/v2/repositories/")
+        .filter(|(base, id)| {
+            !id.contains('/')
+                && base
+                    .split('/')
+                    .skip(1)
+                    .all(|segment| !matches!(segment, "" | "." | ".."))
+        })
+        .map(|(_, id)| id)
+        .ok_or_else(|| invalid("its path is not [BASE]/v2/repositories/REPO_ID"))?;
     let repo_id = RepoId::parse(repo_id).map_err(|_| invalid("its repository ID is not valid"))?;
     Ok((url.to_string(), repo_id))
 }
@@ -297,11 +306,21 @@ impl Remote {
         Self::message(self.post("history", request, &[])?)
     }
 
+    /// A state page, or None when the server answers `STATE_RESET`: what the
+    /// credential may read changed, and the roots must be read again from
+    /// the bootstrap position.
     pub(crate) fn state(
         &self,
         request: &synck_sync::StateRequest,
-    ) -> Result<synck_sync::StatePage> {
-        Self::message(self.post("state", request, &[])?)
+    ) -> Result<Option<synck_sync::StatePage>> {
+        let (status, body) = Self::read(self.post("state", request, &[])?)?;
+        if status.is_success() {
+            return synck_sync::decode(&body).map(Some).map_err(integrity);
+        }
+        match Self::refused_with(&body) {
+            Some(Refusal::StateReset) => Ok(None),
+            _ => Err(Self::refusal(status, &body)),
+        }
     }
 
     pub(crate) fn item_histories(

@@ -171,7 +171,8 @@ const LOCAL_SCHEMA_17_TO_18: &str = "
     CREATE TABLE local_checkout_position (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         position TEXT NOT NULL,
-        through TEXT
+        through TEXT,
+        view BLOB NOT NULL DEFAULT X''
     ) STRICT;
     UPDATE local_schema_meta SET version = 18;
 ";

@@ -1105,8 +1105,8 @@ fn batched_state_reads_bound_their_requests() {
     }
 }
 
-/// Protocol 3 adds roots to `StateRequest` and the committer to item
-/// histories; `Protocol2` keeps the old layouts for a protocol 2 peer, and the
+/// Protocol 3 adds roots and a view to `StateRequest` and the committer to
+/// item histories; `Protocol2` keeps the old layouts for a protocol 2 peer, and the
 /// new path reads round-trip.
 #[test]
 fn protocol_3_layouts_and_negotiation() {
@@ -1125,19 +1125,24 @@ fn protocol_3_layouts_and_negotiation() {
         after: position.clone(),
         limit: 10,
         roots: vec![root.clone()],
+        view: b"v1".to_vec(),
     };
     rooted.validate().unwrap();
     let decoded: StateRequest = decode(&encode(&rooted).unwrap()).unwrap();
-    assert_eq!(decoded.roots, [root.clone()]);
+    assert_eq!(
+        (decoded.roots, decoded.view),
+        (vec![root.clone()], b"v1".to_vec())
+    );
     assert!(encode(&Protocol2(rooted)).is_err());
     let plain = StateRequest {
         after: position,
         limit: 10,
         roots: Vec::new(),
+        view: Vec::new(),
     };
     let old = encode(&Protocol2(plain.clone())).unwrap();
     assert!(decode::<StateRequest>(&old).is_err());
-    assert_eq!(old.len() + 4, encode(&plain).unwrap().len());
+    assert_eq!(old.len() + 8, encode(&plain).unwrap().len());
 
     let commit = ItemCommit {
         repo_seq: 1,

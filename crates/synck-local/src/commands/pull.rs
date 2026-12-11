@@ -124,6 +124,10 @@ pub struct PullOutcome {
     pub unwound: Vec<String>,
     /// Labels of the held commits this pull withdrew.
     pub withdrawn: Vec<String>,
+    /// Server checkouts: working paths kept, as local additions, although
+    /// the server no longer serves their items, because they hold local
+    /// changes.
+    pub kept: Vec<String>,
 }
 
 fn item_states(
@@ -389,6 +393,7 @@ impl Repository {
                     .collect(),
                 unwound,
                 withdrawn,
+                kept: Vec::new(),
             });
         }
         let (base, working, _, working_ids) = self.changes().await?;
@@ -511,6 +516,7 @@ impl Repository {
                 .collect(),
             unwound,
             withdrawn,
+            kept: Vec::new(),
         })
     }
 

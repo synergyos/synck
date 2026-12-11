@@ -1,5 +1,5 @@
 //! Protocol 3 message encoding (protocol.md, "Encoding"), and through
-//! `Protocol2` the two layouts protocol 2 spells differently. Messages use the
+//! `Protocol2` the three layouts protocol 2 spells differently. Messages use the
 //! format's binary primitives and its strict decoding: one encoding per value,
 //! no trailing bytes, no unknown tags or flag bits. Rows a message carries are
 //! rebuilt from the message's own context; nothing is sent twice.
@@ -9,8 +9,8 @@ use crate::{
     CommitSummary, CommitSummaryEvent, Cursor, HistoryFragment, HistoryPage, HistoryPosition,
     HistoryRequest, ItemCommit, ItemHead, ItemHistoriesPage, ItemHistoriesRequest, ItemHistoryPage,
     ItemHistoryPosition, Lease, LeasePaths, LeaseRenewal, LeaseRequest, LeaseToken, LeasedPath,
-    Leases, MAX_PACK_OBJECTS, MAX_PAGE_RECORDS, MIN_PROTOCOL_VERSION, ObjectRequest,
-    PROTOCOL_VERSION, PageAck, PathsPage, PathsRequest, PendingCommit, PolicyLimit,
+    Leases, MAX_PACK_OBJECTS, MAX_PAGE_RECORDS, MAX_STATE_VIEW_BYTES, MIN_PROTOCOL_VERSION,
+    ObjectRequest, PROTOCOL_VERSION, PageAck, PathsPage, PathsRequest, PendingCommit, PolicyLimit,
     PolicyLimitName, ProposalPage, ProposalRecord, ProtocolError, PublishedHeader, Receipt,
     Released, RepositoryIdentity, ServerPolicy, StateDeparture, StateEntry, StatePage,
     StatePosition, StateRequest, SubmitRequest, SubmitResult, invalid,
@@ -790,31 +790,48 @@ impl Wire for StatePosition {
 }
 
 /// A message in its protocol 2 layout, for a peer that negotiated protocol 2.
-/// Only `StateRequest`, which has no roots there, and `ItemHistoriesPage`,
-/// whose commits name no committer, differ.
+/// Only `StateRequest`, which has no roots or view there, `StatePage`, which
+/// has no view, and `ItemHistoriesPage`, whose commits name no committer,
+/// differ.
 pub struct Protocol2<T>(pub T);
 
 fn put_state_request(out: &mut Vec<u8>, request: &StateRequest, version: u16) -> Result<()> {
     request.after.put(out)?;
     put_limit(out, request.limit)?;
     if version == 2 {
-        if !request.roots.is_empty() {
-            return Err(invalid("protocol 2 reads state without roots"));
+        if !request.roots.is_empty() || !request.view.is_empty() {
+            return Err(invalid("protocol 2 reads state without roots or view"));
         }
         return Ok(());
     }
     put_list(out, &request.roots, |out, root| {
         put_item(out, root);
         Ok(())
-    })
+    })?;
+    put_view(out, &request.view)
+}
+
+fn put_view(out: &mut Vec<u8>, view: &[u8]) -> Result<()> {
+    if view.len() > MAX_STATE_VIEW_BYTES {
+        return Err(ProtocolError::Limit("state view"));
+    }
+    put_blob(out, view)
+}
+
+fn get_view(decoder: &mut Decoder) -> Result<Vec<u8>> {
+    let view = get_blob(decoder)?;
+    if view.len() > MAX_STATE_VIEW_BYTES {
+        return Err(ProtocolError::Limit("state view"));
+    }
+    Ok(view.to_vec())
 }
 
 fn get_state_request(decoder: &mut Decoder, version: u16) -> Result<StateRequest> {
     let after = StatePosition::get(decoder)?;
     let limit = get_limit(decoder)?;
-    let roots = match version {
-        2 => Vec::new(),
-        _ => get_list(decoder, get_item)?,
+    let (roots, view) = match version {
+        2 => (Vec::new(), Vec::new()),
+        _ => (get_list(decoder, get_item)?, get_view(decoder)?),
     };
     if roots.len() > MAX_PAGE_RECORDS {
         return Err(ProtocolError::Limit("state roots"));
@@ -823,6 +840,7 @@ fn get_state_request(decoder: &mut Decoder, version: u16) -> Result<StateRequest
         after,
         limit,
         roots,
+        view,
     })
 }
 
@@ -921,31 +939,57 @@ impl Wire for StateEntry {
     }
 }
 
+/// Protocol 3 adds the view after `has_more`.
+fn put_state_page(out: &mut Vec<u8>, page: &StatePage, version: u16) -> Result<()> {
+    page.after.put(out)?;
+    put_list(out, &page.entries, |out, entry| entry.put(out))?;
+    put_list(out, &page.departed, |out, departure| {
+        put_item(out, &departure.item_id);
+        put_count(out, departure.changed_seq)
+    })?;
+    page.through.put(out)?;
+    put_bool(out, page.has_more);
+    match version {
+        2 if !page.view.is_empty() => Err(invalid("protocol 2 state pages have no view")),
+        2 => Ok(()),
+        _ => put_view(out, &page.view),
+    }
+}
+
+fn get_state_page(decoder: &mut Decoder, version: u16) -> Result<StatePage> {
+    Ok(StatePage {
+        after: StatePosition::get(decoder)?,
+        entries: get_list(decoder, StateEntry::get)?,
+        departed: get_list(decoder, |d| {
+            Ok(StateDeparture {
+                item_id: get_item(d)?,
+                changed_seq: get_count(d)?,
+            })
+        })?,
+        through: Cursor::get(decoder)?,
+        has_more: decoder.bool()?,
+        view: match version {
+            2 => Vec::new(),
+            _ => get_view(decoder)?,
+        },
+    })
+}
+
 impl Wire for StatePage {
     fn put(&self, out: &mut Vec<u8>) -> Result<()> {
-        self.after.put(out)?;
-        put_list(out, &self.entries, |out, entry| entry.put(out))?;
-        put_list(out, &self.departed, |out, departure| {
-            put_item(out, &departure.item_id);
-            put_count(out, departure.changed_seq)
-        })?;
-        self.through.put(out)?;
-        put_bool(out, self.has_more);
-        Ok(())
+        put_state_page(out, self, 3)
     }
     fn get(decoder: &mut Decoder) -> Result<Self> {
-        Ok(Self {
-            after: StatePosition::get(decoder)?,
-            entries: get_list(decoder, StateEntry::get)?,
-            departed: get_list(decoder, |d| {
-                Ok(StateDeparture {
-                    item_id: get_item(d)?,
-                    changed_seq: get_count(d)?,
-                })
-            })?,
-            through: Cursor::get(decoder)?,
-            has_more: decoder.bool()?,
-        })
+        get_state_page(decoder, 3)
+    }
+}
+
+impl Wire for Protocol2<StatePage> {
+    fn put(&self, out: &mut Vec<u8>) -> Result<()> {
+        put_state_page(out, &self.0, 2)
+    }
+    fn get(decoder: &mut Decoder) -> Result<Self> {
+        get_state_page(decoder, 2).map(Self)
     }
 }
 
@@ -1401,6 +1445,7 @@ pub enum Refusal {
     ObjectsMissing(Vec<ObjectId>),
     UploadExpired,
     ServerOverloaded,
+    StateReset,
 }
 
 impl Refusal {
@@ -1419,6 +1464,7 @@ impl Refusal {
             Self::ObjectsMissing(_) => 11,
             Self::UploadExpired => 12,
             Self::ServerOverloaded => 13,
+            Self::StateReset => 14,
         }
     }
     pub fn http_status(&self) -> u16 {
@@ -1432,7 +1478,8 @@ impl Refusal {
             | Self::LockLost
             | Self::Generation
             | Self::OperationReused
-            | Self::ObjectsMissing(_) => 409,
+            | Self::ObjectsMissing(_)
+            | Self::StateReset => 409,
             Self::UploadExpired => 410,
             Self::ServerOverloaded => 503,
         }
@@ -1452,6 +1499,7 @@ impl Refusal {
             Self::ObjectsMissing(_) => "OBJECTS_MISSING",
             Self::UploadExpired => "UPLOAD_EXPIRED",
             Self::ServerOverloaded => "SERVER_OVERLOADED",
+            Self::StateReset => "STATE_RESET",
         }
     }
 }
@@ -1490,6 +1538,7 @@ impl Wire for Refusal {
             11 => Self::ObjectsMissing(get_list(decoder, get_object)?),
             12 => Self::UploadExpired,
             13 => Self::ServerOverloaded,
+            14 => Self::StateReset,
             _ => return Err(invalid("unknown refusal code")),
         })
     }
@@ -1527,7 +1576,7 @@ mod tests {
             // The vectors are protocol 2's.
             "StateRequest" => return Ok(encode(&decode::<Protocol2<StateRequest>>(bytes)?)?),
             "StatePosition" => return whole::<StatePosition>(bytes),
-            "StatePage" => return whole::<StatePage>(bytes),
+            "StatePage" => return Ok(encode(&decode::<Protocol2<StatePage>>(bytes)?)?),
             "StateEntry" => return whole::<StateEntry>(bytes),
             "ItemHistoriesRequest" => return whole::<ItemHistoriesRequest>(bytes),
             "ItemHistoriesPage" => {

@@ -92,11 +92,13 @@ newest, and `Capabilities.protocol_version` says which. A header that is not a
 number of at least 2 is `INVALID`. A protocol 2 client sends no header and sees
 protocol 2 unchanged.
 
-Protocol 3 changes two layouts and adds two routes, which protocol 2 answers
-`NOT_FOUND`:
+Protocol 3 changes three layouts, adds a refusal and adds two routes, which
+protocol 2 answers `NOT_FOUND`:
 
-- `StateRequest` ends with its roots ([State read](#state-read));
+- `StateRequest` ends with its roots and view, and `StatePage` with its view
+  ([State read](#state-read));
 - `ItemCommit` names the commit's `committer_id` after its author;
+- `STATE_RESET` refuses a state read whose view is out of date;
 - `POST /paths` and `POST /children` ([Paths and children](#paths-and-children)).
 
 ## Encoding
@@ -138,9 +140,9 @@ every event and refuses the commit unless its hash is that ID.
 | `Fragment` | `PublishedHeader`, `list Event` |
 | `PublishedHeader` | `digest` commit_id, `u64` repo_seq, `time` created_at, `digest` checkpoint, `str` author_id, `str` committer_id, `u8` flags (bit 0 `time` occurred_at, bit 1 `str` message, as in the commit header), `u32` event_count |
 | `Event` | `envelope`, `seq` item_seq or ref_seq; a receiver takes parents from replay |
-| `StateRequest` | `StatePosition` after, `limit`, then in protocol 3 `list uuid` roots (0 to 512) |
+| `StateRequest` | `StatePosition` after, `limit`, then in protocol 3 `list uuid` roots (0 to 512), `blob` view (0 to 64 bytes) |
 | `StatePosition` | `RepositoryIdentity`, `u64` changed_seq, `opt uuid` item_id |
-| `StatePage` | `StatePosition` after, `list StateEntry`, `list (uuid item_id, u64 changed_seq)` departed, `Cursor` through, `bool` has_more |
+| `StatePage` | `StatePosition` after, `list StateEntry`, `list (uuid item_id, u64 changed_seq)` departed, `Cursor` through, `bool` has_more, then in protocol 3 `blob` view (0 to 64 bytes) |
 | `StateEntry` | `uuid` item_id, `str` item_type, `u64` changed_seq, `seq` head_seq, `u64` ref_head_seq, `target` parent_folder_id, `opt str` name, `opt str` record_key, `target` link_folder_id, `u8` lifecycle_state (1 LIVE, 2 TRASH, 3 TOMBSTONED), `opt str` federation_stream_id (present exactly for a FEDERATED item), `content`, `opt digest` metadata_id, `opt digest` name_metadata_id, `time` created_at, `str` created_by, `time` changed_at, `str` changed_by |
 | `ItemHistoriesRequest` | `RepositoryIdentity`, `list (uuid item_id, u64 after_seq, u64 after_ref_seq)`, `limit` |
 | `ItemHistoriesPage` | `RepositoryIdentity`, `list ItemHistoryPage` |
@@ -270,6 +272,7 @@ status and a body of one `u8` code, followed by its details:
 | 409 | 11 `OBJECTS_MISSING` | The proposal names objects that are not stored; `list digest` follows. Upload them and submit again |
 | 410 | 12 `UPLOAD_EXPIRED` | No live upload for the operation; upload its pages again from offset 0 |
 | 503 | 13 `SERVER_OVERLOADED` | Retry later |
+| 409 | 14 `STATE_RESET` | Protocol 3: what the credential may read changed since the request's view; read the roots again from the bootstrap position |
 
 ## Expiry, receipts and restart
 
@@ -395,6 +398,21 @@ event moved (`set_parent` or `set_link`) after the position, at the
 `changed_seq` of its last move; it can name items the client never held. A page
 read from the bootstrap position lists no departures, since the client holds
 nothing yet. A client that adds a root reads it from the bootstrap position.
+
+What a credential may read can change without a commit, when a server grants
+or revokes access below the roots; the feed has no entry or departure for
+that. In protocol 3 a page carries the server's `view`, an opaque value of at
+most 64 bytes naming what the credential could read when the page was read.
+The client sends the view of the page its position comes from, and none at
+bootstrap. A server whose reads for a credential never change sends an empty
+view and never refuses. Otherwise, when the credential's access under the
+roots may have changed since the request's view, the server refuses the read
+`STATE_RESET`; it never refuses a read from the bootstrap position. The client
+then reads its roots again from the bootstrap position and replaces its state
+map with what that read serves: an item no longer served leaves it, and an
+item newly readable arrives. It keeps local work: a working copy of an item
+that left, changed since the client last read it, stays as local data and is
+reported, never discarded.
 
 A client keeps, per item, the highest `head_seq` it has accepted and treats an
 entry with a lower one as an integrity failure, not a retryable error. The

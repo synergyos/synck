@@ -30,6 +30,8 @@ pub(super) fn checkout(
     })?;
     let checkout = synck_local::server_checkout::checkout(url, &token, directory, author, include)
         .map_err(|error| (error, false))?;
+    // Later commands read the token from the checkout.
+    checkout.remember_token().map_err(|error| (error, false))?;
     let paths = checkout.checkout_paths().map_err(|error| (error, false))?;
     print_outcome(
         json,
@@ -299,6 +301,7 @@ fn print_pull(json: bool, outcome: &PullOutcome, paths: &[String]) {
             "to_repo_seq": outcome.to_repo_seq,
             "updated": outcome.updated,
             "conflicts": outcome.conflicts,
+            "kept": outcome.kept,
             "checkout_paths": paths,
         }),
         format_args!(
@@ -314,6 +317,12 @@ fn print_pull(json: bool, outcome: &PullOutcome, paths: &[String]) {
             }
         ),
     );
+    if !json && !outcome.kept.is_empty() {
+        println!(
+            "kept {} as new files: the server no longer serves them to you, and they hold your changes",
+            visible(&outcome.kept.join(", "))
+        );
+    }
     if !json && !outcome.conflicts.is_empty() {
         println!(
             "conflicts in {}; edit them, then run synck resolve with their paths",

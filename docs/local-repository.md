@@ -330,7 +330,7 @@ To obtain a complete copy directly from the server, use
 
 ### Server checkouts: working files without history
 
-`synck checkout https://HOST/v2/repositories/REPO_ID [DIRECTORY] --author NAME`
+`synck checkout https://HOST[/BASE]/v2/repositories/REPO_ID [DIRECTORY] --author NAME`
 writes the working files of a repository a [sync server](sync-server.md) holds,
 with the token in `SYNCK_TOKEN`; `--include PATH`, repeated, writes only those
 files and folders. It keeps no history: only each file and folder as the
@@ -354,7 +354,10 @@ synck commit -m "Revise the brief"   # one proposal, sent at once
   `~theirs` copy, and a move or delete against an edit stops with `CONFLICT`.
   `resolve` marks a conflict done. `pull --add PATH` writes more paths and may
   run with local changes; `pull --include PATH` replaces the paths and needs a
-  clean working tree.
+  clean working tree. When the server answers that what the token may read
+  changed (`STATE_RESET`), `pull` reads the paths again from the start: files
+  no longer served are removed, newly readable ones written, and a file no
+  longer served that has local changes stays as a new file, listed in `kept`.
 - `commit -m MSG` sends one commit at once, based on the versions last read.
   If the server has a newer version of an item it changes, the commit is
   refused (`CONFLICT`, listing the paths) and nothing here changes: `pull`,
@@ -371,7 +374,9 @@ synck commit -m "Revise the brief"   # one proposal, sent at once
   and point to `synck clone`.
 
 The checkout's state is in `.synck`: `config.json` (`"kind":
-"server_checkout"`), `remote-token`, the versions last read in
+"server_checkout"`), `remote-token` (the CLI's; a program using
+`synck_local::server_checkout` may pass a token on each open instead), the
+versions last read in
 `repository.local.sqlite3` (tables `local_checkout_items`, `local_checkout_roots`
 and `local_checkout_position`; unlike a clone's, not rebuilt from history),
 their content in `objects/`, and while unfinished `pull.json` or

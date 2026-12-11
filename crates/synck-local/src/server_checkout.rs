@@ -13,7 +13,7 @@
 //! command that needs the whole history refuses and points to `synck clone`.
 //!
 //! `.synck` holds `config.json` (kind, URL, repository identity, author),
-//! `remote-token`, `lock`, `repository.local.sqlite3` (the base in
+//! `lock`, `repository.local.sqlite3` (the base in
 //! `local_checkout_items`, `local_checkout_roots` and `local_checkout_position`,
 //! and the scan cache; not disposable here), `objects/` (verified content by
 //! object ID: the base's files and what a commit sends), `conflicts.json`, and
@@ -21,6 +21,16 @@
 //! command finishes a pull from `pull.json` without the server; `commit`,
 //! `pull` and `push` first send the commit in `commit.json` again under its
 //! operation ID, so a commit the server took is found by its receipt.
+//!
+//! The bearer token comes from the caller ([`ServerCheckout::with_token`]),
+//! or from `.synck/remote-token`, which the `synck` CLI keeps
+//! ([`ServerCheckout::remember_token`]).
+//!
+//! A server may answer a state read `STATE_RESET` when what the credential
+//! may read changed (protocol 3, "State read"). `pull` then reads its roots
+//! again from the start: an item no longer served leaves the base and its
+//! working file, unless the file has local changes; then the file stays, as
+//! a local addition, and `pull` names it in `kept`.
 //!
 //! The state page checks, departures and per-item history paging are ported
 //! from the Personal desktop engine (`synck-desktop-engine`: `state_map.rs`,
@@ -172,14 +182,24 @@ impl Row {
 
 type Rows = BTreeMap<ItemId, Row>;
 
+/// Where the base was read to.
+#[derive(Clone)]
+struct Feed {
+    /// After the last entry or departure applied.
+    position: StatePosition,
+    /// The cursor the base is complete at.
+    through: Cursor,
+    /// The view of the last page read, sent with the position.
+    view: Vec<u8>,
+}
+
 /// The base as the local database holds it.
 struct Base {
     rows: Rows,
     /// Root item IDs and the paths they were added at; empty follows all.
     roots: BTreeMap<ItemId, String>,
-    /// The feed position and the cursor the base is complete at; None until
-    /// the first checkout completes.
-    position: Option<(StatePosition, Cursor)>,
+    /// None until the first checkout completes.
+    position: Option<Feed>,
 }
 
 /// A pull or selection change whose working files are being written. The
@@ -193,6 +213,8 @@ struct PullIntent {
     roots: BTreeMap<ItemId, String>,
     position: StatePosition,
     through: Cursor,
+    #[serde(default)]
+    view: Vec<u8>,
 }
 
 /// A commit being sent: its exact pages and request, the objects it may
@@ -232,6 +254,8 @@ pub struct ServerCheckout {
     root: Dir,
     config: Config,
     local: LocalDatabase,
+    /// The bearer token; None reads `.synck/remote-token`.
+    token: Option<String>,
     _lock: Arc<RepositoryLock>,
 }
 
@@ -275,7 +299,8 @@ fn connect(remote: &Remote, repository: Option<&RepositoryIdentity>) -> Result<R
 
 /// Make `destination` a server checkout of the repository at `url`, with
 /// only `include` (every path when empty), or finish one an interrupted run
-/// of the same command began.
+/// of the same command began. The checkout uses `token` and does not keep
+/// it.
 pub fn checkout(
     url: &str,
     token: &str,
@@ -292,9 +317,9 @@ pub fn checkout(
     }
     let metadata = destination.join(".synck");
     if !metadata.join("config.json").exists() {
-        create(destination, &metadata, &url, &repository, author, token)?;
+        create(destination, &metadata, &url, &repository, author)?;
     }
-    let checkout = ServerCheckout::open(destination)?;
+    let checkout = ServerCheckout::open(destination)?.with_token(token);
     if checkout.config.url != url || checkout.config.repository != repository {
         return Err(LocalError::Invalid(format!(
             "{} is a checkout of another repository",
@@ -313,7 +338,6 @@ fn create(
     url: &str,
     repository: &RepositoryIdentity,
     author: &str,
-    token: &str,
 ) -> Result<()> {
     if author.trim().is_empty() {
         return Err(LocalError::Invalid("--author must not be empty".into()));
@@ -340,7 +364,6 @@ fn create(
     }
     let lock = metadata.join("lock");
     std::fs::File::create(&lock).at("create", &lock)?;
-    write_token(metadata, token)?;
     let config = Config {
         kind: KIND.into(),
         url: url.into(),
@@ -547,24 +570,31 @@ fn depart(rows: &mut Rows, root: &ItemId) {
 }
 
 /// The base after the feed's pages from `after`: `rows` with every entry and
-/// departure applied, the position after the last and the cursor the last
-/// page was read at. `held` holds the heads already accepted, which the
-/// server may not lower.
+/// departure applied, and where the last page left the feed. `held` holds
+/// the heads already accepted, which the server may not lower. None when the
+/// server answers `STATE_RESET`.
 fn read_feed(
     remote: &Remote,
     mut rows: Rows,
     mut position: StatePosition,
+    mut view: Vec<u8>,
     roots: &[ItemId],
     held: &Rows,
     held_through: Option<&Cursor>,
-) -> Result<(Rows, StatePosition, Cursor)> {
+) -> Result<Option<(Rows, Feed)>> {
     loop {
         let request = StateRequest {
             after: position.clone(),
             limit: MAX_PAGE_RECORDS,
             roots: roots.to_vec(),
+            view,
         };
-        let page = remote.state(&request)?;
+        let Some(page) = remote.state(&request)? else {
+            if request.after.changed_seq == 0 && request.after.item_id.is_none() {
+                return Err(integrity("the server asked to read from the start again"));
+            }
+            return Ok(None);
+        };
         check_page(&request, &page, held_through)?;
         let mut last = position.clone();
         for entry in &page.entries {
@@ -613,10 +643,52 @@ fn read_feed(
             }
         }
         position = last;
+        view = page.view;
         if !page.has_more {
-            return Ok((rows, position, page.through));
+            return Ok(Some((
+                rows,
+                Feed {
+                    position,
+                    through: page.through,
+                    view,
+                },
+            )));
         }
     }
+}
+
+/// `rows` (the folders above the roots) with `roots` read from the bootstrap
+/// position, as `read_feed` reads them. A read the server resets midway
+/// starts again, three times at most.
+fn read_from_start(
+    remote: &Remote,
+    repository: &RepositoryIdentity,
+    rows: &Rows,
+    roots: &[ItemId],
+    held: &Rows,
+    held_through: Option<&Cursor>,
+) -> Result<(Rows, Feed)> {
+    for _ in 0..3 {
+        let start = StatePosition {
+            repository: repository.clone(),
+            changed_seq: 0,
+            item_id: None,
+        };
+        if let Some(read) = read_feed(
+            remote,
+            rows.clone(),
+            start,
+            Vec::new(),
+            roots,
+            held,
+            held_through,
+        )? {
+            return Ok(read);
+        }
+    }
+    Err(LocalError::Server {
+        status: "STATE_RESET".into(),
+    })
 }
 
 /// A page answers its request and stays within what its cursor published.
@@ -681,6 +753,7 @@ impl ServerCheckout {
             metadata_path,
             config,
             local,
+            token: None,
             _lock: lock,
         };
         if let Some(intent) = read_json::<PullIntent>(&checkout.metadata_path, PULL_INTENT)? {
@@ -705,8 +778,29 @@ impl ServerCheckout {
         &self.config.author
     }
 
+    /// Send `token` on this checkout's requests instead of reading
+    /// `.synck/remote-token`.
+    pub fn with_token(mut self, token: &str) -> Self {
+        self.token = Some(token.to_string());
+        self
+    }
+
+    /// Keep the token given with [`Self::with_token`] in
+    /// `.synck/remote-token`, for later commands opened without one.
+    pub fn remember_token(&self) -> Result<()> {
+        let token = self
+            .token
+            .as_deref()
+            .ok_or_else(|| LocalError::Invalid("no token to remember".into()))?;
+        write_token(&self.metadata_path, token)
+    }
+
     fn remote(&self) -> Result<Remote> {
-        let remote = remote_client(&self.metadata_path, &self.config.url)?.speaking_3();
+        let remote = match &self.token {
+            Some(token) => Remote::new(&self.config.url, token)?,
+            None => remote_client(&self.metadata_path, &self.config.url)?,
+        }
+        .speaking_3();
         connect(&remote, Some(&self.config.repository))?;
         Ok(remote)
     }
@@ -767,18 +861,23 @@ impl ServerCheckout {
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         let position = connection
-            .prepare("SELECT position, through FROM local_checkout_position")?
+            .prepare("SELECT position, through, view FROM local_checkout_position")?
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
             })?
             .next()
             .transpose()?
-            .and_then(|(position, through)| Some((position, through?)))
-            .map(|(position, through)| -> Result<_> {
-                Ok((
-                    serde_json::from_str(&position)?,
-                    serde_json::from_str(&through)?,
-                ))
+            .and_then(|(position, through, view)| Some((position, through?, view)))
+            .map(|(position, through, view)| -> Result<_> {
+                Ok(Feed {
+                    position: serde_json::from_str(&position)?,
+                    through: serde_json::from_str(&through)?,
+                    view,
+                })
             })
             .transpose()?;
         Ok(Base {
@@ -794,7 +893,7 @@ impl ServerCheckout {
         upserts: &[Row],
         removed: &[ItemId],
         roots: Option<&BTreeMap<ItemId, String>>,
-        position: Option<(&StatePosition, &Cursor)>,
+        position: Option<(&StatePosition, &Cursor, &[u8])>,
     ) -> Result<()> {
         let mut connection = self.local.open_writable()?;
         let transaction = connection.transaction()?;
@@ -832,13 +931,14 @@ impl ServerCheckout {
                 )?;
             }
         }
-        if let Some((position, through)) = position {
+        if let Some((position, through, view)) = position {
             transaction.execute(
-                "INSERT OR REPLACE INTO local_checkout_position(singleton, position, through)
-                 VALUES (1, ?1, ?2)",
+                "INSERT OR REPLACE INTO local_checkout_position(singleton, position, through, view)
+                 VALUES (1, ?1, ?2, ?3)",
                 params![
                     serde_json::to_string(position)?,
-                    serde_json::to_string(through)?
+                    serde_json::to_string(through)?,
+                    view
                 ],
             )?;
         }
@@ -984,7 +1084,7 @@ impl ServerCheckout {
             changes,
             conflicts: self.unresolved()?,
             pending_commit: pending.map(|intent| intent.commit_id),
-            through: base.position.map_or(0, |(_, through)| through.repo_seq),
+            through: base.position.map_or(0, |feed| feed.through.repo_seq),
         })
     }
 
@@ -1062,7 +1162,7 @@ impl ServerCheckout {
             }
             return self.reselect(&remote, &normalize_paths(include)?);
         }
-        let Some((position, through)) = base.position.clone() else {
+        let Some(feed) = base.position.clone() else {
             return self.reselect(&remote, &current);
         };
         let add = normalize_paths(add)?;
@@ -1078,16 +1178,37 @@ impl ServerCheckout {
             return self.reselect(&remote, &normalize_paths(&paths)?);
         }
         let roots: Vec<ItemId> = base.roots.keys().cloned().collect();
-        let (rows, position, through) = read_feed(
+        let read = read_feed(
             &remote,
             base.rows.clone(),
-            position,
+            feed.position,
+            feed.view,
             &roots,
             &base.rows,
-            Some(&through),
+            Some(&feed.through),
         )?;
-        let roots = base.roots.clone();
-        self.advance(&remote, &base, rows, roots, position, through)
+        let (rows, after, reset) = match read {
+            Some((rows, after)) => (rows, after, false),
+            // What this checkout may read changed: read its roots again.
+            None => {
+                let ancestors: Rows = base
+                    .rows
+                    .iter()
+                    .filter(|(_, row)| row.ancestor)
+                    .map(|(id, row)| (id.clone(), row.clone()))
+                    .collect();
+                let (rows, after) = read_from_start(
+                    &remote,
+                    &self.config.repository,
+                    &ancestors,
+                    &roots,
+                    &base.rows,
+                    Some(&feed.through),
+                )?;
+                (rows, after, true)
+            }
+        };
+        self.advance(&remote, &base, rows, base.roots.clone(), after, reset)
     }
 
     /// Check out `paths` (every path when empty) from scratch: read each
@@ -1095,20 +1216,21 @@ impl ServerCheckout {
     fn reselect(&self, remote: &Remote, paths: &[String]) -> Result<PullOutcome> {
         let base = self.load()?;
         let (roots, ancestors) = self.resolve_roots(remote, paths)?;
-        let start = StatePosition {
-            repository: self.config.repository.clone(),
-            changed_seq: 0,
-            item_id: None,
-        };
         let ids: Vec<ItemId> = roots.keys().cloned().collect();
         let rows = ancestors
             .into_iter()
             .map(|row| (row.item_id.clone(), row))
             .collect();
-        let held_through = base.position.as_ref().map(|(_, through)| through);
-        let (rows, position, through) =
-            read_feed(remote, rows, start, &ids, &base.rows, held_through)?;
-        self.advance(remote, &base, rows, roots, position, through)
+        let held_through = base.position.as_ref().map(|feed| &feed.through);
+        let (rows, after) = read_from_start(
+            remote,
+            &self.config.repository,
+            &rows,
+            &ids,
+            &base.rows,
+            held_through,
+        )?;
+        self.advance(remote, &base, rows, roots, after, false)
     }
 
     /// The items at `paths`, as roots under their real names, and the folders
@@ -1193,15 +1315,17 @@ impl ServerCheckout {
     }
 
     /// Bring the working files and the base from `base` to `rows`, keeping
-    /// every local change and merging files changed on both sides.
+    /// every local change and merging files changed on both sides. After a
+    /// `reset`, an item that left `rows` with local changes in or below it
+    /// leaves the base but keeps its working files.
     fn advance(
         &self,
         remote: &Remote,
         base: &Base,
         rows: Rows,
         roots: BTreeMap<ItemId, String>,
-        position: StatePosition,
-        through: Cursor,
+        after: Feed,
+        reset: bool,
     ) -> Result<PullOutcome> {
         let old_tree = base_tree(&base.rows, &base.roots)?;
         let new_tree = base_tree(&rows, &roots)?;
@@ -1231,7 +1355,38 @@ impl ServerCheckout {
             })
             .map(|record| record.item_id.clone())
             .collect();
-        let plan = plan_pull(&old_tree, &new_tree, &working, &working_ids, true, &settled)?;
+        let mut plan = plan_pull(&old_tree, &new_tree, &working, &working_ids, true, &settled)?;
+        let mut kept = Vec::new();
+        if reset {
+            // A local change to an item no longer served, or below a folder
+            // no longer served: no write may touch it, and the files stay.
+            let gone: Vec<(&String, &ItemId)> = old_tree
+                .iter()
+                .filter(|(_, node)| !rows.contains_key(&node.item_id))
+                .map(|(path, node)| (path, &node.item_id))
+                .collect();
+            let mut keep = HashSet::new();
+            plan.conflicts.retain(|path| {
+                let mut left: Vec<ItemId> = working_ids
+                    .get(path)
+                    .filter(|id| !rows.contains_key(*id))
+                    .cloned()
+                    .into_iter()
+                    .collect();
+                left.extend(
+                    gone.iter()
+                        .filter(|(gone, _)| path == *gone || path.starts_with(&format!("{gone}/")))
+                        .map(|(_, id)| (*id).clone()),
+                );
+                if left.is_empty() {
+                    return true;
+                }
+                keep.extend(left);
+                kept.push(path.clone());
+                false
+            });
+            plan.items.retain(|item| !keep.contains(&item.item_id));
+        }
         if !plan.conflicts.is_empty() {
             return Err(LocalError::CannotMerge {
                 paths: plan.conflicts,
@@ -1325,8 +1480,9 @@ impl ServerCheckout {
                 .cloned()
                 .collect(),
             roots,
-            position,
-            through,
+            position: after.position,
+            through: after.through,
+            view: after.view,
         };
         if !intent.items.is_empty() {
             write_json(&self.metadata_path, PULL_INTENT, &intent)?;
@@ -1336,7 +1492,7 @@ impl ServerCheckout {
             from_repo_seq: base
                 .position
                 .as_ref()
-                .map_or(0, |(_, through)| through.repo_seq as i64),
+                .map_or(0, |feed| feed.through.repo_seq as i64),
             to_repo_seq: intent.through.repo_seq as i64,
             updated,
             conflicts: self
@@ -1346,6 +1502,7 @@ impl ServerCheckout {
                 .collect(),
             unwound: Vec::new(),
             withdrawn: Vec::new(),
+            kept,
         })
     }
 
@@ -1359,7 +1516,7 @@ impl ServerCheckout {
             &intent.upserts,
             &intent.removed,
             Some(&intent.roots),
-            Some((&intent.position, &intent.through)),
+            Some((&intent.position, &intent.through, &intent.view)),
         )?;
         let base = self.load()?;
         let tree = base_tree(&base.rows, &base.roots)?;

@@ -220,4 +220,5 @@ schema 18). Each read first extends it with the commits published since, so
 the first read after a long time without one costs a pass over those commits;
 the map is rebuilt from history whenever it no longer matches it. A token
 reads the whole repository: a rooted `/state` read narrows what is sent, not
-what may be read.
+what may be read, so state pages carry an empty view and no read is refused
+`STATE_RESET`.

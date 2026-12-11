@@ -146,7 +146,8 @@ CREATE TABLE local_checkout_roots (
 CREATE TABLE local_checkout_position (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     position TEXT NOT NULL,
-    through TEXT
+    through TEXT,
+    view BLOB NOT NULL DEFAULT X''
 ) STRICT;
 
 INSERT INTO local_schema_meta(singleton, version) VALUES (1, 18);
