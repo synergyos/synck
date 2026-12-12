@@ -1049,7 +1049,7 @@ pub(crate) fn observe_server_checkout(
             .map_or("a checked-out item", |(path, _)| path.as_str());
         return Err(LocalError::Invalid(format!(
             "{moved_from} was moved to {moved_to}, outside the checkout; move it back, \
-             or add that path with synck pull --add before moving it"
+             or add that path with synck checkout PATH before moving it"
         )));
     }
     working.retain(|path, _| selected(path));
