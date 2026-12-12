@@ -362,6 +362,10 @@ synck commit -m "Revise the brief"   # one proposal, sent at once
   changed (`STATE_RESET`), `pull` reads the paths again from the start: files
   no longer served are removed, newly readable ones written, and a file no
   longer served that has local changes stays as a new file, listed in `kept`.
+  `--json` lists written paths in `updated`, removed ones in `removed` and
+  files left with conflicts only in `conflicts`. A checked-out path the
+  server no longer serves is no longer followed, unless it is the last one,
+  and is listed in `lost_paths`; `checkout PATH` reads it again.
 - `checkout PATH...`, inside the checkout, writes those repository paths as
   well and follows them; it may run with local changes. It reads every
   followed path again from the start, so it also takes in the server's changes
@@ -375,12 +379,16 @@ synck commit -m "Revise the brief"   # one proposal, sent at once
   path is where the item is here, or for an addition where the server put it.
   `--json` prints `path` (empty for the whole checkout), `base` (the sequence
   the checkout is at), `through` (the server's), `fetched_at` and the four
-  lists. `status` then says the server is ahead under that path
+  lists. A commit does not move `base`; when the checkout committed since its
+  last pull, `own_commits_through` is its last commit's sequence, and those
+  commits are in no list. `status` then says the server is ahead under that path
   (`server_ahead` in `--json`, the same records) until a pull takes the
   changes in. When the server answers that what the token may read changed,
-  `fetch` fails with `SERVER` and status `STATE_RESET`: `pull` reads the paths
+  `fetch` fails with `SERVER` and status `STATE_RESET`, naming on stderr the
+  checked-out paths the server no longer serves there: `pull` reads the paths
   again.
-- `commit -m MSG` sends one commit at once, based on the versions last read.
+- `commit -m MSG` sends one commit at once, based on the versions last read,
+  and prints its `commit_id` and published `repo_seq`.
   If the server has a newer version of an item it changes, the commit is
   refused (`CONFLICT`, listing the paths) and nothing here changes: `pull`,
   then commit again. `commit --dry-run` lists what it would send. A commit cut

@@ -83,7 +83,7 @@ pub(crate) use held::{
 pub use history::*;
 use moves::*;
 pub use pull::{Conflict, PullOutcome};
-pub(crate) use pull::{Merged, plan_pull, read_conflicts, write_conflicts};
+pub(crate) use pull::{Merged, plan_pull, pulled_paths, read_conflicts, write_conflicts};
 use pull::{PULL_INTENT_NAME, PULL_STAGE_NAME};
 pub use recover::*;
 pub(crate) use restore::*;

@@ -4,12 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::json;
-use synck_local::server_checkout::{Fetched, ServerCheckout, ServerCommit, needs_history};
+use synck_local::server_checkout::{
+    Committed, Fetched, ServerCheckout, ServerCommit, needs_history,
+};
 use synck_local::{LocalError, PullOutcome};
 
 use super::{
-    Command, cli_json, open_waiting, print_changes, print_committed, print_history_commit,
-    plain_path, print_outcome, print_status, print_text_diff, status_json, visible,
+    Command, cli_json, open_waiting, plain_path, print_changes, print_history_commit,
+    print_outcome, print_status, print_text_diff, status_json, visible,
 };
 
 type Outcome = Result<ExitCode, (LocalError, bool)>;
@@ -68,6 +70,9 @@ pub(super) fn run(
                 value["kind"] = json!(synck_local::server_checkout::KIND);
                 value["url"] = json!(checkout.url());
                 value["through"] = json!(status.through);
+                if let Some(own) = status.own_commits_through {
+                    value["own_commits_through"] = json!(own);
+                }
                 if !status.conflicts.is_empty() {
                     value["conflicts"] = json!(status.conflicts);
                 }
@@ -84,6 +89,9 @@ pub(super) fn run(
                     checkout.url(),
                     status.through
                 );
+                if let Some(own) = status.own_commits_through {
+                    println!("your own commits since then reach sequence {own}");
+                }
                 if let Some(commit) = &status.pending_commit {
                     println!("commit {commit} is not confirmed yet; synck push sends it again");
                 }
@@ -166,6 +174,14 @@ pub(super) fn run(
                         eprintln!(
                             "synck: what this checkout may read changed on the server; synck pull reads it again"
                         );
+                        if let Ok(missing) = checkout.missing_paths()
+                            && !missing.is_empty()
+                        {
+                            eprintln!(
+                                "synck: no longer served there: {}",
+                                visible(&missing.join(", "))
+                            );
+                        }
                     }
                     return Err((LocalError::Server { status }, false));
                 }
@@ -194,10 +210,22 @@ pub(super) fn run(
                     println!("{value}");
                 } else {
                     print_changes(&changes, align_change_markers);
-                    println!("would send one commit of {events} events");
+                    println!(
+                        "would send one commit of {events} events (one per thing set on an item)"
+                    );
                 }
             }
-            ServerCommit::Committed(commit_id) => print_committed(json, &commit_id),
+            ServerCommit::Committed(Committed {
+                commit_id,
+                repo_seq,
+            }) => print_outcome(
+                json,
+                json!({"commit_id": commit_id, "repo_seq": repo_seq}),
+                format_args!(
+                    "committed {commit_id}{}",
+                    repo_seq.map_or(String::new(), |seq| format!(" at sequence {seq}"))
+                ),
+            ),
         },
         Command::Push { dry_run: true } => {
             let pending = checkout.status().map_err(failed)?.pending_commit;
@@ -325,15 +353,23 @@ fn print_fetched(json: bool, fetched: &Fetched) {
         return;
     }
     let path = fetched_path(&fetched.path);
+    let own = fetched
+        .own_commits_through
+        .map_or(String::new(), |own| format!("; yours through {own}"));
     if fetched.changes() == 0 {
         println!(
-            "{path}: no changes on the server since sequence {}",
-            fetched.base
+            "{path}: no changes on the server since sequence {}{}",
+            fetched.base,
+            fetched
+                .own_commits_through
+                .map_or(String::new(), |own| format!(
+                    " but your own commits (through {own})"
+                ))
         );
         return;
     }
     println!(
-        "{path}: {} on the server since sequence {} (now {})",
+        "{path}: {} on the server since sequence {} (now {}{own})",
         changes(fetched.changes()),
         fetched.base,
         fetched.through
@@ -367,23 +403,32 @@ fn print_pull(json: bool, outcome: &PullOutcome, paths: &[String]) {
             "from_repo_seq": outcome.from_repo_seq,
             "to_repo_seq": outcome.to_repo_seq,
             "updated": outcome.updated,
+            "removed": outcome.removed,
             "conflicts": outcome.conflicts,
             "kept": outcome.kept,
+            "lost_paths": outcome.lost,
             "checkout_paths": paths,
         }),
         format_args!(
             "{}",
-            if outcome.updated.is_empty() {
+            if outcome.updated.is_empty() && outcome.removed.is_empty() {
                 format!("up to date at sequence {}", outcome.to_repo_seq)
             } else {
                 format!(
-                    "updated {} paths to sequence {}",
+                    "updated {} and removed {} paths to sequence {}",
                     outcome.updated.len(),
+                    outcome.removed.len(),
                     outcome.to_repo_seq
                 )
             }
         ),
     );
+    if !json && !outcome.lost.is_empty() {
+        println!(
+            "no longer checked out, as the server no longer serves them: {}",
+            visible(&outcome.lost.join(", "))
+        );
+    }
     if !json && !outcome.kept.is_empty() {
         println!(
             "kept {} as new files: the server no longer serves them to you, and they hold your changes",

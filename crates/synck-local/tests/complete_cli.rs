@@ -598,6 +598,7 @@ fn clones_share_one_history_and_never_overwrite_each_other() {
     fs::create_dir_all(origin.join("docs")).unwrap();
     fs::write(origin.join("docs/a.txt"), b"a\n").unwrap();
     fs::write(origin.join("b.txt"), b"b\n").unwrap();
+    fs::write(origin.join("c.txt"), b"c\n").unwrap();
     run(&origin, &["init", "--author", "origin"]);
     run(&origin, &["commit", "-m", "start"]);
     run(
@@ -625,6 +626,7 @@ fn clones_share_one_history_and_never_overwrite_each_other() {
 
     // Commits to different files land from both, with no action from either.
     fs::write(full.join("b.txt"), b"b full\n").unwrap();
+    fs::remove_file(full.join("c.txt")).unwrap();
     run(&full, &["commit", "-m", "full"]);
     fs::write(docs.join("docs/a.txt"), b"a docs\n").unwrap();
     run(&docs, &["commit", "-m", "docs"]);
@@ -636,6 +638,7 @@ fn clones_share_one_history_and_never_overwrite_each_other() {
         pulled["updated"],
         serde_json::json!(["b.txt", "docs/a.txt"])
     );
+    assert_eq!(pulled["removed"], serde_json::json!(["c.txt"]));
     assert_eq!(fs::read(origin.join("b.txt")).unwrap(), b"b full\n");
     assert!(run(&origin, &["status"]).contains("working tree clean"));
 

@@ -30,6 +30,19 @@ reads only its own repository format; see [Format and compatibility](docs/format
   `ServerCheckout::edit` is removed; agents edit the files with their own
   tools. `ServerCheckout::pull` takes only `include`; `ServerCheckout::add`
   and `ServerCheckout::fetch` are new. `synck edit` still works in a clone.
+- `pull` lists removed paths in `removed` (`PullOutcome::removed`) instead
+  of `updated`, and a file it leaves with conflicts only in `conflicts`. In
+  a server checkout it stops following a checked-out path the server no
+  longer serves, unless it is the last one, and names it in `lost_paths`
+  (`PullOutcome::lost`); `checkout PATH` then reads it again. Programs that
+  read `updated` as every path a pull touched must add `removed`.
+- A server checkout's `commit` prints the commit's published sequence
+  (`repo_seq`; `ServerCommit::Committed` holds a `Committed`). `status` and
+  `fetch` give `own_commits_through` when the checkout committed since its
+  last pull: the server's sequence passes the base with its own commits,
+  which `fetch` lists in no group. A `fetch` refused with `STATE_RESET`
+  names the checked-out paths the server no longer serves there
+  (`ServerCheckout::missing_paths`).
 
 ## 0.6.0
 

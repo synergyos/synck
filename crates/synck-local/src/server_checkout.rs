@@ -33,7 +33,9 @@
 //! may read changed (protocol 3, "State read"). `pull` then reads its roots
 //! again from the start: an item no longer served leaves the base and its
 //! working file, unless the file has local changes; then the file stays, as
-//! a local addition, and `pull` names it in `kept`.
+//! a local addition, and `pull` names it in `kept`. Any pull stops following
+//! a root the server no longer serves, unless it is the last one (no roots
+//! follow every path), and names it in `lost`.
 //!
 //! The state page checks, departures and per-item history paging are ported
 //! from the Personal desktop engine (`synck-desktop-engine`: `state_map.rs`,
@@ -66,7 +68,7 @@ use crate::checkout::normalize_paths;
 use crate::commands::{
     Conflict, HistoryCommit, InverseTarget, Merged, PullOutcome, RevertIntentItem, VersionEntry,
     build_intents, content_from_event, display_to_path, materialize_events, normalize_input_path,
-    plan_pull, read_conflicts, reject_ignored_restore_descendants, select_changes,
+    plan_pull, pulled_paths, read_conflicts, reject_ignored_restore_descendants, select_changes,
     validate_commit_message, write_conflicts,
 };
 use crate::comparison::{
@@ -206,6 +208,29 @@ struct Base {
     position: Option<Feed>,
 }
 
+impl Base {
+    /// The roots the base holds: not those the server stopped serving,
+    /// which a pull keeps only when they are all the roots.
+    fn held_roots(&self) -> BTreeMap<ItemId, String> {
+        self.roots
+            .iter()
+            .filter(|(id, _)| self.rows.contains_key(*id))
+            .map(|(id, path)| (id.clone(), path.clone()))
+            .collect()
+    }
+
+    /// The sequence of this checkout's last commit since the base: a
+    /// commit gives the rows it changes its published sequence.
+    fn own_commits_through(&self) -> Option<u64> {
+        let through = self.position.as_ref()?.through.repo_seq;
+        self.rows
+            .values()
+            .map(|row| row.changed_seq)
+            .max()
+            .filter(|seq| *seq > through)
+    }
+}
+
 /// A pull or selection change whose working files are being written. The
 /// base is installed after them.
 #[derive(Deserialize, Serialize)]
@@ -242,6 +267,10 @@ pub struct ServerStatus {
     pub pending_commit: Option<String>,
     /// The repository sequence the base is complete at.
     pub through: u64,
+    /// The sequence of this checkout's last commit since the base, if any:
+    /// the server's sequence may pass `through` with this checkout's own
+    /// commits only.
+    pub own_commits_through: Option<u64>,
     /// What `fetch` found and no pull has taken in yet.
     pub fetched: Vec<Fetched>,
 }
@@ -258,6 +287,11 @@ pub struct Fetched {
     pub base: u64,
     /// The server's sequence the read was complete at.
     pub through: u64,
+    /// The sequence of this checkout's last commit since the base, if any.
+    /// Its own commits are in none of the lists: when `through` is no
+    /// further, nothing else changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_commits_through: Option<u64>,
     /// When, in RFC 3339.
     pub fetched_at: String,
     /// Changed on the server only: a pull applies them.
@@ -279,8 +313,22 @@ impl Fetched {
 /// What `commit` did or, with `dry_run`, would send.
 pub enum ServerCommit {
     Clean,
-    DryRun { changes: Vec<Change>, events: usize },
-    Committed(String),
+    /// `events` counts the commit's low-level events: one per thing it sets
+    /// on an item (creation, content, name, place, trash) and per version
+    /// record, so usually more than the changes.
+    DryRun {
+        changes: Vec<Change>,
+        events: usize,
+    },
+    Committed(Committed),
+}
+
+/// A commit the server accepted.
+pub struct Committed {
+    pub commit_id: String,
+    /// The repository sequence the server published it at, from its
+    /// receipt.
+    pub repo_seq: Option<u64>,
 }
 
 /// A server checkout, locked for one command.
@@ -1125,15 +1173,51 @@ impl ServerCheckout {
             changes,
             conflicts: self.unresolved()?,
             pending_commit: pending.map(|intent| intent.commit_id),
+            own_commits_through: base.own_commits_through(),
             through: base.position.map_or(0, |feed| feed.through.repo_seq),
             fetched: read_json(&self.metadata_path, FETCHED)?.unwrap_or_default(),
         })
     }
 
-    /// The selected paths: those added, or every path when empty.
+    /// The selected paths: those added, or every path when empty. A path
+    /// the server no longer serves is not one.
     pub fn checkout_paths(&self) -> Result<Vec<String>> {
         let base = self.load()?;
-        Ok(selection(&base_tree(&base.rows, &base.roots)?, &base.roots))
+        Ok(selection(
+            &base_tree(&base.rows, &base.roots)?,
+            &base.held_roots(),
+        ))
+    }
+
+    /// The checked-out paths the server no longer serves at their place,
+    /// from one paths read: what a pull after `STATE_RESET` may drop. A
+    /// root moved elsewhere is named too.
+    pub fn missing_paths(&self) -> Result<Vec<String>> {
+        let remote = self.remote()?;
+        let base = self.load()?;
+        let tree = base_tree(&base.rows, &base.roots)?;
+        let roots: Vec<(String, ItemId)> = tree
+            .iter()
+            .filter(|(_, node)| base.roots.contains_key(&node.item_id))
+            .map(|(path, node)| (path.clone(), node.item_id.clone()))
+            .take(MAX_PAGE_RECORDS)
+            .collect();
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let page = remote.paths(&PathsRequest {
+            repository: self.config.repository.clone(),
+            paths: roots.iter().map(|(path, _)| path.clone()).collect(),
+        })?;
+        if page.entries.len() != roots.len() {
+            return Err(integrity("a paths page does not answer its request"));
+        }
+        Ok(roots
+            .into_iter()
+            .zip(page.entries)
+            .filter(|((_, id), entry)| entry.as_ref().map(|entry| &entry.item_id) != Some(id))
+            .map(|((path, _), _)| path)
+            .collect())
     }
 
     /// The working files' text changes against the base.
@@ -1258,7 +1342,7 @@ impl ServerCheckout {
         }
         let remote = self.connect_finishing_commit()?;
         let base = self.load()?;
-        let mut current = selection(&base_tree(&base.rows, &base.roots)?, &base.roots);
+        let mut current = selection(&base_tree(&base.rows, &base.roots)?, &base.held_roots());
         if let Some(feed) = &base.position
             && (base.roots.is_empty()
                 || paths
@@ -1269,11 +1353,7 @@ impl ServerCheckout {
             return Ok(PullOutcome {
                 from_repo_seq: through,
                 to_repo_seq: through,
-                updated: Vec::new(),
-                conflicts: Vec::new(),
-                unwound: Vec::new(),
-                withdrawn: Vec::new(),
-                kept: Vec::new(),
+                ..PullOutcome::default()
             });
         }
         current.extend(paths);
@@ -1373,6 +1453,7 @@ impl ServerCheckout {
             path: path.clone(),
             base: feed.through.repo_seq,
             through: after.through.repo_seq,
+            own_commits_through: base.own_commits_through(),
             fetched_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             server: Vec::new(),
             both: Vec::new(),
@@ -1526,11 +1607,26 @@ impl ServerCheckout {
         remote: &Remote,
         base: &Base,
         rows: Rows,
-        roots: BTreeMap<ItemId, String>,
+        mut roots: BTreeMap<ItemId, String>,
         after: Feed,
         reset: bool,
     ) -> Result<PullOutcome> {
         let old_tree = base_tree(&base.rows, &base.roots)?;
+        // A root the server no longer serves is no longer followed, unless
+        // it is the last: no roots would follow every path.
+        let old_paths: HashMap<&ItemId, &String> = old_tree
+            .iter()
+            .map(|(path, node)| (&node.item_id, path))
+            .collect();
+        let mut lost: Vec<String> = roots
+            .iter()
+            .filter(|(id, _)| !rows.contains_key(*id))
+            .map(|(id, path)| old_paths.get(id).map_or(path, |at| *at).clone())
+            .collect();
+        lost.sort();
+        if lost.len() < roots.len() {
+            roots.retain(|id, _| rows.contains_key(id));
+        }
         let new_tree = base_tree(&rows, &roots)?;
         let old_selection = selection(&old_tree, &base.roots);
         let new_selection = selection(&new_tree, &roots);
@@ -1654,21 +1750,7 @@ impl ServerCheckout {
             }
         }
 
-        let updated: Vec<String> = plan
-            .items
-            .iter()
-            .map(|item| {
-                item.before
-                    .as_ref()
-                    .filter(|state| state.live)
-                    .unwrap_or(&item.after)
-                    .path
-                    .clone()
-            })
-            .chain(plan.merges.iter().cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let merges = plan.merges;
         let intent = PullIntent {
             items: plan.items,
             upserts: rows
@@ -1691,6 +1773,12 @@ impl ServerCheckout {
             write_json(&self.metadata_path, PULL_INTENT, &intent)?;
         }
         self.complete_pull(&intent)?;
+        let conflicts: Vec<String> = self
+            .unresolved()?
+            .into_iter()
+            .map(|conflict| conflict.path)
+            .collect();
+        let (updated, removed) = pulled_paths(&intent.items, &merges, &conflicts);
         Ok(PullOutcome {
             from_repo_seq: base
                 .position
@@ -1698,14 +1786,11 @@ impl ServerCheckout {
                 .map_or(0, |feed| feed.through.repo_seq as i64),
             to_repo_seq: intent.through.repo_seq as i64,
             updated,
-            conflicts: self
-                .unresolved()?
-                .into_iter()
-                .map(|conflict| conflict.path)
-                .collect(),
-            unwound: Vec::new(),
-            withdrawn: Vec::new(),
+            removed,
+            conflicts,
             kept,
+            lost,
+            ..PullOutcome::default()
         })
     }
 
@@ -2014,8 +2099,11 @@ impl ServerCheckout {
             paths,
         };
         write_json(&self.metadata_path, COMMIT_INTENT, &intent)?;
-        self.send(&remote, &intent)?;
-        Ok(ServerCommit::Committed(commit_id))
+        let repo_seq = self.send(&remote, &intent)?;
+        Ok(ServerCommit::Committed(Committed {
+            commit_id,
+            repo_seq,
+        }))
     }
 
     /// Copy a working file into the object cache, checking it still holds
@@ -2055,12 +2143,13 @@ impl ServerCheckout {
     /// changes stay in the working files.
     fn finish_commit(&self, remote: &Remote) -> Result<()> {
         match read_json::<CommitIntent>(&self.metadata_path, COMMIT_INTENT)? {
-            Some(intent) => self.send(remote, &intent),
+            Some(intent) => self.send(remote, &intent).map(drop),
             None => Ok(()),
         }
     }
 
-    fn send(&self, remote: &Remote, intent: &CommitIntent) -> Result<()> {
+    /// Send `intent`; the sequence the server published it at.
+    fn send(&self, remote: &Remote, intent: &CommitIntent) -> Result<Option<u64>> {
         let request: SubmitRequest =
             synck_sync::decode(&unhex(&intent.request)?).map_err(integrity)?;
         let pages = intent
@@ -2073,10 +2162,8 @@ impl ServerCheckout {
         match result {
             Ok(Ok(receipt)) => {
                 receipt.validate_for(&request).map_err(integrity)?;
-                let changed = receipt
-                    .published
-                    .as_ref()
-                    .map_or(0, |cursor| cursor.repo_seq);
+                let published = receipt.published.as_ref().map(|cursor| cursor.repo_seq);
+                let changed = published.unwrap_or(0);
                 let rows: Vec<Row> = intent
                     .rows
                     .iter()
@@ -2094,7 +2181,8 @@ impl ServerCheckout {
                 let base = self.load()?;
                 let tree = base_tree(&base.rows, &base.roots)?;
                 self.observe(&tree, &selection(&tree, &base.roots))?;
-                self.prune(&base.rows)
+                self.prune(&base.rows)?;
+                Ok(published)
             }
             Ok(Err(items)) => {
                 drop_intent()?;

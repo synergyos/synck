@@ -2144,6 +2144,7 @@ async fn run_checkout(
                     "from_repo_seq": outcome.from_repo_seq,
                     "to_repo_seq": outcome.to_repo_seq,
                     "updated": outcome.updated,
+                    "removed": outcome.removed,
                     "conflicts": outcome.conflicts,
                     "unwound": outcome.unwound,
                     "withdrawn": outcome.withdrawn,
@@ -2155,8 +2156,9 @@ async fn run_checkout(
                         "already up to date".to_string()
                     } else {
                         format!(
-                            "updated {} paths to sequence {}",
+                            "updated {} and removed {} paths to sequence {}",
                             outcome.updated.len(),
+                            outcome.removed.len(),
                             outcome.to_repo_seq
                         )
                     }

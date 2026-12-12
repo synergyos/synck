@@ -115,8 +115,12 @@ pub(super) struct PullIntent {
 pub struct PullOutcome {
     pub from_repo_seq: i64,
     pub to_repo_seq: i64,
-    /// Working paths written, moved, removed or merged.
+    /// Working paths written, moved or merged; a file left with conflicts
+    /// is only in `conflicts`.
     pub updated: Vec<String>,
+    /// Working paths removed: deleted in the repository or, in a server
+    /// checkout, no longer served.
+    pub removed: Vec<String>,
     /// Files left with conflicts to resolve.
     pub conflicts: Vec<String>,
     /// Paths that held commits changed and the origin changed too: the held
@@ -128,6 +132,30 @@ pub struct PullOutcome {
     /// the server no longer serves their items, because they hold local
     /// changes.
     pub kept: Vec<String>,
+    /// Server checkouts: checked-out paths the server no longer serves,
+    /// which the checkout stops following.
+    pub lost: Vec<String>,
+}
+
+/// The working paths a pull's `items` and `merges` write, as `updated` and
+/// `removed`: an item not live after the pull is removed. A file left with
+/// conflicts is in neither.
+pub(crate) fn pulled_paths(
+    items: &[RevertIntentItem],
+    merges: &[String],
+    conflicts: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut updated = BTreeSet::new();
+    let mut removed = BTreeSet::new();
+    for item in items {
+        match item.before.as_ref().filter(|state| state.live) {
+            Some(state) => updated.insert(state.path.clone()),
+            None => removed.insert(item.after.path.clone()),
+        };
+    }
+    updated.extend(merges.iter().cloned());
+    updated.retain(|path| !conflicts.contains(path));
+    (updated.into_iter().collect(), removed.into_iter().collect())
 }
 
 fn item_states(
@@ -367,9 +395,14 @@ impl Repository {
         let mut pulled = self.pull_worktree(merge, unwound, withdrawn).await?;
         if let Some(checkout) = checkout {
             pulled.from_repo_seq = checkout.from_repo_seq;
-            pulled.updated.extend(checkout.updated);
-            pulled.updated.sort_unstable();
-            pulled.updated.dedup();
+            for (paths, more) in [
+                (&mut pulled.updated, checkout.updated),
+                (&mut pulled.removed, checkout.removed),
+            ] {
+                paths.extend(more);
+                paths.sort_unstable();
+                paths.dedup();
+            }
         }
         Ok(pulled)
     }
@@ -385,7 +418,6 @@ impl Repository {
             return Ok(PullOutcome {
                 from_repo_seq: from,
                 to_repo_seq: from,
-                updated: Vec::new(),
                 conflicts: self
                     .conflicts()?
                     .into_iter()
@@ -393,7 +425,7 @@ impl Repository {
                     .collect(),
                 unwound,
                 withdrawn,
-                kept: Vec::new(),
+                ..PullOutcome::default()
             });
         }
         let (base, working, _, working_ids) = self.changes().await?;
@@ -481,20 +513,6 @@ impl Repository {
             }
         }
 
-        let updated = items
-            .iter()
-            .map(|item| {
-                item.before
-                    .as_ref()
-                    .filter(|state| state.live)
-                    .unwrap_or(&item.after)
-                    .path
-                    .clone()
-            })
-            .chain(plan.merges.iter().cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
         let intent = PullIntent {
             version: PULL_INTENT_VERSION,
             baseline: from,
@@ -505,18 +523,21 @@ impl Repository {
             self.write_json_intent(PULL_INTENT_NAME, "pull", &intent)?;
         }
         self.complete_pull(&intent).await?;
+        let conflicts: Vec<String> = self
+            .conflicts()?
+            .into_iter()
+            .map(|conflict| conflict.path)
+            .collect();
+        let (updated, removed) = pulled_paths(&intent.items, &plan.merges, &conflicts);
         Ok(PullOutcome {
             from_repo_seq: from,
             to_repo_seq: target,
             updated,
-            conflicts: self
-                .conflicts()?
-                .into_iter()
-                .map(|conflict| conflict.path)
-                .collect(),
+            removed,
+            conflicts,
             unwound,
             withdrawn,
-            kept: Vec::new(),
+            ..PullOutcome::default()
         })
     }
 
