@@ -589,17 +589,6 @@ enum PortableCommand {
         #[arg(long, required = true)]
         source_retired: bool,
     },
-    /// Write a verified copy of a repository to a new directory, as a follower.
-    Archive {
-        /// New directory to write; it must not exist.
-        destination: PathBuf,
-        /// Repository to copy; it is never changed.
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
-        /// Storage layout of the copy; the source's own by default.
-        #[arg(long, value_parser = parse_storage_mode)]
-        storage_mode: Option<synck_local::StorageMode>,
-    },
     /// Complete an accepted write that reported pending recovery; never repeat the write.
     Finalize {
         /// Repository directory.
@@ -2837,7 +2826,8 @@ async fn run_portable(command: &PortableCommand, tokens: &[String]) -> synck_loc
                 )
                 .await?;
             } else {
-                let repository = open_waiting(|| PortableRepository::open_for_read(source))?;
+                let mut repository = open_waiting(|| PortableRepository::open_for_read(source))?;
+                repository.set_agent_lock_tokens(tokens)?;
                 repository
                     .copy_to(
                         destination,
@@ -2886,23 +2876,6 @@ async fn run_portable(command: &PortableCommand, tokens: &[String]) -> synck_loc
                 "{}",
                 json!({"schema_version":1,"repo_id":repository.repo_id(),"authority":repository.authority()})
             );
-            Ok(())
-        }
-        .await,
-        PortableCommand::Archive {
-            path,
-            destination,
-            storage_mode,
-        } => async {
-            let mut repository = open_waiting(|| PortableRepository::open_for_read(path))?;
-            repository.set_agent_lock_tokens(tokens)?;
-            repository
-                .archive_with_mode(
-                    destination,
-                    storage_mode.unwrap_or(repository.storage_mode()),
-                )
-                .await?;
-            println!("{}", json!({"schema_version":1,"archive":destination}));
             Ok(())
         }
         .await,

@@ -450,10 +450,9 @@ async fn bare_open_leaves_database_and_untracked_files_untouched_and_cli_require
     assert!(String::from_utf8_lossy(&denied.stderr).contains("--source-retired"));
     let transfer = fixture.root.join("cli-transfer");
     let archived = Command::new(env!("CARGO_BIN_EXE_synck"))
-        .args(["repository", "archive"])
-        .arg(&transfer)
-        .arg("--path")
+        .args(["repository", "import"])
         .arg(&fixture.source)
+        .arg(&transfer)
         .output()
         .unwrap();
     assert!(
