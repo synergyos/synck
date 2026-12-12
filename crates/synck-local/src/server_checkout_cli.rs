@@ -89,9 +89,9 @@ pub(super) fn run(
                 }
                 for fetched in &status.fetched {
                     println!(
-                        "server ahead under {}: {} changes, last fetched {}; synck pull takes them in",
+                        "server ahead under {}: {}, last fetched {}; synck pull takes them in",
                         fetched_path(&fetched.path),
-                        fetched.changes(),
+                        changes(fetched.changes()),
                         fetched.fetched_at
                     );
                 }
@@ -333,8 +333,8 @@ fn print_fetched(json: bool, fetched: &Fetched) {
         return;
     }
     println!(
-        "{path}: {} changes on the server since sequence {} (now {})",
-        fetched.changes(),
+        "{path}: {} on the server since sequence {} (now {})",
+        changes(fetched.changes()),
         fetched.base,
         fetched.through
     );
@@ -395,5 +395,13 @@ fn print_pull(json: bool, outcome: &PullOutcome, paths: &[String]) {
             "conflicts in {}; edit them, then run synck resolve with their paths",
             visible(&outcome.conflicts.join(", "))
         );
+    }
+}
+
+fn changes(count: usize) -> String {
+    if count == 1 {
+        "1 change".into()
+    } else {
+        format!("{count} changes")
     }
 }
