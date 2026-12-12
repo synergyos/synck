@@ -2,4 +2,4 @@
 # Enable locally: git config blame.ignoreRevsFile .git-blame-ignore-revs
 
 # Apply cargo fmt across the repository (2026-11-14)
-a442b1b660e454ceae9514855290539d1144f873
+da80d512c7fb0fde035b0e65205bc4b713c62999
