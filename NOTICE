@@ -4,6 +4,10 @@ Copyright 2026 Jaime Rivas
 Synck source is licensed under the Apache License, Version 2.0.
 See LICENSE-APACHE for the full license text.
 
+Except crates/synck-server, the sync server, which is licensed under the
+GNU Affero General Public License, version 3 only (AGPL-3.0-only).
+See crates/synck-server/LICENSE for the full license text.
+
 Third-party test fixtures
 
 The following files are base64 encodings of test fixtures from msg_parser 0.3.6:

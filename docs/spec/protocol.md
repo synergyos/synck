@@ -52,7 +52,7 @@ without changing commit identity. Neither is part of the protocol.
 ## Routes
 
 All routes are under `/v2/repositories/{repo_id}/sync`; the `v2` names the
-route family, not the protocol. A Hub and the reference `synck serve` serve
+route family, not the protocol. A Hub and the reference `synck-server` serve
 every route:
 
 | Method and suffix | Request / result |
@@ -177,7 +177,7 @@ conflict's head zero means the item is absent. The policy `limit` codes are 1
 counts refer to stored object bytes. The authority checks quota against its
 durable usage and new, nonduplicated object bytes transactionally. Policy may
 refuse admission of valid content; it never makes accepted history invalid or
-untransferable. The reference `synck serve` advertises no limits. Limits are
+untransferable. The reference `synck-server` advertises no limits. Limits are
 never format constants.
 
 A policy refusal (`SubmitResult` status 2) is non-retryable without changing

@@ -1,16 +1,20 @@
 # The sync server
 
-`synck serve` serves repositories over protocols 2 and 3 ([spec/protocol.md](spec/protocol.md))
+`synck-server` serves repositories over protocols 2 and 3 ([spec/protocol.md](spec/protocol.md))
 to one owner's devices and agents and to the people they give a token. It is to
 a hosted service what a plain Git server is to GitHub: no users, folder
-permissions, encryption, mail or web UI. The code is `synck_local::server`.
+permissions, encryption, mail or web UI. It is a separate binary and crate,
+[`crates/synck-server`](../crates/synck-server), licensed AGPL-3.0-only; the
+rest of Synck, the `synck` client included, is Apache-2.0. It builds on
+`synck-local`'s public repository API (`synck_local::server_support` and
+`synck_local::portable`), which anyone may use to write their own server.
 
 ## Use
 
 ```bash
-synck serve init ~/synck-state
-synck serve token add ~/synck-state --name laptop --access write --repository ~/Documents/personal
-synck serve ~/synck-state --listen 127.0.0.1:8740 ~/Documents/personal ~/Documents/work
+synck-server init ~/synck-state
+synck-server token add ~/synck-state --name laptop --access write --repository ~/Documents/personal
+synck-server ~/synck-state --listen 127.0.0.1:8740 ~/Documents/personal ~/Documents/work
 ```
 
 - `init` creates a private state root (mode 0700): `server.lock` and
@@ -19,18 +23,18 @@ synck serve ~/synck-state --listen 127.0.0.1:8740 ~/Documents/personal ~/Documen
   token is `read` or `write` and names the repositories it may use. `token
   list` and `token revoke <name>` work while the server runs and apply at the
   next request.
-- `synck serve STATE` takes repository directories that order their own
+- `synck-server STATE` takes repository directories that order their own
   history (not clones or followers) and routes each by its repository ID. It
   reads them without their lock, so their working trees keep working. One
   server per state root.
 - It listens on loopback only. Protocol 2 requires TLS on any network;
   Caddy on the same host terminates it ([TLS](#tls)).
-- `synck serve` has no JSON output; `--json` is refused.
+- `synck-server` has no JSON output.
 
 ## Try it on one machine
 
 Without Caddy, a clone on the same machine talks to the server over plain HTTP.
-`synck serve` prints each repository's ID as it starts (`serving <repo_id>
+`synck-server` prints each repository's ID as it starts (`serving <repo_id>
 from …`):
 
 ```bash
@@ -51,7 +55,7 @@ Git has two built-in ways to serve repositories:
   nginx. The web server does the login and the TLS; Git does the transfer, and
   both fetching and pushing work.
 
-`synck serve` sits closest to smart HTTP, as one program:
+`synck-server` sits closest to smart HTTP, as one program:
 
 - **Login is built in.** Each device or agent gets a named token, read or
   write, for chosen repositories; revoking it takes effect at the next
@@ -79,15 +83,15 @@ Git has two built-in ways to serve repositories:
 
 ## TLS
 
-[`deploy/Caddyfile`](../deploy/Caddyfile) puts Caddy in front of the server.
+[`deploy/Caddyfile`](../crates/synck-server/deploy/Caddyfile) puts Caddy in front of the server.
 Caddy obtains and renews a public certificate by itself, and clients check it
 against the system's trusted roots. On a Linux host with a DNS name pointing at
 it and ports 80 and 443 open:
 
-1. Install Synck ([cli-install.md](cli-install.md)) and Caddy (its package
-   runs it as the `caddy` service), then run `synck serve init` and `synck
-   serve token add` as the owner.
-2. Copy [`deploy/synck-serve.service`](../deploy/synck-serve.service) to
+1. Install `synck-server` (a Linux release asset, or `cargo build --release
+   -p synck-server`) and Caddy (its package runs it as the `caddy` service),
+   then run `synck-server init` and `synck-server token add` as the owner.
+2. Copy [`deploy/synck-serve.service`](../crates/synck-server/deploy/synck-serve.service) to
    `/etc/systemd/system/`, set the owner, the paths and the repositories, and
    run `systemctl enable --now synck-serve`.
 3. Put the host's name in `deploy/Caddyfile`, copy it to `/etc/caddy/Caddyfile`
@@ -124,7 +128,7 @@ Leave the server on `127.0.0.1`: Caddy is the only listener on the network.
   recorded before acceptance, so a receipt always has its digest. A later
   request replaces the digest while its operation has no accepted commit, so a
   refused submission does not hold the operation. Acceptance
-  is `portable::ServedRepository::accept`: the repository lock (waited for, as
+  is `synck_server::ServedRepository::accept`: the repository lock (waited for, as
   a clone waits for its origin's), Core's checked FILE/FOLDER append with refs
   and head guards, which publishes the commit. A pushed commit carries no
   subtree guard, so a folder trash that would leave a live item the commit

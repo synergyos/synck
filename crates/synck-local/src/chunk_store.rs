@@ -20,7 +20,8 @@ thread_local! {
     static DURABILITY_BARRIERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub(crate) const OBJECT_STORE_FILE: &str = "object-store.sqlite3";
+/// The chunk store's file name in `.synck`.
+pub const OBJECT_STORE_FILE: &str = "object-store.sqlite3";
 const APPLICATION_ID: i64 = 0x534f_424a;
 const USER_VERSION: i64 = 2;
 pub(super) const MIN_CHUNK: u32 = 32 * 1024;
@@ -61,7 +62,8 @@ pub enum StorageMode {
     Chunked,
 }
 
-pub(crate) struct ChunkStore {
+/// A chunked repository's object store, `.synck/object-store.sqlite3`.
+pub struct ChunkStore {
     path: PathBuf,
     repo_id: String,
     /// The schema was checked by an earlier open of this value. Comparing it
@@ -70,13 +72,14 @@ pub(crate) struct ChunkStore {
 }
 
 /// Reads blobs through one open connection.
-pub(crate) struct ChunkReader {
+pub struct ChunkReader {
     store: ChunkStore,
     connection: Connection,
 }
 
 impl ChunkReader {
-    pub(crate) fn copy_blob<W: Write>(
+    /// Copy a complete blob of `expected_size` bytes to `target`, checking it.
+    pub fn copy_blob<W: Write>(
         &self,
         blob_id: &ObjectId,
         expected_size: u64,
@@ -87,7 +90,7 @@ impl ChunkReader {
     }
 
     /// A complete blob's size, or `None` when it is not stored.
-    pub(crate) fn blob_size(&self, id: &ObjectId) -> Result<Option<u64>> {
+    pub fn blob_size(&self, id: &ObjectId) -> Result<Option<u64>> {
         let digest = blob_digest(id)?;
         let size: Option<i64> = self
             .connection
@@ -115,7 +118,8 @@ struct PendingChunk {
 }
 
 impl ChunkStore {
-    pub(crate) fn new(path: PathBuf, repo_id: &RepoId) -> Self {
+    /// The store at `path` for repository `repo_id`; opens nothing.
+    pub fn new(path: PathBuf, repo_id: &RepoId) -> Self {
         Self {
             path,
             repo_id: repo_id.as_str().to_string(),
@@ -175,7 +179,8 @@ impl ChunkStore {
         sync_file(path)
     }
 
-    pub(crate) fn open_readonly(&self) -> Result<Connection> {
+    /// A read-only connection to the checked store.
+    pub fn open_readonly(&self) -> Result<Connection> {
         validate_regular_file(&self.path)?;
         let open_path = resolved_open_path(&self.path)?;
         let connection = open_connection(
@@ -582,7 +587,8 @@ impl ChunkStore {
 
     /// Opening and validating the store costs about a millisecond, more than
     /// reading a typical small file; a reader pays it once for many blobs.
-    pub(crate) fn reader(self) -> Result<ChunkReader> {
+    /// One connection for reading many blobs.
+    pub fn reader(self) -> Result<ChunkReader> {
         let connection = self.open_readonly()?;
         Ok(ChunkReader {
             store: self,
@@ -666,7 +672,8 @@ impl ChunkStore {
         Ok(())
     }
 
-    pub(crate) fn holds_blob(&self, id: &ObjectId) -> Result<bool> {
+    /// Whether the store holds blob `id` complete.
+    pub fn holds_blob(&self, id: &ObjectId) -> Result<bool> {
         let digest = blob_digest(id)?;
         let held = self
             .open_readonly()?
@@ -679,7 +686,8 @@ impl ChunkStore {
         Ok(held.is_some())
     }
 
-    pub(crate) fn blob_size(&self, id: &ObjectId) -> Result<u64> {
+    /// A complete blob's size; an error when it is not stored.
+    pub fn blob_size(&self, id: &ObjectId) -> Result<u64> {
         let digest = blob_digest(id)?;
         let size: i64 = self.open_readonly()?.query_row(
             "SELECT size_bytes FROM blobs WHERE digest=?1 AND complete=1",
@@ -919,7 +927,8 @@ impl ChunkStore {
     /// descriptor releases none. Opening a writable connection first creates
     /// the WAL of a store last closed by a version that deleted it; the
     /// directory flush makes such a new WAL's entry durable.
-    pub(crate) fn sync_wal(&self) -> Result<()> {
+    /// Make every write in the store's WAL durable.
+    pub fn sync_wal(&self) -> Result<()> {
         #[cfg(test)]
         DURABILITY_BARRIERS.with(|count| count.set(count.get() + 1));
         drop(self.open_writable()?);

@@ -68,7 +68,8 @@ fn expiry(ttl: u64) -> Result<i64> {
         .ok_or_else(|| invalid("lock expiry overflow"))
 }
 
-pub(crate) fn validate_tokens(tokens: &[String]) -> Result<()> {
+/// Refuse a reservation token that is not a UUID.
+pub fn validate_tokens(tokens: &[String]) -> Result<()> {
     for token in tokens {
         if Uuid::parse_str(token).is_err() {
             return Err(invalid("lock token must be a UUID"));
@@ -249,12 +250,16 @@ pub(crate) fn guard_output(
 
 /// Where reservations live and whose count: every working tree's for a
 /// history write, one tree's for an operation that only rewrites its files.
-pub(crate) struct Scope<'a> {
-    pub(crate) metadata: &'a Path,
-    pub(crate) tree: Option<&'a str>,
+pub struct Scope<'a> {
+    /// The repository's `.synck`.
+    pub metadata: &'a Path,
+    /// The working tree whose reservations count, or `None` for every tree's.
+    pub tree: Option<&'a str>,
 }
 
-pub(crate) fn guard(
+/// Refuse a write to `paths` (every path when `None`) that a reservation in
+/// `scope` holds, unless `tokens` include its token.
+pub fn guard(
     scope: &Scope<'_>,
     repo_id: &str,
     tokens: &[String],
@@ -325,7 +330,7 @@ fn request_keys(paths: &[String], owner: &str, ttl: u64) -> Result<Vec<String>> 
 }
 
 /// Whether any reservation exists, live or expired.
-pub(crate) fn any(metadata: &Path, repo_id: &str) -> Result<bool> {
+pub fn any(metadata: &Path, repo_id: &str) -> Result<bool> {
     Ok(match open(metadata, repo_id, false)? {
         Some(db) => db.query_row("SELECT EXISTS(SELECT 1 FROM reservations)", [], |r| {
             r.get(0)
@@ -334,7 +339,8 @@ pub(crate) fn any(metadata: &Path, repo_id: &str) -> Result<bool> {
     })
 }
 
-pub(crate) fn list(metadata: &Path, repo_id: &str) -> Result<Vec<AgentLock>> {
+/// Every reservation, live or expired.
+pub fn list(metadata: &Path, repo_id: &str) -> Result<Vec<AgentLock>> {
     Ok(match open(metadata, repo_id, false)? {
         Some(db) => reservations(&db)?.into_iter().map(|r| r.info).collect(),
         None => Vec::new(),
@@ -343,7 +349,7 @@ pub(crate) fn list(metadata: &Path, repo_id: &str) -> Result<Vec<AgentLock>> {
 
 /// Reserve `paths` for `tree`. The caller has checked that they are clean
 /// in that working tree, under the repository lock.
-pub(crate) fn reserve(
+pub fn reserve(
     metadata: &Path,
     repo_id: &str,
     paths: Vec<String>,
@@ -386,7 +392,8 @@ pub(crate) fn reserve(
     Ok(AgentLease { token, locks })
 }
 
-pub(crate) fn renew(metadata: &Path, repo_id: &str, token: &str, ttl: u64) -> Result<()> {
+/// Extend a live reservation to `ttl` seconds from now.
+pub fn renew(metadata: &Path, repo_id: &str, token: &str, ttl: u64) -> Result<()> {
     validate_tokens(&[token.into()])?;
     let expires_at = expiry(ttl)?;
     let mut db = open(metadata, repo_id, false)?.ok_or(LocalError::LockLost)?;
@@ -408,7 +415,7 @@ pub(crate) fn renew(metadata: &Path, repo_id: &str, token: &str, ttl: u64) -> Re
 }
 
 /// Exact-token release is idempotent and never changes working files.
-pub(crate) fn release(metadata: &Path, repo_id: &str, token: &str) -> Result<usize> {
+pub fn release(metadata: &Path, repo_id: &str, token: &str) -> Result<usize> {
     validate_tokens(&[token.into()])?;
     let Some(db) = open(metadata, repo_id, false)? else {
         return Ok(0);
@@ -418,7 +425,7 @@ pub(crate) fn release(metadata: &Path, repo_id: &str, token: &str) -> Result<usi
 }
 
 /// Explicit recovery after inspecting abandoned work. Never removes files.
-pub(crate) fn break_paths(metadata: &Path, repo_id: &str, paths: &[String]) -> Result<usize> {
+pub fn break_paths(metadata: &Path, repo_id: &str, paths: &[String]) -> Result<usize> {
     if paths.is_empty() {
         return Err(invalid("name paths to release"));
     }

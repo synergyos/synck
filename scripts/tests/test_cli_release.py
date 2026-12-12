@@ -134,12 +134,19 @@ class ReleaseTests(unittest.TestCase):
         for target in release.TARGETS:
             suffix = ".exe" if target.endswith("windows-msvc") else ""
             (directory / f"synck-{target}{suffix}").write_bytes(target.encode())
+        for target in release.SERVER_TARGETS:
+            (directory / f"synck-server-{target}").write_bytes(b"server " + target.encode())
         output = self.root / "release"
         release.assemble_build(directory, output, "1.2.3")
         import hashlib
         for target in release.TARGETS:
             name = release.executable_name("1.2.3", target)
             self.assertEqual((output / name).read_bytes(), target.encode())
+        for target in release.SERVER_TARGETS:
+            name = release.executable_name("1.2.3", target, "synck-server")
+            self.assertEqual((output / name).read_bytes(), b"server " + target.encode())
+        self.assertTrue((output / "LICENSE-AGPL").read_text().startswith(
+            "                    GNU AFFERO GENERAL PUBLIC LICENSE"))
         manifest = (output / "SHA256SUMS.txt").read_text()
         for asset in output.iterdir():
             if asset.name != "SHA256SUMS.txt":
@@ -154,12 +161,12 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.assemble_build(directory, self.root / "missing", "1.2.3")
 
-    def input_files(self, target):
-        directory = self.root / target
-        directory.mkdir()
-        binary = "synck.exe" if "windows" in target else "synck"
+    def input_files(self, target, program="synck"):
+        directory = self.root / program / target
+        directory.mkdir(parents=True)
+        binary = f"{program}.exe" if "windows" in target else program
         (directory / binary).write_bytes(b"signed final CLI bytes")
-        for name in ("LICENSE-APACHE", "NOTICE"):
+        for name in release.PACKAGE_FILES[program]:
             (directory / name).write_text(name)
         return directory
 
@@ -167,6 +174,17 @@ class ReleaseTests(unittest.TestCase):
         output = self.root / "release"
         for target in release.TARGETS:
             release.package(self.input_files(target), output, "1.2.3", target)
+        # Every release target must be listed, the server's included.
+        with self.assertRaises(ValueError):
+            release.checksums(output, "1.2.3")
+        for target in release.SERVER_TARGETS:
+            server = self.input_files(target, "synck-server")
+            release.package(server, output, "1.2.3", target, "synck-server")
+        with zipfile.ZipFile(output / "synck-server-1.2.3-x86_64-unknown-linux-gnu.zip") as bundle:
+            self.assertEqual(
+                sorted(bundle.namelist()),
+                ["LICENSE-AGPL", "LICENSE-APACHE", "NOTICE", "synck-server"],
+            )
         archive = output / "synck-1.2.3-aarch64-apple-darwin.zip"
         with zipfile.ZipFile(archive) as bundle:
             self.assertEqual(bundle.read("synck"), b"signed final CLI bytes")

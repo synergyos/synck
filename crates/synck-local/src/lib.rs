@@ -1,6 +1,6 @@
 //! Standalone, permanently local Synck VCS.
 
-mod agent_locks;
+pub mod agent_locks;
 mod archive;
 pub use agent_locks::{AgentLease, AgentLock};
 pub use clone::clone_repository;
@@ -61,6 +61,21 @@ pub use working_tree_edit::{WorkingTreeEntry, WorkingTreeEntryKind, WorkingTreeS
 pub use worktree::{Change, ChangeKind};
 
 pub use chunk_store::StorageMode;
+
+/// What a sync server needs beyond the repository API: the repository lock,
+/// the local database, object capture and storage, and the write path's
+/// checks. `synck-server` is built on it, and any other server may be.
+pub mod server_support {
+    pub use crate::chunk_store::{ChunkReader, ChunkStore, OBJECT_STORE_FILE};
+    pub use crate::commands::is_conflict;
+    pub use crate::error::IoContext;
+    pub use crate::local_database::LocalDatabase;
+    pub use crate::raw_object::{Captured, capture};
+    pub use crate::repository::{
+        RepositoryLock, acquire_lock, initialize_checkout_schema, open_regular_file_nofollow,
+        reject_unfinished_origin_operation, sync_directory,
+    };
+}
 
 /// Create a complete format-8 repository with chunked storage and a checkout.
 pub use portable::init_repository as init;

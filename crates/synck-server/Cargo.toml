@@ -1,0 +1,55 @@
+[package]
+authors.workspace = true
+name = "synck-server"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+description = "The reference Synck sync server: protocols 2 and 3 over repository directories, with named tokens"
+rust-version.workspace = true
+
+[[bin]]
+name = "synck-server"
+path = "src/main.rs"
+
+[dependencies]
+synck-local = { path = "../synck-local" }
+synck-vcs = { path = "../synck-vcs" }
+synck-vcs-sqlite = { path = "../synck-vcs-sqlite" }
+synck-sync = { path = "../synck-sync" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+cap-std.workspace = true
+cap-fs-ext.workspace = true
+chrono.workspace = true
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false }
+hex.workspace = true
+rand = "0.9"
+rusqlite.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+uuid.workspace = true
+
+[dev-dependencies]
+synck-file-folder = { path = "../synck-file-folder" }
+http-body-util = "0.1"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+
+[lints]
+workspace = true

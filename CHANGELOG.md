@@ -3,6 +3,23 @@
 Format numbers are listed with each release that changes one. Before 1.0 a release
 reads only its own repository format; see [Format and compatibility](docs/formats.md).
 
+## Unreleased
+
+### Sync server
+
+- The sync server is its own crate and binary, `synck-server`, licensed
+  AGPL-3.0-only (`crates/synck-server/LICENSE`); everything else stays
+  Apache-2.0. `synck serve` is gone from the `synck` CLI: run
+  `synck-server init`, `synck-server token add|list|revoke` and
+  `synck-server STATE --listen ADDRESS REPOSITORY...` with the same arguments.
+  Protocol, wire formats, storage and refusals are unchanged.
+- `synck_local::server` and `synck_local::portable::ServedRepository` moved to
+  `synck_server`. `synck-local` makes public what a server builds on:
+  `synck_local::server_support`, `synck_local::agent_locks` and the repository
+  helpers in `synck_local::portable`.
+- The deploy files moved to `crates/synck-server/deploy/`; the systemd unit runs
+  `synck-server`. Releases add a Linux `synck-server` executable and archive.
+
 ## 0.5.0
 
 Repository format 8, Core SQLite schema 8, object scheme 2 and sync protocol 2.

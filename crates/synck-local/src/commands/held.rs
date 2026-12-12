@@ -149,7 +149,8 @@ pub(crate) async fn empty_history(path: PathBuf, repo_id: &RepoId) -> Result<Sql
     Ok(storage)
 }
 
-pub(crate) fn is_conflict(error: &CoreError) -> bool {
+/// Whether Core refused a commit because an item or ref moved on since its base.
+pub fn is_conflict(error: &CoreError) -> bool {
     matches!(
         error,
         CoreError::BaseSeqMismatch { .. }

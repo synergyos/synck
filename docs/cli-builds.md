@@ -26,8 +26,10 @@ repository, commits a file and runs `synck fsck` on each platform:
 
 After all four builds succeed, the workflow checks the complete asset set and
 creates a **draft** at [GitHub Releases](https://github.com/synergyos/synck/releases).
-The draft contains `synck-<version>-<target>` (`.exe` on Windows), `SHA256SUMS.txt`,
-`install.sh`, `install.ps1`, `LICENSE-APACHE`, and `NOTICE`. The manifest covers
+The draft contains `synck-<version>-<target>` (`.exe` on Windows), the Linux
+`synck-server-<version>-x86_64-unknown-linux-gnu`, `SHA256SUMS.txt`, `install.sh`,
+`install.ps1`, `LICENSE-APACHE`, `LICENSE-AGPL` (synck-server's license) and
+`NOTICE`. The manifest covers
 every attached executable, installer and license file. Executables are uploaded
 directly without ZIP archives and must be nonempty and under 2 GiB.
 

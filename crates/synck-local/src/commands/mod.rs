@@ -75,9 +75,10 @@ mod withdrawn;
 
 pub use commit::*;
 pub use held::PushOutcome;
+pub use held::is_conflict;
 pub(crate) use held::{
-    HELD_FILE, Held, PINS_DIRECTORY, Pin, PinnedUntil, empty_history, is_conflict, pin_path,
-    read_held, stored_proposal, write_held,
+    HELD_FILE, Held, PINS_DIRECTORY, Pin, PinnedUntil, empty_history, pin_path, read_held,
+    stored_proposal, write_held,
 };
 pub use history::*;
 use moves::*;

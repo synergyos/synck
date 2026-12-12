@@ -48,7 +48,6 @@ use crate::repository::{
     sync_file, sync_open_directory,
 };
 
-
 pub const FORMAT_VERSION: u32 = 8;
 const MAX_PAYLOAD_BYTES: usize = HEADER_BYTES + synck_items::body_events::MAX_BODY_BYTES;
 pub(crate) fn unsupported_format(version: Option<u64>) -> LocalError {
@@ -81,19 +80,20 @@ pub enum Authority {
     IndependentLocal,
 }
 
+/// A repository's `config.json`, as `read_config` reads it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Config {
+pub struct Config {
     #[serde(default)]
-    storage_mode: StorageMode,
+    pub storage_mode: StorageMode,
     format_version: u32,
-    repo_id: RepoId,
+    pub repo_id: RepoId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     author: Option<String>,
-    authority: Authority,
+    pub authority: Authority,
     /// Fixed at creation. The CLI verifies an encrypted repository but holds no key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    encrypted: bool,
+    pub encrypted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -218,14 +218,17 @@ impl Write for BoundedEmailSource<'_> {
     }
 }
 
-fn invalid(error: impl std::fmt::Display) -> LocalError {
+/// A refusal of what the caller asked for: `LocalError::Invalid`.
+pub fn invalid(error: impl std::fmt::Display) -> LocalError {
     LocalError::Invalid(error.to_string())
 }
-fn corrupt(error: impl std::fmt::Display) -> LocalError {
+/// Stored data that breaks an invariant: `LocalError::Integrity`.
+pub fn corrupt(error: impl std::fmt::Display) -> LocalError {
     LocalError::Integrity(error.to_string())
 }
 
-fn regular(dir: &Dir, name: &str, display: &Path) -> Result<File> {
+/// Open `name` in `dir` for reading: a regular file, never a link.
+pub fn regular(dir: &Dir, name: &str, display: &Path) -> Result<File> {
     regular_with_access(dir, name, display, false)
 }
 
@@ -257,7 +260,8 @@ fn read_small(dir: &Dir, name: &str, max: u64, display: &Path) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-fn directory(path: &Path) -> Result<Dir> {
+/// Open a repository directory: a real directory, never a link.
+pub fn directory(path: &Path) -> Result<Dir> {
     let info = fs::symlink_metadata(path).at("inspect portable directory", path)?;
     if !info.is_dir() || is_link_or_reparse(&info) {
         return Err(corrupt("portable directory is a link or not a directory"));
@@ -265,8 +269,10 @@ fn directory(path: &Path) -> Result<Dir> {
     Dir::open_ambient_dir(path, ambient_authority()).at("open portable directory", path)
 }
 
-/// Both stores hash the bytes they write and refuse a digest other than `id`.
-pub(crate) fn copy_stored(
+/// Copy stored object `id` to `out`, from the chunk store when `chunked` is
+/// given, else from `.synck/objects`, and return its length. Both stores hash
+/// the bytes they write and refuse a digest other than `id`.
+pub fn copy_stored(
     root: &Path,
     metadata: &Dir,
     chunked: Option<&ChunkStore>,
@@ -474,8 +480,9 @@ impl WriteOptions {
     }
 }
 
-/// A clone's config names its origin and is refused: history is the origin's.
-fn read_config(metadata: &Dir, root: &Path, allow_remote: bool) -> Result<Config> {
+/// Read and check `config.json` in a repository's `.synck`. A clone's config
+/// names its origin and is refused: history is the origin's.
+pub fn read_config(metadata: &Dir, root: &Path, allow_remote: bool) -> Result<Config> {
     let bytes = read_small(
         metadata,
         "config.json",

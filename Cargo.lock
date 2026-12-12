@@ -1920,7 +1920,6 @@ version = "0.5.0"
 dependencies = [
  "anstream",
  "anstyle",
- "axum",
  "base64 0.22.1",
  "cap-fs-ext",
  "cap-std",
@@ -1928,14 +1927,11 @@ dependencies = [
  "clap",
  "diffy",
  "fastcdc",
- "futures-util",
  "hex",
- "http-body-util",
  "ignore",
  "libc",
  "miniz_oxide",
  "notify",
- "rand",
  "rawzip",
  "rusqlite",
  "rustix",
@@ -1950,12 +1946,43 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tokio-util",
- "tower",
  "ureq",
  "uuid",
  "windows-sys 0.61.2",
  "zstd",
+]
+
+[[package]]
+name = "synck-server"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "cap-fs-ext",
+ "cap-std",
+ "chrono",
+ "clap",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "libc",
+ "rand",
+ "rusqlite",
+ "rustix",
+ "serde_json",
+ "sha2",
+ "synck-file-folder",
+ "synck-local",
+ "synck-sync",
+ "synck-vcs",
+ "synck-vcs-sqlite",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -70,10 +70,11 @@ UNREACHABLE means the server did not answer; nothing was lost.
 
 SYNC SERVER
 
-Serve repositories to other machines:
-    synck serve init <state>
-    synck serve token add <state> --name <device> --access read|write --repository <repository>
-    synck serve <state> --listen 127.0.0.1:8740 <repository>...
+Serve repositories to other machines with synck-server, a separate binary
+(AGPL-3.0-only):
+    synck-server init <state>
+    synck-server token add <state> --name <device> --access read|write --repository <repository>
+    synck-server <state> --listen 127.0.0.1:8740 <repository>...
 token add prints the token once. The server listens on loopback; an HTTPS proxy
 such as Caddy on the same host faces the network. The served repositories keep
 working locally and take in remote commits at their next pull.
@@ -186,4 +187,4 @@ remove it.
 Chats and email are read with item show; they are not ordinary filesystem folders.
 
 Give each agent its own clone; copy a repository with archive or repository
-import. Only https:// clones and synck serve use the network.
+import. Only https:// clones and synck-server use the network.

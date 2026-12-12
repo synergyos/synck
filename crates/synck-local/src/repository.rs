@@ -119,7 +119,7 @@ const LOCAL_SCHEMA_15_TO_16: &str = "
 ";
 
 /// Version 17 adds the state a sync server reads its state feed from
-/// (`portable/state_read.rs`). It starts empty and is built from history.
+/// (`synck-server`, `state_read.rs`). It starts empty and is built from history.
 const LOCAL_SCHEMA_16_TO_17: &str = "
     CREATE TABLE local_state_position (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -313,7 +313,8 @@ impl Config {
     }
 }
 
-pub(crate) struct RepositoryLock {
+/// The repository lock, held until the last reference is dropped.
+pub struct RepositoryLock {
     file: File,
 }
 
@@ -1664,7 +1665,9 @@ fn validate_entries(directory: &Path, files: &[&str], directories: &[&str]) -> R
     Ok(())
 }
 
-pub(crate) fn acquire_lock(metadata: &Path, wait: bool) -> Result<Arc<RepositoryLock>> {
+/// Take the lock of the repository whose `.synck` is `metadata`, waiting for
+/// it when `wait`, else failing with `LocalError::Busy`.
+pub fn acquire_lock(metadata: &Path, wait: bool) -> Result<Arc<RepositoryLock>> {
     let lock_path = metadata.join("lock");
     let file = open_regular_file_nofollow_writable(&lock_path)?;
     let locked = if wait {
@@ -1725,7 +1728,7 @@ fn open_origin_store(store: &Path, clone: &Config) -> Result<()> {
 
 /// The origin's own working tree finishes an interrupted operation against
 /// the HEAD it recorded. A commit from a clone first would strand it.
-pub(crate) fn reject_unfinished_origin_operation(store: &Path) -> Result<()> {
+pub fn reject_unfinished_origin_operation(store: &Path) -> Result<()> {
     for name in crate::commands::INTENT_NAMES {
         if store.join(name).symlink_metadata().is_ok() {
             return Err(LocalError::Invalid(format!(
@@ -1964,7 +1967,8 @@ fn flush_directory(directory: impl rustix::fd::AsFd) -> io::Result<()> {
     rustix::fs::fsync(directory).map_err(io::Error::from)
 }
 
-pub(crate) fn sync_directory(path: &Path) -> Result<()> {
+/// Make a directory's entries durable.
+pub fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use rustix::fs::{CWD, Mode, OFlags, openat};
@@ -2132,7 +2136,8 @@ pub(crate) fn sync_file(path: &Path) -> Result<()> {
         .at("sync", path)
 }
 
-pub(crate) fn open_regular_file_nofollow(path: &Path) -> Result<File> {
+/// Open a regular file for reading, refusing a link.
+pub fn open_regular_file_nofollow(path: &Path) -> Result<File> {
     open_regular_file_with_access_nofollow(path, false)
 }
 
@@ -2917,9 +2922,7 @@ mod tests {
 }
 
 /// Initialize the separate checkout database without modifying canonical history.
-pub(crate) fn initialize_checkout_schema(
-    local: &crate::local_database::LocalDatabase,
-) -> Result<()> {
+pub fn initialize_checkout_schema(local: &crate::local_database::LocalDatabase) -> Result<()> {
     let mut connection = local.create()?;
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

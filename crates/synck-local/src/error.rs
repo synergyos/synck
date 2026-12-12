@@ -124,7 +124,9 @@ pub enum LocalError {
     ConfigJson(#[from] serde_json::Error),
 }
 
-pub(crate) trait IoContext<T> {
+/// Attach the action and path to an I/O error, as a `LocalError::Io`.
+pub trait IoContext<T> {
+    /// The result, with `action` and `path` on its error.
     fn at(self, action: &'static str, path: impl Into<PathBuf>) -> Result<T>;
 }
 

@@ -10,7 +10,8 @@ use std::io::{Read, Write};
 use std::path::Path;
 use synck_vcs::types::ObjectId;
 
-pub(crate) struct Captured {
+/// A captured object: its ID, the digest of its plain bytes and its length.
+pub struct Captured {
     pub id: ObjectId,
     pub plain_digest: String,
     pub size: u64,
@@ -31,7 +32,9 @@ impl<R: Read> Read for CountingReader<R> {
     }
 }
 
-pub(crate) fn capture<R: Read>(
+/// Store `source`'s `size` bytes as a PLAIN object, in `store` when given,
+/// else as a file in `objects` staged through `staging`.
+pub fn capture<R: Read>(
     source: R,
     size: u64,
     regions: Option<Vec<u64>>,

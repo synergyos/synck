@@ -13,13 +13,14 @@ use crate::error::{LocalError, Result};
 /// read-only: beside it in a repository, the origin's in a clone. A server
 /// checkout keeps no history, so its database attaches none.
 #[derive(Clone)]
-pub(crate) struct LocalDatabase {
+pub struct LocalDatabase {
     history: Option<SqliteStorage>,
     path: PathBuf,
 }
 
 impl LocalDatabase {
-    pub(crate) fn beside(history: &SqliteStorage) -> Self {
+    /// The database beside a repository's history, `repository.local.sqlite3`.
+    pub fn beside(history: &SqliteStorage) -> Self {
         Self::new(
             history.clone(),
             history.path().with_extension("local.sqlite3"),
@@ -46,11 +47,13 @@ impl LocalDatabase {
         &self.path
     }
 
-    pub(crate) fn open_readonly(&self) -> Result<Connection> {
+    /// A read-only connection, with the history attached as `history`.
+    pub fn open_readonly(&self) -> Result<Connection> {
         self.open(false, false)
     }
 
-    pub(crate) fn open_writable(&self) -> Result<Connection> {
+    /// A writable connection, with the history attached read-only as `history`.
+    pub fn open_writable(&self) -> Result<Connection> {
         self.open(true, false)
     }
 

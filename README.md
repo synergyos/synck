@@ -79,19 +79,19 @@ private text and metadata include a random salt. `synck fsck`
 ### Working from several places
 
 `synck clone` gives each person or agent its own working tree. On one machine a
-clone reads its repository in place. Across machines, `synck serve` shares
-repositories over HTTPS, much like a self-hosted Git server, with a token per
-device or agent:
+clone reads its repository in place. Across machines, `synck-server`, a
+separate binary, shares repositories over HTTPS, much like a self-hosted Git
+server, with a token per device or agent:
 
 ```console
-$ synck serve init ~/synck-state
-$ synck serve token add ~/synck-state --name laptop --access write --repository ~/Documents/personal
-$ synck serve ~/synck-state --listen 127.0.0.1:8740 ~/Documents/personal
+$ synck-server init ~/synck-state
+$ synck-server token add ~/synck-state --name laptop --access write --repository ~/Documents/personal
+$ synck-server ~/synck-state --listen 127.0.0.1:8740 ~/Documents/personal
 ```
 
 On another machine, `SYNCK_TOKEN=… synck clone https://sync.example.com/v2/repositories/REPO_ID notes --author Alex`
 makes a clone that commits, pulls and pushes through the server and keeps
-working offline. Caddy in front provides TLS ([`deploy/Caddyfile`](deploy/Caddyfile));
+working offline. Caddy in front provides TLS ([`deploy/Caddyfile`](crates/synck-server/deploy/Caddyfile));
 see [the sync server](docs/sync-server.md).
 
 `synck checkout URL` is the exception to the promise, by request: it writes the
@@ -243,7 +243,8 @@ Please report security vulnerabilities privately, as described in
 
 ## License
 
-Synck is licensed under the [Apache License 2.0](LICENSE-APACHE). Copyright and
-third-party attribution are recorded in [NOTICE](NOTICE). Dependencies keep
+Synck is licensed under the [Apache License 2.0](LICENSE-APACHE), except
+[`crates/synck-server`](crates/synck-server), which is
+[AGPL-3.0-only](crates/synck-server/LICENSE). Copyright and third-party attribution are recorded in [NOTICE](NOTICE). Dependencies keep
 their own licenses. Synck is created and maintained by
 [Jaime Rivas](AUTHORS).
