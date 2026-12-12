@@ -3517,6 +3517,11 @@ pub async fn import_remote_repository(
     sync_directory(&objects)?;
     sync_directory(&metadata)?;
     sync_directory(&staging)?;
+    // Windows cannot rename a directory with an open file inside, so it
+    // publishes unlocked; an import that takes the staging lock meanwhile
+    // makes the rename fail.
+    #[cfg(windows)]
+    drop(lock);
     publish(
         &parent,
         &parent_path,

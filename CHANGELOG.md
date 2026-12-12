@@ -52,6 +52,8 @@ when 0.6.0 opens it, after which 0.5.0 refuses that working tree.
 - Repository URLs may carry a base path before `/v2/repositories/REPO_ID`.
 - A portable name over 255 bytes keeps its extension: the stem is truncated
   instead, so a long accented filename no longer loses its `.pdf`.
+- `synck repository import` from a sync server no longer fails on Windows
+  with "Access is denied" when it publishes the copy.
 
 ### Sync server
 
