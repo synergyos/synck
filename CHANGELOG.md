@@ -3,22 +3,107 @@
 Format numbers are listed with each release that changes one. Before 1.0 a release
 reads only its own repository format; see [Format and compatibility](docs/formats.md).
 
-## Unreleased
+## 0.6.0
+
+Repository format 8, Core SQLite schema 8 and object scheme 2, as in 0.5.0:
+0.5.0 repositories open unchanged. Sync protocol 3 is added; protocol 2 is
+still served and spoken. A working tree's local database moves to schema 18
+when 0.6.0 opens it, after which 0.5.0 refuses that working tree.
+
+### Licence split and history rewrite
+
+- The sync server is its own crate and binary, `synck-server`, licensed
+  AGPL-3.0-only (`crates/synck-server/LICENSE`). Everything else (engine,
+  items, protocol, client libraries and the `synck` CLI) stays Apache-2.0.
+  Contributions to `crates/synck-server` are under AGPL-3.0-only, with no
+  contributor licence agreement.
+- `synck serve` is gone from the `synck` CLI; it became `synck-server`, with
+  the same arguments: `synck-server init`, `synck-server token
+  add|list|revoke` and `synck-server STATE --listen ADDRESS REPOSITORY...`.
+  Protocol, wire formats, storage and refusals are unchanged by the move.
+- The repository history was rewritten so that no Apache-2.0 commit carries
+  the server code: it first appears in this release, under AGPL-3.0-only.
+  Every commit hash changed and the tags `v0.3.0`, `v0.4.0` and `v0.5.0` were
+  moved to the rewritten commits, which hold no server; re-clone, or fetch
+  with `--force` and reset, rather than merge the old history. The GitHub
+  releases of 0.3.0, 0.4.0 and 0.5.0 are withdrawn because their executables
+  included the server under Apache-2.0; their tags remain.
+
+### CLI
+
+- `synck checkout URL [DIR] --include PATH --author NAME` writes the working
+  files of a served repository, or only the paths given, without its history,
+  over protocol 3. `status`, `diff`, `pull` (three-way text merge, `~theirs`
+  copies, `CONFLICT` for a move or delete against an edit), `pull --add`,
+  `resolve`, `restore`, `versions` and `history` work; `commit` sends one
+  proposal at once and is refused with `CONFLICT` when the server has a newer
+  version of an item it changes. History commands refuse and point to
+  `synck clone`. An interrupted pull or commit is finished by the next
+  command under the same operation.
+- When what the token may read changes, a server checkout's `pull` reads its
+  paths again: items no longer served leave, newly readable ones are written,
+  and a changed file that is no longer served stays as a local addition.
+- `synck ls [-l]`, `stat`, `cat`, `tree` and `find --name` read a served
+  repository's current tree without a clone:
+  `https://HOST/v2/repositories/REPO_ID/PATH`, token in `SYNCK_TOKEN`.
+  `cat FOLDER/ITEM_ID` renders a record from its own history.
+- `synck edit PATH --old TEXT --new TEXT [--all]` replaces exact text in one
+  atomic step in any working tree.
+- Repository URLs may carry a base path before `/v2/repositories/REPO_ID`.
+- A portable name over 255 bytes keeps its extension: the stem is truncated
+  instead, so a long accented filename no longer loses its `.pdf`.
 
 ### Sync server
 
-- The sync server is its own crate and binary, `synck-server`, licensed
-  AGPL-3.0-only (`crates/synck-server/LICENSE`); everything else stays
-  Apache-2.0. `synck serve` is gone from the `synck` CLI: run
-  `synck-server init`, `synck-server token add|list|revoke` and
-  `synck-server STATE --listen ADDRESS REPOSITORY...` with the same arguments.
-  Protocol, wire formats, storage and refusals are unchanged.
+- `synck-server` answers the state reads (`POST /state`, `/items/histories`,
+  `/commits`) in protocols 2 and 3, and `POST /paths` and `/children` in
+  protocol 3, in the protocol the request negotiates. It keeps its state map
+  in the repository's local database.
 - `synck_local::server` and `synck_local::portable::ServedRepository` moved to
   `synck_server`. `synck-local` makes public what a server builds on:
   `synck_local::server_support`, `synck_local::agent_locks` and the repository
   helpers in `synck_local::portable`.
 - The deploy files moved to `crates/synck-server/deploy/`; the systemd unit runs
   `synck-server`. Releases add a Linux `synck-server` executable and archive.
+
+### Sync protocol 3
+
+- A client names its newest protocol in the `synck-protocol` header; without
+  it a request is protocol 2, which is unchanged.
+- `StateRequest` takes roots (0 to 512) and reports departures from them;
+  `ItemCommit` names the committer; `POST /paths` and `POST /children` read the
+  current tree by path.
+- A state page carries the server's view of what the credential may read. When
+  access under the roots changed since the request's view, the read is refused
+  with `STATE_RESET` (409, code 14). The wire vectors' invalid refusal code is
+  now 15.
+- Consumers that decode `ItemHistoriesPage` from a protocol 2 server must now
+  decode `Protocol2<ItemHistoriesPage>`.
+
+### Formats
+
+- CHAT gains `AGENT` chats (people and one AI, the required `assistant_id`,
+  the principal key of the identity the AI acts as), chat settings
+  (`approval_mode`, `provider`, `model`, `reasoning_effort`, `skills`,
+  `access`), AI turn details in a message's revision, and the
+  `CHAT::TOOL_CALL` subitem. A FOLDER may hold `access`. Additive to CHAT
+  family version 1; no core, schema or vector change.
+- The portable name rule keeps a final extension of 1 to 16 ASCII letters or
+  digits when truncating; the names vectors state it.
+- Local database schema 18 (`repository.local.sqlite3`): state map tables for
+  serving and server checkout tables. Working trees at schema 14 to 17 migrate
+  on open; older binaries refuse schema 18.
+
+### Libraries
+
+- `synck_local::merge` holds pull's merge rules (three-way text merge,
+  `~theirs` naming, leftover-marker check) without touching a repository;
+  `synck_local::document_text` exposes the Office and PDF text extraction.
+- `synck_local::remote_read` reads a served repository over protocol 3.
+- The SQLite adapter gains `item_histories_page` and `commit_log_page`.
+- `synck-vcs` no longer depends on ring or, outside tests, tokio: name tags use
+  `hmac` and object salts `getrandom`, byte-identical to before. It builds for
+  `wasm32-unknown-unknown` with `getrandom/wasm_js` and `uuid/js` enabled.
 
 ## 0.5.0
 

@@ -201,7 +201,7 @@ services and the user interface belong to the application that embeds it.
 
 ## Status and compatibility
 
-Synck 0.5.0 uses repository format 8; 0.2.0 to 0.4.0 use format 7. Before 1.0,
+Synck 0.5.0 and 0.6.0 use repository format 8; 0.2.0 to 0.4.0 use format 7. Before 1.0,
 each release reads only its own format and refuses other formats without
 modifying them.
 There are no compatibility readers or automatic migrations. The Rust API can

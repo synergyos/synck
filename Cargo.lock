@@ -1856,7 +1856,7 @@ checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
 
 [[package]]
 name = "synck-convert"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hex",
  "rusqlite",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "synck-file-folder"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hex",
  "serde",
@@ -1884,7 +1884,7 @@ dependencies = [
 
 [[package]]
 name = "synck-fuzz"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "serde_json",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "synck-items"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "cfb",
@@ -1916,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "synck-local"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1954,7 +1954,7 @@ dependencies = [
 
 [[package]]
 name = "synck-server"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "synck-sync"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "hex",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "synck-vcs"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2021,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "synck-vcs-sqlite"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "chrono",
