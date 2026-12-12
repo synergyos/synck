@@ -25,11 +25,6 @@ allow = [
     "Zlib",
 ]
 
-# The sync server is AGPL-3.0-only; no other crate may use that license.
-exceptions = [
-    { crate = "synck-server", allow = ["AGPL-3.0-only"] },
-]
-
 [bans]
 multiple-versions = "warn"
 

@@ -101,26 +101,6 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 1
-      # synck-server (AGPL-3.0-only) ships for Linux only.
-      - name: Build and smoke-test the server
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          cargo +1.91.1 build --locked --release --target "$BUILD_TARGET" -p synck-server --bin synck-server
-          server="$(pwd)/target/$BUILD_TARGET/release/synck-server"
-          test "$("$server" --version)" = "synck-server $BUILD_VERSION"
-          "$server" --help > /dev/null
-          "$server" init "$(mktemp -d)/state"
-          test "$(wc -c < "$server")" -lt 2147483648
-          mkdir server-dist
-          cp "$server" "server-dist/synck-server-$BUILD_TARGET"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: runner.os == 'Linux'
-        with:
-          path: server-dist/*
-          archive: false
-          if-no-files-found: error
-          retention-days: 1
 
   draft:
     needs: [metadata, build]

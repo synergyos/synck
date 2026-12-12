@@ -206,7 +206,7 @@ enum Command {
     /// costs only its working files. Commits from every working tree go into
     /// the same history; `pull` brings in the others'.
     ///
-    /// An https:// origin is a repository served by `synck-server`. The clone
+    /// An https:// origin is a repository on a sync server. The clone
     /// keeps its own verified copy of that history, sends each commit at once
     /// and holds it while the server cannot be reached; `push` sends held
     /// commits. It needs `--author`. To resume an interrupted server clone,

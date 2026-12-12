@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate and assemble manual Synck CLI and server releases."""
+"""Validate and assemble manual Synck CLI releases."""
 
 import argparse
 import hashlib
@@ -23,13 +23,6 @@ TARGETS = (
     "x86_64-apple-darwin",
     "x86_64-pc-windows-msvc",
 )
-# synck-server (AGPL-3.0-only) ships for Linux only. Its binary links the
-# Apache-2.0 crates, so it carries both licenses and the notice.
-SERVER_TARGETS = ("x86_64-unknown-linux-gnu",)
-PACKAGE_FILES = {
-    "synck": ("LICENSE-APACHE", "NOTICE"),
-    "synck-server": ("LICENSE-AGPL", "LICENSE-APACHE", "NOTICE"),
-}
 
 
 def command(*args):
@@ -171,9 +164,9 @@ def validate_tag(tag):
     write_release_output(tag, commit, version)
 
 
-def executable_name(version, target, program="synck"):
+def executable_name(version, target):
     suffix = ".exe" if target.endswith("windows-msvc") else ""
-    return f"{program}-{version}-{target}{suffix}"
+    return f"synck-{version}-{target}{suffix}"
 
 
 def check_asset(path):
@@ -184,20 +177,18 @@ def check_asset(path):
         raise ValueError(f"Release asset must be nonempty and under 2 GiB: {path}")
 
 
-def package(directory, output, version, target, program="synck"):
-    if program == "synck-server" and target not in SERVER_TARGETS:
-        raise ValueError(f"synck-server is not released for {target}")
-    binary = f"{program}.exe" if target.endswith("windows-msvc") else program
-    names = (binary, *PACKAGE_FILES[program])
+def package(directory, output, version, target):
+    binary = "synck.exe" if target.endswith("windows-msvc") else "synck"
+    names = (binary, "LICENSE-APACHE", "NOTICE")
     if {path.name for path in directory.iterdir()} != set(names):
-        raise ValueError("Package input must contain only the executable, licenses and notice")
+        raise ValueError("Package input must contain only the CLI, license and notice")
     for name in names:
         check_asset(directory / name)
     output.mkdir(parents=True, exist_ok=True)
-    executable = output / executable_name(version, target, program)
+    executable = output / executable_name(version, target)
     if executable.exists() or executable.is_symlink():
         raise FileExistsError(executable)
-    archive = output / f"{program}-{version}-{target}.zip"
+    archive = output / f"synck-{version}-{target}.zip"
     with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as bundle:
         for name in names:
             info = zipfile.ZipInfo(name)
@@ -218,8 +209,6 @@ def package(directory, output, version, target, program="synck"):
 def checksums(directory, version):
     names = [f"synck-{version}-{target}.zip" for target in TARGETS]
     names.extend(executable_name(version, target) for target in TARGETS)
-    names.extend(f"synck-server-{version}-{target}.zip" for target in SERVER_TARGETS)
-    names.extend(executable_name(version, target, "synck-server") for target in SERVER_TARGETS)
     write_checksums(directory, names)
 
 
@@ -244,12 +233,8 @@ def assemble_build(directory, output, version):
         f"synck-{target}{'.exe' if target.endswith('windows-msvc') else ''}":
         executable_name(version, target) for target in TARGETS
     }
-    inputs.update({
-        f"synck-server-{target}": executable_name(version, target, "synck-server")
-        for target in SERVER_TARGETS
-    })
     if {path.name for path in directory.iterdir()} != set(inputs):
-        raise ValueError("Build must contain exactly the expected executables")
+        raise ValueError("Build must contain exactly the four expected executables")
     for name in inputs:
         check_asset(directory / name)
     output.mkdir()
@@ -259,8 +244,6 @@ def assemble_build(directory, output, version):
     metadata = ("install.sh", "install.ps1", "LICENSE-APACHE", "NOTICE")
     for name in metadata:
         shutil.copyfile(root / name, output / name)
-    shutil.copyfile(root / "crates/synck-server/LICENSE", output / "LICENSE-AGPL")
-    metadata = (*metadata, "LICENSE-AGPL")
     write_checksums(output, [*inputs.values(), *metadata])
 
 
@@ -276,7 +259,6 @@ def main():
     bundle.add_argument("output", type=Path)
     bundle.add_argument("version")
     bundle.add_argument("target", choices=TARGETS)
-    bundle.add_argument("--program", choices=tuple(PACKAGE_FILES), default="synck")
     checksum = commands.add_parser("checksums")
     checksum.add_argument("directory", type=Path)
     checksum.add_argument("version")
@@ -293,7 +275,7 @@ def main():
     elif args.command == "validate-build":
         validate_build(args.tag)
     elif args.command == "package":
-        package(args.directory, args.output, args.version, args.target, args.program)
+        package(args.directory, args.output, args.version, args.target)
     elif args.command == "checksums":
         checksums(args.directory, args.version)
     elif args.command == "notes":

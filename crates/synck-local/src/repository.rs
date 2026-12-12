@@ -119,7 +119,7 @@ const LOCAL_SCHEMA_15_TO_16: &str = "
 ";
 
 /// Version 17 adds the state a sync server reads its state feed from
-/// (`synck-server`, `state_read.rs`). It starts empty and is built from history.
+/// (SynckHub Core's `state_read.rs`). It starts empty and is built from history.
 const LOCAL_SCHEMA_16_TO_17: &str = "
     CREATE TABLE local_state_position (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),

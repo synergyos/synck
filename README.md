@@ -79,20 +79,13 @@ private text and metadata include a random salt. `synck fsck`
 ### Working from several places
 
 `synck clone` gives each person or agent its own working tree. On one machine a
-clone reads its repository in place. Across machines, `synck-server`, a
-separate binary, shares repositories over HTTPS, much like a self-hosted Git
-server, with a token per device or agent:
-
-```console
-$ synck-server init ~/synck-state
-$ synck-server token add ~/synck-state --name laptop --access write --repository ~/Documents/personal
-$ synck-server ~/synck-state --listen 127.0.0.1:8740 ~/Documents/personal
-```
-
+clone reads its repository in place. Across machines, a server speaking the
+[sync protocol](docs/spec/protocol.md) shares repositories over HTTPS, much like
+a self-hosted Git server. [SynckHub Community](https://github.com/synergyos/synckhub-core) is one you can run
+yourself (AGPL-3.0, a separate project), with a token per device or agent.
 On another machine, `SYNCK_TOKEN=… synck clone https://sync.example.com/v2/repositories/REPO_ID notes --author Alex`
 makes a clone that commits, pulls and pushes through the server and keeps
-working offline. Caddy in front provides TLS ([`deploy/Caddyfile`](crates/synck-server/deploy/Caddyfile));
-see [the sync server](docs/sync-server.md).
+working offline.
 
 `synck checkout URL` is the exception to the promise, by request: it writes the
 working files of a served repository, or only the paths given with
@@ -243,8 +236,6 @@ Please report security vulnerabilities privately, as described in
 
 ## License
 
-Synck is licensed under the [Apache License 2.0](LICENSE-APACHE), except
-[`crates/synck-server`](crates/synck-server), which is
-[AGPL-3.0-only](crates/synck-server/LICENSE). Copyright and third-party attribution are recorded in [NOTICE](NOTICE). Dependencies keep
+Synck is licensed under the [Apache License 2.0](LICENSE-APACHE). Copyright and third-party attribution are recorded in [NOTICE](NOTICE). Dependencies keep
 their own licenses. Synck is created and maintained by
 [Jaime Rivas](AUTHORS).

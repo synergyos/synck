@@ -30,10 +30,9 @@ language-neutral vectors are the authoritative persisted-format contract.
 Typed readers cover FILE/FOLDER, CHAT and EMAIL; unsupported families remain
 structurally verifiable. The [central synchronization protocol](spec/protocol.md)
 and `synck-sync` library define shared requests, receipts and verified history
-paging. `synck-server` (AGPL-3.0-only) is a [reference server](sync-server.md) for it, and
-`synck clone https://…` makes working trees that pull and push over it.
+paging. [SynckHub Community](https://github.com/synergyos/synckhub-core) (AGPL-3.0, a separate project) is a server
+for it, and `synck clone https://…` makes working trees that pull and push
+over it.
 
-- [The sync server](sync-server.md): `synck-server`, its tokens, state root and
-  routes.
 - [Portable repositories](portable-repository.md): verified copies, thin-history
   verification, editable/sparse checkouts and source-retirement activation.

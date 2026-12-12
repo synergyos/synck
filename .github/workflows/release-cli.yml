@@ -110,27 +110,10 @@ jobs:
           mkdir unsigned
           cp "$binary" "unsigned/$RELEASE_BINARY"
           cp source/LICENSE-APACHE source/NOTICE unsigned/
-      # synck-server (AGPL-3.0-only) ships for Linux only, unsigned like the Linux CLI.
-      - name: Build and smoke-test the server
+      - name: Package Linux CLI
         if: runner.os == 'Linux'
         run: |
-          set -euo pipefail
-          cargo +1.91.1 build --locked --release --manifest-path source/Cargo.toml \
-            --target-dir target --target "$RELEASE_TARGET" -p synck-server --bin synck-server
-          server="$(pwd)/target/$RELEASE_TARGET/release/synck-server"
-          test "$("$server" --version)" = "synck-server $RELEASE_VERSION"
-          "$server" --help > /dev/null
-          "$server" init "$(mktemp -d)/state"
-          mkdir unsigned-server
-          cp "$server" unsigned-server/synck-server
-          cp source/crates/synck-server/LICENSE unsigned-server/LICENSE-AGPL
-          cp source/LICENSE-APACHE source/NOTICE unsigned-server/
-      - name: Package Linux CLI and server
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
           "$RELEASE_PYTHON" scripts/cli_release.py package unsigned release "$RELEASE_VERSION" "$RELEASE_TARGET"
-          "$RELEASE_PYTHON" scripts/cli_release.py package unsigned-server release "$RELEASE_VERSION" "$RELEASE_TARGET" --program synck-server
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os != 'Linux'
         with:

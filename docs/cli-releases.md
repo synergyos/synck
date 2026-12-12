@@ -29,10 +29,6 @@ release stays a draft.
 ## Platform artifacts
 
 Each ZIP contains `synck` (`synck.exe` on Windows), `LICENSE-APACHE`, and `NOTICE`.
-The Linux build also packages `synck-server`, AGPL-3.0-only, unsigned like the
-Linux CLI: `synck-server-<version>-x86_64-unknown-linux-gnu.zip` holds
-`synck-server`, `LICENSE-AGPL`, `LICENSE-APACHE` and `NOTICE`, beside the raw
-`synck-server-<version>-x86_64-unknown-linux-gnu` executable.
 
 | Target | Build host | Distribution |
 | --- | --- | --- |

@@ -103,4 +103,3 @@ submit the contribution under the project's Apache-2.0 license. No separate CLA
 is requested by this contribution policy. Identify any copied or generated
 material and preserve its required attribution and license notices.
 
-Contributions to `crates/synck-server` are under AGPL-3.0-only, with no contributor licence agreement.

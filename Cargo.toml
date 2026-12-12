@@ -4,7 +4,6 @@ members = [
   "crates/synck-vcs-sqlite",
   "crates/synck-file-folder",
   "crates/synck-local",
-  "crates/synck-server",
   "crates/synck-items",
   "crates/synck-sync",
   "crates/synck-fuzz",

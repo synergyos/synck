@@ -64,7 +64,7 @@ pub use chunk_store::StorageMode;
 
 /// What a sync server needs beyond the repository API: the repository lock,
 /// the local database, object capture and storage, and the write path's
-/// checks. `synck-server` is built on it, and any other server may be.
+/// checks. SynckHub Core is built on it, and any other server may be.
 pub mod server_support {
     pub use crate::chunk_store::{ChunkReader, ChunkStore, OBJECT_STORE_FILE};
     pub use crate::commands::is_conflict;
