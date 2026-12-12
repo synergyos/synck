@@ -30,26 +30,41 @@ The typed reader supports FILE/FOLDER, CHAT and EMAIL. FILE exports return exact
 original application bytes. Historical reads use a
 published boundary; refs and item histories retain their separate sequences.
 
-## Complete copies
+## Copies
 
 ```sh
-synck archive ./archive
-synck repository import ./archive ./my-copy
+synck repository import ./my-repository ./my-copy
 synck repository checkout ./my-copy --author "Alex"
 ```
 
-Archive/import verifies the source, obtains a consistent SQLite backup and
-transfers all historically referenced metadata/content. Missing payloads
-prevent claiming a complete archive. Copies preserve
-repository ID, history generation, commit/event/checkpoint identities and exact
-object frames. Cache databases and working files are not copied. Destination
-publication uses a private staging directory and refuses to overwrite an
-existing destination. Interrupted work does not publish a partial archive.
+`repository import SOURCE DESTINATION` copies a repository on this machine, or
+one a [sync server](https://github.com/synergyos/synckhub/blob/dev/docs/community-server.md)
+serves, into a new directory as a follower. `synck archive DESTINATION` is the
+same copy of the current repository. Every copy takes the same path: the
+source's published history is read as protocol 2 pages, each page is verified,
+each commit is replayed, and every object it names is copied as stored and
+checked against its ID. The copy keeps the source's history exactly: its
+repository ID, generation, positions, acceptance times, checkpoints and
+envelopes, so its head checkpoint is the source's. Working files and cache
+databases are not copied. `repository verify` runs before the copy is
+published from a private staging directory; an existing destination is never
+overwritten. After an interruption, run the same command again to resume.
 
-WHOLE_FILE stores one object per file; CHUNKED stores deduplicated chunks
-in SQLite. `archive --storage-mode WHOLE_FILE|CHUNKED` can convert the physical
-representation without changing any object ID. Never copy a live SQLite main
-file without its WAL snapshot; the CLI uses SQLite backup.
+`--only` takes part of the repository:
+
+- `--only history` copies history and its metadata objects without file
+  content. The copy opens and lists its history; `repository verify` names the
+  content it lacks.
+- `--only objects` copies into an existing copy of the same repository (same
+  ID and generation) the content its history names and it lacks, each object
+  verified and stored on its own. A later run copies only what is still
+  missing. History and objects may come from different sources.
+
+Without `--only` the copy is complete: a source that lacks an object history
+names fails the copy. WHOLE_FILE stores one object per file; CHUNKED stores
+deduplicated chunks in SQLite. `--storage-mode WHOLE_FILE|CHUNKED` picks the
+copy's layout without changing any object ID; by default it is the source's,
+or WHOLE_FILE from a sync server.
 
 ### Copies from a sync server
 
@@ -58,20 +73,13 @@ SYNCK_TOKEN=... synck repository import https://sync.example/v2/repositories/019
 synck repository verify ./copy
 ```
 
-`repository import` also takes a [sync server](https://github.com/synergyos/synckhub/blob/dev/docs/community-server.md) repository URL,
-with a read token in `SYNCK_TOKEN`, and makes the same follower copy over
-protocol 2. The copy keeps the server's history exactly as published: its
-generation, positions, acceptance times, checkpoints and envelopes, so its head
-checkpoint is the server's. It verifies every history page and replays every
-commit, downloads every object history names and runs `repository verify` before
-it publishes the directory. After an interruption, run the same import again to
-resume the private copy. Verified pages of an unfinished commit stay on disk
-until that commit can install atomically. An encrypted repository is copied the
-same way: names are tags, metadata and content stay ciphertext, and frames
-verify without a key. Keys are the product profile's and are never copied, so
-this CLI can verify the copy and list its history but not read its content. A
-server that cannot serve an object history names fails the copy. Federation
-domain cursors, which protocol 2 does not carry, are not copied.
+A sync server's repository URL needs a read token in `SYNCK_TOKEN`. Verified
+pages of an unfinished commit stay on disk until that commit can install
+atomically. An encrypted repository is copied the same way: names are tags,
+metadata and content stay ciphertext, and frames verify without a key. Keys are
+the product profile's and are never copied, so this CLI can verify the copy and
+list its history but not read its content. Federation domain cursors, which
+protocol 2 does not carry, are not copied.
 
 ## Checkout and authority
 

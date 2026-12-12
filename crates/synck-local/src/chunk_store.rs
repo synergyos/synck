@@ -858,32 +858,6 @@ impl ChunkStore {
         })
     }
 
-    // The destination repository verifier checks the payloads before publication.
-    // This additional check enforces the archive-only physical closure rules.
-    pub(crate) fn verify_archive_closure(&self) -> Result<()> {
-        let connection = self.open_readonly()?;
-        let incomplete: i64 =
-            connection.query_row("SELECT count(*) FROM blobs WHERE complete = 0", [], |row| {
-                row.get(0)
-            })?;
-        let orphan_chunks: i64 = connection.query_row(
-            "SELECT count(*) FROM chunks
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM blob_chunks WHERE chunk_digest = chunks.digest
-             ) AND NOT EXISTS (
-                 SELECT 1 FROM chunk_bases WHERE base_digest = chunks.digest
-             )",
-            [],
-            |row| row.get(0),
-        )?;
-        if incomplete != 0 || orphan_chunks != 0 {
-            return Err(LocalError::Integrity(
-                "archive object database contains incomplete blobs or orphan chunks".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
     pub(crate) fn gc(&self, reachable: &BTreeSet<String>) -> Result<(u64, u64)> {
         let inventory = self.inventory()?;
         let mut removed_objects = 0_u64;
@@ -945,44 +919,6 @@ impl ChunkStore {
     #[cfg(test)]
     pub(crate) fn durability_barrier_count(&self) -> usize {
         DURABILITY_BARRIERS.with(std::cell::Cell::get)
-    }
-
-    pub(crate) fn backup_to(&self, destination: &Path) -> Result<()> {
-        let source = self.open_readonly()?;
-        let open_destination = resolved_open_path(destination)?;
-        let mut destination_connection = open_connection(
-            open_destination,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        let backup = rusqlite::backup::Backup::new(&source, &mut destination_connection)?;
-        // The caller holds the repository lock and the destination is private.
-        // Do not throttle every 512 KiB as if this were an online service backup.
-        backup.run_to_completion(i32::MAX, Duration::from_millis(10), None)?;
-        drop(backup);
-        drop(destination_connection);
-        drop(source);
-        sync_file(destination)
-    }
-
-    pub(crate) fn prune_to(&self, keep: &BTreeSet<String>) -> Result<()> {
-        let inventory = self.inventory()?;
-        let remove = inventory
-            .keys()
-            .filter(|digest| !keep.contains(*digest))
-            .cloned()
-            .collect::<Vec<_>>();
-        let connection = self.open_writable()?;
-        delete_blob_batches(&connection, &remove)?;
-        delete_orphan_chunks(&connection)?;
-        connection.execute_batch(
-            "PRAGMA incremental_vacuum;
-             PRAGMA wal_checkpoint(TRUNCATE);",
-        )?;
-        drop(connection);
-        sync_file(&self.path)
     }
 }
 
@@ -1658,7 +1594,6 @@ mod tests {
                 connection.execute("DELETE FROM blobs", []).unwrap();
             }
             assert!(store.verify_all().is_ok());
-            assert!(store.verify_archive_closure().is_err());
             connection
                 .execute(
                     "UPDATE chunks SET payload = zeroblob(raw_size), codec = 'RAW'",
@@ -1673,42 +1608,6 @@ mod tests {
                     .contains("chunk digest mismatch")
             );
         }
-    }
-
-    #[test]
-    fn backup_includes_committed_wal_pages() {
-        let temporary = tempfile::tempdir().unwrap();
-        let source = temporary.path().join("source.sqlite3");
-        let destination = temporary.path().join("copy.sqlite3");
-        let repo_id = RepoId::new();
-        ChunkStore::create(&source, &repo_id).unwrap();
-        let store = ChunkStore::new(source, &repo_id);
-        let connection = store.open_writable().unwrap();
-        connection
-            .execute_batch("PRAGMA wal_autocheckpoint = 0")
-            .unwrap();
-        let bytes = b"committed only in WAL";
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
-        connection
-            .execute(
-                "INSERT INTO chunks(digest,raw_size,codec,payload) VALUES(?1,?2,'RAW',?3)",
-                params![digest.as_slice(), bytes.len() as i64, bytes.as_slice()],
-            )
-            .unwrap();
-        // Keep the writer open so closing the last connection cannot checkpoint.
-        store.backup_to(&destination).unwrap();
-        let copy = ChunkStore::new(destination, &repo_id);
-        let actual: Vec<u8> = copy
-            .open_readonly()
-            .unwrap()
-            .query_row(
-                "SELECT payload FROM chunks WHERE digest=?1",
-                [digest.as_slice()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(actual, bytes);
-        copy.verify_all().unwrap();
     }
 
     struct ShortReader<'a> {
@@ -2153,7 +2052,6 @@ mod tests {
             .copy_blob(&second_id, second.len() as u64, &mut read)
             .unwrap();
         assert_eq!(read, second);
-        store.verify_archive_closure().unwrap();
 
         store.gc(&BTreeSet::new()).unwrap();
         assert_eq!(count(&store, "chunks"), 0);

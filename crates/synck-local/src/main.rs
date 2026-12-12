@@ -541,17 +541,23 @@ enum PortableCommand {
     ///
     /// The source may be a sync server's repository URL, with a read token in
     /// SYNCK_TOKEN; an encrypted repository is copied as stored, without keys.
+    /// An interrupted copy resumes when run again.
     Import {
         /// Repository directory to copy, or a sync server's
         /// https://HOST/v2/repositories/REPO_ID (http:// only to this
         /// machine); it is never changed.
         source: PathBuf,
-        /// New directory to write; it must not exist.
+        /// New directory to write; it must not exist, except with
+        /// `--only objects`.
         destination: PathBuf,
         /// Storage layout of the copy; the source's own by default, or
         /// WHOLE_FILE from a sync server.
         #[arg(long, value_parser = parse_storage_mode)]
         storage_mode: Option<synck_local::StorageMode>,
+        /// `history`: history and metadata without file content.
+        /// `objects`: the content an existing copy lacks, into it.
+        #[arg(long, value_parser = parse_copy_part)]
+        only: Option<synck_local::portable::CopyPart>,
     },
     /// Verify history, current state and every stored byte.
     Verify {
@@ -2477,6 +2483,14 @@ async fn run_checkout(
     }
 }
 
+fn parse_copy_part(value: &str) -> Result<synck_local::portable::CopyPart, String> {
+    match value {
+        "history" => Ok(synck_local::portable::CopyPart::History),
+        "objects" => Ok(synck_local::portable::CopyPart::Objects),
+        _ => Err("expected history or objects".into()),
+    }
+}
+
 fn parse_storage_mode(value: &str) -> Result<synck_local::StorageMode, String> {
     match value {
         "WHOLE_FILE" => Ok(synck_local::StorageMode::WholeFile),
@@ -2745,7 +2759,7 @@ fn portable_item(
 }
 
 async fn run_portable(command: &PortableCommand, tokens: &[String]) -> synck_local::Result<()> {
-    use synck_local::portable::{PortableRepository, import_repository};
+    use synck_local::portable::PortableRepository;
     let open = |path: &Path| -> synck_local::Result<PortableRepository> {
         let mut repository = open_waiting(|| PortableRepository::open(path))?;
         repository.set_agent_lock_tokens(tokens)?;
@@ -2804,7 +2818,9 @@ async fn run_portable(command: &PortableCommand, tokens: &[String]) -> synck_loc
             source,
             destination,
             storage_mode,
+            only,
         } => async {
+            let part = only.unwrap_or_default();
             let url = source
                 .to_str()
                 .filter(|text| text.starts_with("https://") || text.starts_with("http://"));
@@ -2812,18 +2828,23 @@ async fn run_portable(command: &PortableCommand, tokens: &[String]) -> synck_loc
                 let token = std::env::var("SYNCK_TOKEN").map_err(|_| {
                     LocalError::Invalid("give the server token in SYNCK_TOKEN".into())
                 })?;
-                synck_local::portable::import_remote_repository(
+                synck_local::portable::copy_remote_repository(
                     url,
                     &token,
                     destination,
                     storage_mode.unwrap_or_default(),
+                    part,
                 )
                 .await?;
-            } else if let Some(mode) = storage_mode {
-                synck_local::portable::import_repository_with_mode(source, destination, *mode)
-                    .await?;
             } else {
-                import_repository(source, destination).await?;
+                let repository = open_waiting(|| PortableRepository::open_for_read(source))?;
+                repository
+                    .copy_to(
+                        destination,
+                        storage_mode.unwrap_or(repository.storage_mode()),
+                        part,
+                    )
+                    .await?;
             }
             println!("{}", json!({"schema_version":1,"imported":destination}));
             Ok(())

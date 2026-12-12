@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use synck_local::portable::{Authority, PortableRepository, WriteOptions, import_repository};
+use synck_local::portable::{
+    Authority, CopyPart, PortableRepository, WriteOptions, import_repository,
+};
 use synck_vcs::config::CoreConfig;
 use synck_vcs::object::{Object, plain_id};
 use synck_vcs::repo::Repo;
@@ -527,7 +529,6 @@ fn canonical_rows(root: &std::path::Path) -> Vec<Vec<String>> {
         "SELECT c.commit_id,e.item_id,e.item_seq,hex(e.payload) FROM vcs_events e JOIN vcs_commits c USING(repo_id,commit_pk) ORDER BY c.repo_seq,e.commit_event_idx",
         "SELECT c.commit_id,e.owner_item_id,e.ref_seq,hex(e.payload) FROM vcs_ref_events e JOIN vcs_commits c USING(repo_id,commit_pk) ORDER BY c.repo_seq,e.commit_event_idx",
         "SELECT item_id,head_seq,ref_head_seq FROM vcs_items ORDER BY item_id",
-        "SELECT domain_id,last_domain_seq FROM vcs_federation_domains ORDER BY domain_id",
     ].into_iter().map(|sql| {
         let mut query = db.prepare(sql).unwrap();
         let columns = query.column_count();
@@ -1859,7 +1860,56 @@ async fn history_verifies_with_absent_content_and_metadata_but_complete_export_r
             .await
             .unwrap_err()
             .to_string()
-            .contains("complete export requires")
+            .contains("does not hold object")
+    );
+}
+
+#[tokio::test]
+async fn history_copy_then_objects_completes_and_reruns_copy_nothing() {
+    let fixture = fixture().await;
+    let source = PortableRepository::open(&fixture.source).unwrap();
+    let copy = fixture.root.join("history-copy");
+    source
+        .copy_to(&copy, synck_local::StorageMode::Chunked, CopyPart::History)
+        .await
+        .unwrap();
+    let report = PortableRepository::open(&copy)
+        .unwrap()
+        .verify()
+        .await
+        .unwrap();
+    assert!(
+        report
+            .missing_objects
+            .iter()
+            .any(|id| id.as_str() == fixture.primary_blob)
+    );
+    assert!(report.missing_metadata.is_empty());
+    for _ in 0..2 {
+        source
+            .copy_to(&copy, synck_local::StorageMode::Chunked, CopyPart::Objects)
+            .await
+            .unwrap();
+        let report = PortableRepository::open(&copy)
+            .unwrap()
+            .verify()
+            .await
+            .unwrap();
+        assert!(report.missing_objects.is_empty());
+        assert_eq!(
+            report.state_digest,
+            source.verify().await.unwrap().state_digest
+        );
+    }
+    let other = fixture.root.join("other");
+    synck_local::portable::init_repository(&other, "other")
+        .await
+        .unwrap();
+    assert!(
+        source
+            .copy_to(&other, synck_local::StorageMode::Chunked, CopyPart::Objects)
+            .await
+            .is_err()
     );
 }
 

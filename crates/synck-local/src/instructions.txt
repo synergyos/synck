@@ -143,7 +143,7 @@ VERIFY, STORE AND COPY
     synck storage optimize
     synck gc
     synck archive <new-directory> [--storage-mode WHOLE_FILE|CHUNKED]
-    synck repository import <source-directory> <new-directory> [--storage-mode WHOLE_FILE|CHUNKED]
+    synck repository import <source-directory-or-url> <new-directory> [--storage-mode WHOLE_FILE|CHUNKED] [--only history|objects]
 
 Copies retain complete history, exact content and IDs. They preserve storage mode
 unless conversion is requested. Optimize changes whole-file storage to chunks;

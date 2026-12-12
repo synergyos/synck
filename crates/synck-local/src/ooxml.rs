@@ -89,6 +89,14 @@ pub(crate) fn chunk_region_lengths(
     chunk_region_lengths_at(file, source_size, kind, 0)
 }
 
+/// The regions of an Office document known only by its bytes, as a copy
+/// receives it. Each kind accepts only a file with its own core member.
+pub(crate) fn detected_region_lengths(file: &File, source_size: u64) -> Option<Vec<u64>> {
+    [OoxmlKind::Docx, OoxmlKind::Xlsx, OoxmlKind::Pptx]
+        .into_iter()
+        .find_map(|kind| chunk_region_lengths(file.try_clone().ok()?, source_size, kind))
+}
+
 pub(crate) fn chunk_region_lengths_at(
     file: File,
     source_size: u64,

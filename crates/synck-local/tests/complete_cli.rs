@@ -71,7 +71,7 @@ fn init_history_maintenance_and_copy_work_in_both_modes() {
         run(&root, &["restore-tree"]);
         assert_eq!(fs::read(root.join("existing.txt")).unwrap(), b"existing");
         let report = json(&root, &["repository", "verify"]);
-        assert_eq!(json(&root, &["fsck"]), report);
+        assert_eq!(json(&root, &["fsck", "--json"]), report);
         run(&root, &["storage"]);
         run(&root, &["gc"]);
         run(&root, &["storage", "optimize"]);
@@ -289,7 +289,7 @@ async fn garbage_collection_preserves_history_and_removes_unreachable_storage() 
         drop(repo);
         run(&root, &["storage", "optimize"]);
         run(&root, &["gc"]);
-        assert_eq!(json(&root, &["fsck"])["commits"], 1);
+        assert_eq!(json(&root, &["fsck", "--json"])["commits"], 1);
         run(&root, &["monitor", "stop"]);
     }
 }

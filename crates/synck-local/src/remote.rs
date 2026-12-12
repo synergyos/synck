@@ -8,7 +8,7 @@
 //! retry after a lost receipt finds the accepted commit. The token lives in
 //! `.synck/remote-token`; it never appears in a URL.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -476,11 +476,41 @@ impl Remote {
 }
 
 /// An HTTPS clone's own history and content store.
+/// Where a copy reads published history and objects: a sync server, or a
+/// repository on this machine read in place.
+pub(crate) trait Source {
+    async fn history(&self, request: &HistoryRequest) -> Result<HistoryPage>;
+
+    /// Each of `ids`' exact bytes, in order, handed to `each` with its size.
+    fn get_objects(
+        &self,
+        ids: &[ObjectId],
+        each: impl FnMut(&ObjectId, u64, &mut dyn Read) -> Result<()>,
+    ) -> Result<()>;
+}
+
+impl Source for Remote {
+    async fn history(&self, request: &HistoryRequest) -> Result<HistoryPage> {
+        Remote::history(self, request)
+    }
+
+    fn get_objects(
+        &self,
+        ids: &[ObjectId],
+        each: impl FnMut(&ObjectId, u64, &mut dyn Read) -> Result<()>,
+    ) -> Result<()> {
+        Remote::get_objects(self, ids, each)
+    }
+}
+
 pub(crate) struct Store<'a> {
     root: &'a Path,
     storage: SqliteStorage,
     repo_id: &'a RepoId,
     chunks: Option<ChunkStore>,
+    /// Each item role's last object in the history read so far. A new
+    /// version is stored against its previous one, as a checkout stores it.
+    previous: std::cell::RefCell<HashMap<(ItemId, String), ObjectId>>,
 }
 
 impl<'a> Store<'a> {
@@ -496,6 +526,7 @@ impl<'a> Store<'a> {
             repo_id,
             chunks: (mode == StorageMode::Chunked)
                 .then(|| ChunkStore::new(root.join(".synck").join(OBJECT_STORE_FILE), repo_id)),
+            previous: Default::default(),
         }
     }
 
@@ -503,7 +534,7 @@ impl<'a> Store<'a> {
         self.root.join(".synck")
     }
 
-    fn stored_size(&self, id: &ObjectId) -> Result<Option<u64>> {
+    pub(crate) fn stored_size(&self, id: &ObjectId) -> Result<Option<u64>> {
         if let Some(store) = &self.chunks {
             return if store.holds_blob(id)? {
                 store.blob_size(id).map(Some)
@@ -539,12 +570,12 @@ impl<'a> Store<'a> {
     /// Verify each downloaded object's size, digest and form before caching it.
     fn download(
         &self,
-        remote: &Remote,
+        remote: &impl Source,
         ids: &[ObjectId],
-        reference: impl Fn(&ObjectId) -> (Option<u64>, Form),
+        reference: impl Fn(&ObjectId) -> (Option<u64>, Form, Option<ObjectId>),
     ) -> Result<()> {
         let store = |id: &ObjectId, expected: u64, bytes: &mut dyn Read| {
-            let (size, form) = reference(id);
+            let (size, form, base) = reference(id);
             check_content_size(id, size, expected)?;
             let (path, mut file) = self.temporary("download")?;
             let result = (|| {
@@ -568,16 +599,24 @@ impl<'a> Store<'a> {
                 let objects = metadata.join("objects");
                 if let Some(chunks) = &self.chunks {
                     drop(file);
+                    let regions = crate::ooxml::detected_region_lengths(
+                        &std::fs::File::open(&path).at("open", &path)?,
+                        size,
+                    );
+                    let base = match base {
+                        Some(base) if chunks.holds_blob(&base)? => Some(base),
+                        _ => None,
+                    };
                     let source = std::fs::File::open(&path).at("open", &path)?;
                     let captured = crate::raw_object::capture(
                         source,
                         size,
-                        None,
+                        regions,
                         &objects,
                         &metadata.join("tmp"),
                         Some(chunks),
                         false,
-                        None,
+                        base.as_ref(),
                     )?;
                     if captured.id != *id {
                         return Err(integrity(format!("object {id} arrived as {}", captured.id)));
@@ -640,7 +679,7 @@ impl<'a> Store<'a> {
         })?;
         let ids: Vec<_> = missing.keys().cloned().collect();
         let downloaded = ids.chunks(MAX_PACK_OBJECTS).try_for_each(|pack| {
-            self.download(&remote, pack, |id| (missing[id].1, form))
+            self.download(&remote, pack, |id| (missing[id].1, form, None))
                 .map_err(|error| {
                     let paths = pack.iter().map(|id| missing[id].0).collect::<BTreeSet<_>>();
                     contextual(&paths.into_iter().collect::<Vec<_>>(), error)
@@ -651,7 +690,7 @@ impl<'a> Store<'a> {
         downloaded.and(synced)
     }
 
-    fn sync_content(&self) -> Result<()> {
+    pub(crate) fn sync_content(&self) -> Result<()> {
         match &self.chunks {
             Some(chunks) => chunks.sync_wal(),
             None => crate::repository::sync_directory(&self.metadata().join("objects")),
@@ -725,32 +764,47 @@ impl<'a> Store<'a> {
     // metadata as bytes accumulate: IDs in a small history page can name a
     // much larger pack of objects. An on-demand clone checks the content it
     // holds and fetches the rest when it reads it.
-    fn take_objects(
+    /// The content `events` name, each with its declared size, the form its
+    /// roles require and the previous version it is stored against, and the
+    /// metadata objects they name.
+    #[allow(clippy::type_complexity)]
+    fn references(
         &self,
-        remote: &Remote,
         events: &[CommitEventRow],
-        on_demand: bool,
-    ) -> Result<bool> {
+    ) -> Result<(
+        BTreeMap<ObjectId, (u64, Form, Option<ObjectId>)>,
+        BTreeSet<ObjectId>,
+    )> {
         let mut metadata = BTreeSet::new();
         let mut references = BTreeMap::new();
+        let mut previous = self.previous.borrow_mut();
         for row in events {
-            let (content, meta) = match row {
+            let (item, content, meta) = match row {
                 CommitEventRow::Item(row) => {
                     let proposal = row.proposal()?;
-                    (proposal.set_content, proposal.set_metadata)
+                    (
+                        Some(&row.item_id),
+                        proposal.set_content,
+                        proposal.set_metadata,
+                    )
                 }
                 CommitEventRow::Ref(row) => {
                     let proposal = row.proposal()?;
-                    (proposal.set_content, proposal.set_metadata)
+                    (None, proposal.set_content, proposal.set_metadata)
                 }
             };
             metadata.extend(meta.map(|meta| meta.id()));
             if let Some(content) = content {
                 for (role, entry) in content.roles() {
                     let form = content_form(self.storage.encrypted(), role);
-                    let (size, required_form) = references
-                        .entry(entry.id.clone())
-                        .or_insert((entry.size, form));
+                    let base = item.and_then(|item| {
+                        previous.insert((item.clone(), role.to_string()), entry.id.clone())
+                    });
+                    let (size, required_form, _) = references.entry(entry.id.clone()).or_insert((
+                        entry.size,
+                        form,
+                        base.filter(|base| *base != entry.id),
+                    ));
                     check_content_size(&entry.id, Some(*size), entry.size)?;
                     // Within one repository only one framed form is possible.
                     if matches!(form, Form::Salted | Form::Encrypted) {
@@ -759,12 +813,44 @@ impl<'a> Store<'a> {
                 }
             }
         }
+        Ok((references, metadata))
+    }
+
+    /// Download the content `events` name that is not stored yet. Stored
+    /// content was checked when it was stored. Returns how many objects came.
+    pub(crate) fn copy_missing_content(
+        &self,
+        source: &impl Source,
+        events: &[CommitEventRow],
+    ) -> Result<usize> {
+        let (references, _) = self.references(events)?;
+        let mut missing = Vec::new();
+        for (id, &(declared, ..)) in &references {
+            match self.stored_size(id)? {
+                Some(actual) => check_content_size(id, Some(declared), actual)?,
+                None => missing.push(id.clone()),
+            }
+        }
+        self.download(source, &missing, |id| {
+            let (size, form, ref base) = references[id];
+            (Some(size), form, base.clone())
+        })?;
+        Ok(missing.len())
+    }
+
+    fn take_objects(
+        &self,
+        remote: &impl Source,
+        events: &[CommitEventRow],
+        on_demand: bool,
+    ) -> Result<bool> {
+        let (references, metadata) = self.references(events)?;
         let mut downloads = Vec::new();
         if !references.is_empty() {
             let path = self.metadata();
             let metadata = cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority())
                 .at("open", &path)?;
-            for (id, &(declared, form)) in &references {
+            for (id, &(declared, form, _)) in &references {
                 if let Some(actual) = self.stored_size(id)? {
                     check_content_size(id, Some(declared), actual)?;
                     let checked = check_content_form(id, form, |writer| {
@@ -783,8 +869,8 @@ impl<'a> Store<'a> {
             }
         }
         self.download(remote, &downloads, |id| {
-            let (size, form) = references[id];
-            (Some(size), form)
+            let (size, form, ref base) = references[id];
+            (Some(size), form, base.clone())
         })?;
         let missing = self
             .storage
@@ -826,7 +912,7 @@ impl<'a> Store<'a> {
     /// include held commits and so has its own publication sequence and time.
     async fn install(
         &self,
-        remote: &Remote,
+        remote: &impl Source,
         stage: &RemoteHistory,
         commit: &CommitRow,
         editable: bool,
@@ -910,7 +996,7 @@ impl<'a> Store<'a> {
             .map(ChunkStore::open_readonly)
             .transpose()?;
         let mut history = RemoteHistory::new(self.metadata(), start)?;
-        while let Some(header) = history.next(remote)? {
+        while let Some(header) = history.next(remote).await? {
             let (local_position, existing) = match self
                 .install(remote, &history, &header.commit, true, held.on_demand)
                 .await?
@@ -944,7 +1030,7 @@ impl<'a> Store<'a> {
 
     async fn copy(
         &self,
-        remote: &Remote,
+        remote: &impl Source,
         mut history: RemoteHistory,
         through: Option<&Cursor>,
         on_demand: bool,
@@ -956,7 +1042,7 @@ impl<'a> Store<'a> {
             .map(ChunkStore::open_readonly)
             .transpose()?;
         while !through.is_some_and(|end| history.installed.repo_seq == end.repo_seq) {
-            let Some(header) = history.next(remote)? else {
+            let Some(header) = history.next(remote).await? else {
                 break;
             };
             self.install(remote, &history, &header.commit, false, on_demand)
@@ -1068,7 +1154,7 @@ impl RemoteHistory {
         Ok(())
     }
 
-    fn next(&mut self, remote: &Remote) -> Result<Option<PublishedHeader>> {
+    async fn next(&mut self, remote: &impl Source) -> Result<Option<PublishedHeader>> {
         if self.staged.is_some() {
             return Ok(self.staged.clone());
         }
@@ -1099,10 +1185,12 @@ impl RemoteHistory {
                     return Ok(Some(header));
                 }
             } else if self.more {
-                let page = remote.history(&HistoryRequest {
-                    after: self.verifier.position().clone(),
-                    limit: MAX_PAGE_RECORDS,
-                })?;
+                let page = remote
+                    .history(&HistoryRequest {
+                        after: self.verifier.position().clone(),
+                        limit: MAX_PAGE_RECORDS,
+                    })
+                    .await?;
                 self.verifier.push(&page).map_err(integrity)?;
                 self.more = page.has_more;
                 self.fragments = page.fragments.into();
@@ -1160,31 +1248,33 @@ pub(crate) fn connect(url: &str, token: &str) -> Result<(String, Remote, Capabil
     Ok((url, remote, capabilities))
 }
 
-/// Copy the server's whole published history into the staged repository at
-/// `root`, whose history already has the server's generation: every commit
-/// at its position with its acceptance time, every object it names as stored,
-/// and the item heads its replay gives. Nothing here needs a key.
+/// Copy the source's whole published history into the staged repository at
+/// `root`, whose history already has the source's generation: every commit
+/// at its position with its acceptance time, the metadata objects it names,
+/// its content unless `content` is false, and the item heads its replay
+/// gives. Nothing here needs a key.
 pub(crate) async fn copy_history(
-    remote: &Remote,
-    capabilities: &Capabilities,
+    source: &impl Source,
+    identity: &RepositoryIdentity,
     root: &Path,
     storage: SqliteStorage,
     chunks: Option<ChunkStore>,
+    content: bool,
 ) -> Result<()> {
-    let identity = &capabilities.latest.repository;
     let store = Store {
         root,
         storage: storage.clone(),
         repo_id: &identity.repo_id,
         chunks,
+        previous: Default::default(),
     };
     let start = storage.history_head(identity).map_err(integrity)?;
     let history = RemoteHistory::new(store.metadata(), start)?;
-    let head = store.copy(remote, history, None, false).await?;
+    let head = store.copy(source, history, None, !content).await?;
     // The same generation, positions, acceptance times and commits give the
-    // same chain, so the copy ends at the server's own checkpoint.
+    // same chain, so the copy ends at the source's own checkpoint.
     if storage.history_head(identity).map_err(integrity)? != head {
-        return Err(integrity("the copy's checkpoints are not the server's"));
+        return Err(integrity("the copy's checkpoints are not the source's"));
     }
     Ok(())
 }

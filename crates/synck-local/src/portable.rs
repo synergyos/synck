@@ -20,6 +20,7 @@ use synck_file_folder::{
     BlobRef, CurrentItem, Intent, IntentProposal, Location, ProfileLifecycleState,
 };
 use synck_items::reader::{ItemReader, ReadContext, ReadableItem, RefReadContext};
+use synck_sync::{HistoryPage, HistoryRequest, RepositoryIdentity};
 use synck_vcs::config::CoreConfig;
 use synck_vcs::limits::{MAX_ACTOR_ID_BYTES, MAX_MESSAGE_BYTES};
 use synck_vcs::object::{
@@ -395,37 +396,6 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = create_file(path)?;
     file.write_all(bytes).at("write portable file", path)?;
     file.sync_all().at("sync portable file", path)
-}
-
-fn copy_new(mut source: File, destination: &Path) -> Result<(String, u64)> {
-    let mut target = create_file(destination)?;
-    let mut hasher = Sha256::new();
-    let mut bytes = 0u64;
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let n = source
-            .read(&mut buffer)
-            .at("read portable copy", destination)?;
-        if n == 0 {
-            break;
-        }
-        target
-            .write_all(&buffer[..n])
-            .at("write portable copy", destination)?;
-        hasher.update(&buffer[..n]);
-        bytes = bytes
-            .checked_add(n as u64)
-            .ok_or_else(|| corrupt("object size overflow"))?;
-    }
-    target.sync_all().at("sync portable copy", destination)?;
-    Ok((hex::encode(hasher.finalize()), bytes))
-}
-
-fn copy_named(source: File, destination: &Path, name: &str) -> Result<()> {
-    if copy_new(source, destination)?.0 != name {
-        return Err(corrupt("content changed while copying verified object"));
-    }
-    Ok(())
 }
 
 fn author_valid(author: &str) -> Result<()> {
@@ -3099,28 +3069,28 @@ impl PortableRepository {
     /// Copy a complete verified repository to an absent destination. The copy
     /// starts as a follower and needs no identity until explicit activation.
     pub async fn archive(&self, destination: &Path) -> Result<()> {
-        self.archive_with_mode(destination, self.storage_mode())
+        self.copy_to(destination, self.storage_mode(), CopyPart::All)
             .await
     }
 
     pub async fn archive_with_mode(&self, destination: &Path, mode: StorageMode) -> Result<()> {
+        self.copy_to(destination, mode, CopyPart::All).await
+    }
+
+    /// Copy `part` of this repository to `destination`, read in place, the
+    /// same way a copy from a sync server is made: see [`CopyPart`]. `mode`
+    /// is the layout of a new copy.
+    pub async fn copy_to(
+        &self,
+        destination: &Path,
+        mode: StorageMode,
+        part: CopyPart,
+    ) -> Result<()> {
         if self.recovery_pending()? {
             return Err(invalid(
                 "finish checkout recovery before copying the repository",
             ));
         }
-        let report = self.verify().await?;
-        if !report.remote_backed_objects.is_empty() {
-            return Err(invalid(
-                "complete archive requires all content locally; import a complete copy from this on-demand clone's server URL",
-            ));
-        }
-        if !report.missing_objects.is_empty() || !report.missing_metadata.is_empty() {
-            return Err(invalid(
-                "complete export requires all referenced content and metadata objects",
-            ));
-        }
-        let (objects_to_copy, _) = self.references().await?;
         crate::agent_locks::guard_output(
             &self.root,
             &crate::agent_locks::Scope {
@@ -3131,111 +3101,87 @@ impl PortableRepository {
             &self.agent_lock_tokens,
             destination,
         )?;
-        let (parent, parent_path, name, staging) = staging(destination)?;
-        let result = async {
-            let metadata = staging.join(".synck");
-            private_directory(&metadata)?;
-            let objects = metadata.join("objects");
-            private_directory(&objects)?;
-            write_new(&metadata.join("lock"), &[])?;
-            let database = metadata.join("repository.sqlite3");
-            create_file(&database)?;
-            // SQLite's backup reads the complete committed snapshot, including
-            // pages still in WAL. Copying the main database file would lose them.
-            self.storage.open_readonly().map_err(corrupt)?.backup(
-                rusqlite::MAIN_DB,
-                &database,
-                None,
-            )?;
-            let storage =
-                SqliteStorage::new(database.clone()).with_encrypted(self.config.encrypted);
-            // Establish the ordinary local WAL profile on the private copy.
-            drop(storage.open_writable().map_err(corrupt)?);
-            let preserve_chunks =
-                self.storage_mode() == StorageMode::Chunked && mode == StorageMode::Chunked;
-            write_new(
-                &metadata.join("config.json"),
-                &serde_json::to_vec(&Config {
-                    format_version: FORMAT_VERSION,
-                    storage_mode: if preserve_chunks {
-                        StorageMode::Chunked
-                    } else {
-                        StorageMode::WholeFile
-                    },
-                    repo_id: self.repo_id().clone(),
-                    author: None,
-                    authority: Authority::Follower,
-                    encrypted: self.config.encrypted,
-                    remote: None,
-                    hold: false,
-                    checkout: None,
-                })?,
-            )?;
-            if preserve_chunks {
-                let target = metadata.join(OBJECT_STORE_FILE);
-                self.object_store().backup_to(&target)?;
-                let store = ChunkStore::new(target, self.repo_id());
-                store.recover_incomplete()?;
-                store.prune_to(&objects_to_copy)?;
-                store.verify_archive_closure()?;
-            } else {
-                for (folder, names) in [("objects", objects_to_copy)] {
-                    let source = self.metadata.open_dir_nofollow(folder).map_err(corrupt)?;
-                    for name in names {
-                        let destination = objects.join(&name);
-                        if !destination
-                            .try_exists()
-                            .at("inspect copied object", &destination)?
-                        {
-                            if self.storage_mode() == StorageMode::Chunked {
-                                let mut file = create_file(&destination)?;
-                                self.copy_stored_object(
-                                    &ObjectId::parse(format!("sha256:{name}")).map_err(corrupt)?,
-                                    &mut file,
-                                )?;
-                                file.sync_all().at("sync copied object", &destination)?;
-                            } else {
-                                copy_named(
-                                    regular(
-                                        &source,
-                                        &name,
-                                        &self.root.join(".synck").join(folder).join(&name),
-                                    )?,
-                                    &destination,
-                                    &name,
-                                )?;
-                            }
-                        }
-                    }
-                }
-            }
-            sync_directory(&objects)?;
-            let mut repository = PortableRepository::open(&staging)?;
-            if mode == StorageMode::Chunked && !preserve_chunks {
-                repository.optimize_storage().await?;
-            }
-            repository.verify().await?;
-            drop(repository);
-            let connection = storage.open_writable().map_err(corrupt)?;
-            connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
-            drop(connection);
-            sync_file(&database)?;
-            sync_directory(&metadata)?;
-            sync_directory(&staging)
-        }
-        .await;
-        if let Err(error) = result {
-            let _ = remove_tree_nofollow(&staging);
-            return Err(error);
-        }
-        publish(
-            &parent,
-            &parent_path,
-            &name,
-            &staging,
+        // A repository with nothing published has no generation yet.
+        let identity = match self
+            .storage
+            .history_identity(self.repo_id())
+            .map_err(corrupt)?
+        {
+            Some(identity) => identity,
+            None => RepositoryIdentity {
+                repo_id: self.repo_id().clone(),
+                generation: Uuid::now_v7(),
+            },
+        };
+        copy_into(
+            &LocalSource(self),
+            &identity,
+            self.config.encrypted,
             destination,
-            "portable repository copy",
+            mode,
+            part,
         )
+        .await
+    }
+}
+
+/// A repository on this machine as a copy's source, read in place.
+struct LocalSource<'a>(&'a PortableRepository);
+
+impl crate::remote::Source for LocalSource<'_> {
+    async fn history(&self, request: &HistoryRequest) -> Result<HistoryPage> {
+        self.0
+            .storage
+            .history_page(request)
+            .await
+            .map_err(corrupt)?
+            .ok_or_else(|| corrupt("the source's history changed during the copy"))
+    }
+
+    fn get_objects(
+        &self,
+        ids: &[ObjectId],
+        mut each: impl FnMut(&ObjectId, u64, &mut dyn Read) -> Result<()>,
+    ) -> Result<()> {
+        let repository = self.0;
+        let store = crate::remote::Store::new(
+            &repository.root,
+            repository.storage.clone(),
+            repository.repo_id(),
+            repository.storage_mode(),
+        );
+        let metadata = repository
+            .storage
+            .metadata_objects(repository.repo_id(), ids)
+            .map_err(corrupt)?;
+        for (id, bytes) in ids.iter().zip(metadata) {
+            if let Some(bytes) = bytes {
+                each(id, bytes.len() as u64, &mut bytes.as_slice())?;
+                continue;
+            }
+            let size = store.stored_size(id)?.ok_or_else(|| {
+                invalid(format!(
+                    "the source does not hold object {id}; copy its history alone, or copy from its server"
+                ))
+            })?;
+            // The stored object streams through a pipe, so no copy of it is
+            // made on the way.
+            let (mut reader, mut writer) = std::io::pipe().map_err(invalid)?;
+            std::thread::scope(|scope| {
+                let copy = scope.spawn(move || repository.copy_stored_object(id, &mut writer));
+                let read = each(id, size, &mut (&mut reader).take(size));
+                drop(reader);
+                let copied = copy
+                    .join()
+                    .map_err(|_| corrupt("an object copy panicked"))?;
+                read?;
+                if copied? != size {
+                    return Err(corrupt(format!("object {id} changed size while copied")));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -3399,23 +3345,74 @@ pub async fn import_repository_with_mode(
         .await
 }
 
+/// What a repository copy takes from its source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum CopyPart {
+    /// History and every object it names.
+    #[default]
+    All,
+    /// History and its metadata objects, without content: the copy opens,
+    /// `log` works and `verify` lists the content it lacks.
+    History,
+    /// Into an existing copy of the same repository: the content its history
+    /// names and it lacks. A later run copies only what is still missing.
+    Objects,
+}
+
 /// Verified complete copy, into an absent destination and as a follower, of
-/// the repository a sync server serves at `url`, over protocol 2. `token`
-/// reads that repository. The copy keeps the server's generation, positions,
-/// acceptance times and checkpoints. An encrypted repository is copied as
-/// stored: its keys belong to the product profile and are not copied.
+/// the repository a sync server serves at `url`, over protocol 2.
 pub async fn import_remote_repository(
     url: &str,
     token: &str,
     destination: &Path,
     mode: StorageMode,
 ) -> Result<()> {
+    copy_remote_repository(url, token, destination, mode, CopyPart::All).await
+}
+
+/// Copy `part` of the repository a sync server serves at `url`, over
+/// protocol 2; `token` reads that repository.
+pub async fn copy_remote_repository(
+    url: &str,
+    token: &str,
+    destination: &Path,
+    mode: StorageMode,
+    part: CopyPart,
+) -> Result<()> {
     let (_, remote, capabilities) = crate::remote::connect(url, token)?;
-    let identity = capabilities.latest.repository.clone();
+    copy_into(
+        &remote,
+        &capabilities.latest.repository,
+        capabilities.encrypted,
+        destination,
+        mode,
+        part,
+    )
+    .await
+}
+
+/// Copy `part` of the repository `source` publishes. A new copy is verified,
+/// built in a private staging directory that a retry resumes, and published
+/// as a follower into the absent `destination`. It keeps the source's
+/// generation, positions, acceptance times and checkpoints. An encrypted
+/// repository is copied as stored: its keys belong to the product profile
+/// and are not copied.
+async fn copy_into(
+    source: &impl crate::remote::Source,
+    identity: &RepositoryIdentity,
+    encrypted: bool,
+    destination: &Path,
+    mode: StorageMode,
+    part: CopyPart,
+) -> Result<()> {
+    if part == CopyPart::Objects {
+        return copy_objects(source, identity, destination).await;
+    }
+    let identity = identity.clone();
     let (parent, parent_path, name) = destination_parent(destination)?;
-    // One private staging directory for retries of the same import. A
-    // different source generation or storage mode starts a different copy.
-    let key = Sha256::digest(serde_json::to_vec(&(&name, &identity, mode))?);
+    // One private staging directory for retries of the same copy. A
+    // different source generation, storage mode or part starts another.
+    let key = Sha256::digest(serde_json::to_vec(&(&name, &identity, mode, part))?);
     let staging = parent_path.join(format!(".synck-copy-{}", hex::encode(key)));
     ensure_private_directory(&staging)?;
     let metadata = staging.join(".synck");
@@ -3432,7 +3429,7 @@ pub async fn import_remote_repository(
     ensure_private_directory(&objects)?;
     ensure_private_directory(&metadata.join("tmp"))?;
     let database = metadata.join("repository.sqlite3");
-    let storage = SqliteStorage::new(database.clone()).with_encrypted(capabilities.encrypted);
+    let storage = SqliteStorage::new(database.clone()).with_encrypted(encrypted);
     storage.init_schema().await.map_err(corrupt)?;
     match storage
         .history_identity(&identity.repo_id)
@@ -3467,7 +3464,15 @@ pub async fn import_remote_repository(
         }
         StorageMode::WholeFile => None,
     };
-    crate::remote::copy_history(&remote, &capabilities, &staging, storage.clone(), chunks).await?;
+    crate::remote::copy_history(
+        source,
+        &identity,
+        &staging,
+        storage.clone(),
+        chunks,
+        part == CopyPart::All,
+    )
+    .await?;
     storage
         .catch_up_state_index(&identity.repo_id)
         .await
@@ -3478,7 +3483,7 @@ pub async fn import_remote_repository(
         repo_id: identity.repo_id.clone(),
         author: None,
         authority: Authority::Follower,
-        encrypted: capabilities.encrypted,
+        encrypted,
         remote: None,
         hold: false,
         checkout: None,
@@ -3495,7 +3500,9 @@ pub async fn import_remote_repository(
         on_demand: false,
     };
     let report = repository.verify().await?;
-    if !report.missing_objects.is_empty() || !report.missing_metadata.is_empty() {
+    if (part == CopyPart::All && !report.missing_objects.is_empty())
+        || !report.missing_metadata.is_empty()
+    {
         return Err(corrupt("the copy lacks objects its history names"));
     }
     let pending_config = metadata.join("tmp").join("config.json");
@@ -3528,8 +3535,62 @@ pub async fn import_remote_repository(
         &name,
         &staging,
         destination,
-        "repository copy from a sync server",
+        "repository copy",
     )
+}
+
+/// Download into the existing copy at `destination` the content its history
+/// names that it lacks. Each object is verified and stored on its own, so an
+/// interrupted run loses nothing.
+async fn copy_objects(
+    source: &impl crate::remote::Source,
+    identity: &RepositoryIdentity,
+    destination: &Path,
+) -> Result<()> {
+    let repository = PortableRepository::open(destination)?;
+    let repo_id = repository.repo_id();
+    if repository
+        .storage
+        .history_identity(repo_id)
+        .map_err(corrupt)?
+        .as_ref()
+        != Some(identity)
+    {
+        return Err(invalid(
+            "the destination is not a copy of the source repository",
+        ));
+    }
+    ensure_private_directory(&repository.root.join(".synck").join("tmp"))?;
+    let store = crate::remote::Store::new(
+        &repository.root,
+        repository.storage.clone(),
+        repo_id,
+        repository.storage_mode(),
+    );
+    let mut cursor = None;
+    loop {
+        let page = repository
+            .storage
+            .list_repo_commit_events_readonly(repo_id, cursor.as_ref(), PAGE)
+            .await
+            .map_err(corrupt)?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        cursor = Some(RepoEventCursor {
+            repo_seq: last
+                .repo_seq()
+                .ok_or_else(|| corrupt("unsequenced canonical history"))?,
+            commit_event_idx: last.commit_event_idx(),
+        });
+        if store.copy_missing_content(source, &page)? != 0 {
+            store.sync_content()?;
+        }
+        if page.len() < PAGE {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Create an independent complete repository and checkout. Existing ordinary
