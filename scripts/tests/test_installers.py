@@ -149,6 +149,8 @@ try {
             name = f"synck-{target}{suffix}"
             expected[target] = target.encode() + b"\nfixture CLI bytes\n"
             (directory / name).write_bytes(expected[target])
+        for target in release.SERVER_TARGETS:
+            (directory / f"synck-server-{target}").write_bytes(b"fixture server bytes\n")
         output = self.root / "release"
         release.assemble_build(directory, output, "1.2.3")
         self.env["FIXTURE"] = str(output)
