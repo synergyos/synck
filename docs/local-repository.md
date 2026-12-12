@@ -270,7 +270,7 @@ deletes them.
 ### HTTPS clones: a sync server as the origin
 
 `synck clone https://HOST/v2/repositories/REPO_ID DIRECTORY --author NAME`
-clones a repository from a [sync server](https://github.com/synergyos/synckhub-core/blob/dev/docs/community-server.md), with a read or write
+clones a repository from a [sync server](https://github.com/synergyos/synckhub/blob/dev/docs/community-server.md), with a read or write
 token in `SYNCK_TOKEN`; `http://` is accepted only to this machine. The clone
 verifies the server's whole history from its first commit, page by page, and
 keeps it and the content it names in its own `.synck`, so it works offline.
@@ -335,7 +335,7 @@ To obtain a complete copy directly from the server, use
 ### Server checkouts: working files without history
 
 `synck checkout https://HOST[/BASE]/v2/repositories/REPO_ID [DIRECTORY] --author NAME`
-writes the working files of a repository a [sync server](https://github.com/synergyos/synckhub-core/blob/dev/docs/community-server.md) holds,
+writes the working files of a repository a [sync server](https://github.com/synergyos/synckhub/blob/dev/docs/community-server.md) holds,
 with the token in `SYNCK_TOKEN`; `--include PATH`, repeated, writes only those
 files and folders. It keeps no history: only each file and folder as the
 server last served it, and the content of those versions, verified by hash. It

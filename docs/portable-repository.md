@@ -58,7 +58,7 @@ SYNCK_TOKEN=... synck repository import https://sync.example/v2/repositories/019
 synck repository verify ./copy
 ```
 
-`repository import` also takes a [sync server](https://github.com/synergyos/synckhub-core/blob/dev/docs/community-server.md) repository URL,
+`repository import` also takes a [sync server](https://github.com/synergyos/synckhub/blob/dev/docs/community-server.md) repository URL,
 with a read token in `SYNCK_TOKEN`, and makes the same follower copy over
 protocol 2. The copy keeps the server's history exactly as published: its
 generation, positions, acceptance times, checkpoints and envelopes, so its head

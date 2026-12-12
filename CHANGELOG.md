@@ -7,7 +7,7 @@ reads only its own repository format; see [Format and compatibility](docs/format
 
 - The sync server left Synck: `synck-server` is now SynckHub Community
   (`synckhub-community`), in its own AGPL-3.0 repository,
-  [synergyos/synckhub-core](https://github.com/synergyos/synckhub-core). Tokens there carry a role, `read-only` or
+  [synergyos/synckhub](https://github.com/synergyos/synckhub). Tokens there carry a role, `read-only` or
   `member`, instead of `--access read|write`. Synck is Apache-2.0 throughout;
   releases no longer include a server.
 - `synck fsck` in a working tree or complete repository prints a one-line

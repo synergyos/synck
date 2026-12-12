@@ -71,7 +71,7 @@ UNREACHABLE means the server did not answer; nothing was lost.
 SYNC SERVER
 
 Serve repositories to other machines with SynckHub Community
-(https://github.com/synergyos/synckhub-core, AGPL-3.0, a separate program):
+(https://github.com/synergyos/synckhub, AGPL-3.0, a separate program):
     synckhub-community init <state>
     synckhub-community token add <state> --name <device> --role read-only|member --repository <repository>
     synckhub-community <state> --listen 127.0.0.1:8740 <repository>...
