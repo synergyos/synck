@@ -2970,12 +2970,14 @@ async fn tracked_ignore_file_cannot_ignore_itself_after_commit() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn scanner_rejects_portable_name_collision() {
+async fn init_renames_a_portable_name_collision() {
     let temporary = tempfile::tempdir().unwrap();
     fs::write(temporary.path().join("Name"), b"one").unwrap();
     fs::write(temporary.path().join("name"), b"two").unwrap();
-    let error = init(temporary.path(), "author").await.unwrap_err();
-    assert!(error.to_string().contains("portable name collision"));
+    init(temporary.path(), "author").await.unwrap();
+    assert_eq!(fs::read(temporary.path().join("Name")).unwrap(), b"one");
+    assert_eq!(fs::read(temporary.path().join("name (2)")).unwrap(), b"two");
+    assert!(!temporary.path().join("name").exists());
 }
 
 #[tokio::test]
