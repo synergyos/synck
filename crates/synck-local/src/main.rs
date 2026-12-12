@@ -1139,7 +1139,7 @@ async fn run(cli: Cli) -> Result<ExitCode, (LocalError, bool)> {
             format_args!(
                 "cloned {} into {}",
                 origin.display(),
-                repository.repository_root().display()
+                plain_path(repository.repository_root())
             ),
         );
         return Ok(ExitCode::SUCCESS);
@@ -1166,10 +1166,7 @@ async fn run(cli: Cli) -> Result<ExitCode, (LocalError, bool)> {
             .await
             .map_err(|error| (error, true))?
     {
-        println!(
-            "{}",
-            serde_json::to_string(&report).map_err(|e| (LocalError::from(e), true))?
-        );
+        print_verification(cli.json, &report).map_err(|error| (error, true))?;
         return Ok(ExitCode::SUCCESS);
     }
     let integrity_command = matches!(cli.command, Command::Fsck { .. });
@@ -2323,10 +2320,7 @@ async fn run_checkout(
                     .verify_complete()
                     .await
                     .map_err(|error| (error, true))?;
-                println!(
-                    "{}",
-                    serde_json::to_string(&report).map_err(|e| (LocalError::from(e), true))?
-                );
+                print_verification(json, &report).map_err(|error| (error, true))?;
                 return Ok(ExitCode::SUCCESS);
             }
             let report = repository.fsck().await.map_err(|error| (error, true))?;
@@ -2597,6 +2591,19 @@ fn run_remote_read(command: &Command, json: bool) -> synck_local::Result<()> {
     Ok(())
 }
 
+/// A canonical path for people to read. Windows `canonicalize` returns
+/// verbatim paths (`\\?\D:\x`, `\\?\UNC\host\share`); print the usual form.
+fn plain_path(path: &Path) -> String {
+    let path = path.display().to_string();
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    path
+}
+
 fn print_outcome(json: bool, fields: Value, text: std::fmt::Arguments<'_>) {
     if json {
         let Value::Object(mut document) = fields else {
@@ -2607,6 +2614,34 @@ fn print_outcome(json: bool, fields: Value, text: std::fmt::Arguments<'_>) {
     } else {
         println!("{text}");
     }
+}
+
+/// `fsck` of a complete repository. The JSON keeps the report's own shape,
+/// which predates `--json` here; text summarizes it.
+fn print_verification(
+    json: bool,
+    report: &synck_local::portable::VerificationReport,
+) -> synck_local::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(report)?);
+        return Ok(());
+    }
+    let mut line = format!(
+        "fsck ok: {} commits, {} items, {} objects, {} metadata objects",
+        report.commits, report.items, report.objects, report.metadata
+    );
+    let absent = report.missing_objects.len() + report.missing_metadata.len();
+    if absent != 0 {
+        line.push_str(&format!(", {absent} absent"));
+    }
+    if !report.remote_backed_objects.is_empty() {
+        line.push_str(&format!(
+            ", {} on the server",
+            report.remote_backed_objects.len()
+        ));
+    }
+    println!("{line}");
+    Ok(())
 }
 
 fn print_committed(json: bool, commit_id: &str) {

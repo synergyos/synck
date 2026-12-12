@@ -9,7 +9,7 @@ use synck_local::{LocalError, PullOutcome};
 
 use super::{
     Command, cli_json, open_waiting, print_changes, print_committed, print_history_commit,
-    print_outcome, print_status, print_text_diff, status_json, visible,
+    plain_path, print_outcome, print_status, print_text_diff, status_json, visible,
 };
 
 type Outcome = Result<ExitCode, (LocalError, bool)>;
@@ -43,7 +43,7 @@ pub(super) fn checkout(
         }),
         format_args!(
             "checked out {url} into {} (no history: synck clone keeps a complete copy)",
-            checkout.root_path().display()
+            plain_path(checkout.root_path())
         ),
     );
     Ok(ExitCode::SUCCESS)

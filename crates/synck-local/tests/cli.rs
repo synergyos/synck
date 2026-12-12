@@ -2703,7 +2703,7 @@ fn cli_smoke_and_fsck_exit_status() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let output = synck(temporary.path(), &["fsck"]);
+    let output = synck(temporary.path(), &["fsck", "--json"]);
     assert!(
         output.status.success(),
         "{}",
@@ -3342,7 +3342,7 @@ fn fsck_ignores_unreachable_state_nodes() {
             .status
             .success()
     );
-    let baseline = json_stdout(temporary.path(), &["fsck"]);
+    let baseline = json_stdout(temporary.path(), &["fsck", "--json"]);
     let database = temporary.path().join(".synck/repository.state.sqlite3");
     let connection = rusqlite::Connection::open(&database).unwrap();
     let repo_id: String = connection
@@ -3363,7 +3363,7 @@ fn fsck_ignores_unreachable_state_nodes() {
         .unwrap();
     drop(connection);
 
-    let output = synck(temporary.path(), &["fsck"]);
+    let output = synck(temporary.path(), &["fsck", "--json"]);
     assert!(output.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout).unwrap(),

@@ -3,6 +3,15 @@
 Format numbers are listed with each release that changes one. Before 1.0 a release
 reads only its own repository format; see [Format and compatibility](docs/formats.md).
 
+## Unreleased
+
+- `synck fsck` in a working tree or complete repository prints a one-line
+  summary unless `--json` is given; before, it printed the JSON report
+  either way. Scripts that read that report must now pass `--json`; the
+  report itself is unchanged.
+- `clone` and `checkout` print Windows destinations as `D:\...` instead of
+  `\\?\D:\...`.
+
 ## 0.6.0
 
 Repository format 8, Core SQLite schema 8 and object scheme 2, as in 0.5.0:
