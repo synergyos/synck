@@ -4,14 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::json;
-use synck_local::server_checkout::{
-    Committed, Fetched, ServerCheckout, ServerCommit, needs_history,
-};
+use synck_local::server_checkout::{Fetched, ServerCheckout, ServerCommit, needs_history};
 use synck_local::{LocalError, PullOutcome};
 
 use super::{
-    Command, cli_json, open_waiting, plain_path, print_changes, print_history_commit,
-    print_outcome, print_status, print_text_diff, status_json, visible,
+    Command, cli_json, open_waiting, plain_path, print_changes, print_committed,
+    print_history_commit, print_outcome, print_status, print_text_diff, status_json, visible,
 };
 
 type Outcome = Result<ExitCode, (LocalError, bool)>;
@@ -70,9 +68,6 @@ pub(super) fn run(
                 value["kind"] = json!(synck_local::server_checkout::KIND);
                 value["url"] = json!(checkout.url());
                 value["through"] = json!(status.through);
-                if let Some(own) = status.own_commits_through {
-                    value["own_commits_through"] = json!(own);
-                }
                 if !status.conflicts.is_empty() {
                     value["conflicts"] = json!(status.conflicts);
                 }
@@ -89,9 +84,6 @@ pub(super) fn run(
                     checkout.url(),
                     status.through
                 );
-                if let Some(own) = status.own_commits_through {
-                    println!("your own commits since then reach sequence {own}");
-                }
                 if let Some(commit) = &status.pending_commit {
                     println!("commit {commit} is not confirmed yet; synck push sends it again");
                 }
@@ -215,17 +207,7 @@ pub(super) fn run(
                     );
                 }
             }
-            ServerCommit::Committed(Committed {
-                commit_id,
-                repo_seq,
-            }) => print_outcome(
-                json,
-                json!({"commit_id": commit_id, "repo_seq": repo_seq}),
-                format_args!(
-                    "committed {commit_id}{}",
-                    repo_seq.map_or(String::new(), |seq| format!(" at sequence {seq}"))
-                ),
-            ),
+            ServerCommit::Committed(commit_id) => print_committed(json, &commit_id),
         },
         Command::Push { dry_run: true } => {
             let pending = checkout.status().map_err(failed)?.pending_commit;
@@ -353,23 +335,12 @@ fn print_fetched(json: bool, fetched: &Fetched) {
         return;
     }
     let path = fetched_path(&fetched.path);
-    let own = fetched
-        .own_commits_through
-        .map_or(String::new(), |own| format!("; yours through {own}"));
     if fetched.changes() == 0 {
-        println!(
-            "{path}: no changes on the server since sequence {}{}",
-            fetched.base,
-            fetched
-                .own_commits_through
-                .map_or(String::new(), |own| format!(
-                    " but your own commits (through {own})"
-                ))
-        );
+        println!("{path}: nothing new on the server in this checkout since the last pull");
         return;
     }
     println!(
-        "{path}: {} on the server since sequence {} (now {}{own})",
+        "{path}: {} on the server since sequence {} (now {})",
         changes(fetched.changes()),
         fetched.base,
         fetched.through

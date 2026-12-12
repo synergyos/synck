@@ -33,9 +33,10 @@
 //! may read changed (protocol 3, "State read"). `pull` then reads its roots
 //! again from the start: an item no longer served leaves the base and its
 //! working file, unless the file has local changes; then the file stays, as
-//! a local addition, and `pull` names it in `kept`. Any pull stops following
-//! a root the server no longer serves, unless it is the last one (no roots
-//! follow every path), and names it in `lost`.
+//! a local addition, and `pull` names it in `kept`. A root the server no
+//! longer serves gives way to the folders under it the server still serves
+//! (`settle`); `pull` names it in `lost`. Only when nothing is left does it
+//! stay, as no roots would follow every path.
 //!
 //! The state page checks, departures and per-item history paging are ported
 //! from the Personal desktop engine (`synck-desktop-engine`: `state_map.rs`,
@@ -219,16 +220,6 @@ impl Base {
             .collect()
     }
 
-    /// The sequence of this checkout's last commit since the base: a
-    /// commit gives the rows it changes its published sequence.
-    fn own_commits_through(&self) -> Option<u64> {
-        let through = self.position.as_ref()?.through.repo_seq;
-        self.rows
-            .values()
-            .map(|row| row.changed_seq)
-            .max()
-            .filter(|seq| *seq > through)
-    }
 }
 
 /// A pull or selection change whose working files are being written. The
@@ -267,10 +258,6 @@ pub struct ServerStatus {
     pub pending_commit: Option<String>,
     /// The repository sequence the base is complete at.
     pub through: u64,
-    /// The sequence of this checkout's last commit since the base, if any:
-    /// the server's sequence may pass `through` with this checkout's own
-    /// commits only.
-    pub own_commits_through: Option<u64>,
     /// What `fetch` found and no pull has taken in yet.
     pub fetched: Vec<Fetched>,
 }
@@ -287,11 +274,6 @@ pub struct Fetched {
     pub base: u64,
     /// The server's sequence the read was complete at.
     pub through: u64,
-    /// The sequence of this checkout's last commit since the base, if any.
-    /// Its own commits are in none of the lists: when `through` is no
-    /// further, nothing else changed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub own_commits_through: Option<u64>,
     /// When, in RFC 3339.
     pub fetched_at: String,
     /// Changed on the server only: a pull applies them.
@@ -320,15 +302,7 @@ pub enum ServerCommit {
         changes: Vec<Change>,
         events: usize,
     },
-    Committed(Committed),
-}
-
-/// A commit the server accepted.
-pub struct Committed {
-    pub commit_id: String,
-    /// The repository sequence the server published it at, from its
-    /// receipt.
-    pub repo_seq: Option<u64>,
+    Committed(String),
 }
 
 /// A server checkout, locked for one command.
@@ -1173,7 +1147,6 @@ impl ServerCheckout {
             changes,
             conflicts: self.unresolved()?,
             pending_commit: pending.map(|intent| intent.commit_id),
-            own_commits_through: base.own_commits_through(),
             through: base.position.map_or(0, |feed| feed.through.repo_seq),
             fetched: read_json(&self.metadata_path, FETCHED)?.unwrap_or_default(),
         })
@@ -1191,7 +1164,9 @@ impl ServerCheckout {
 
     /// The checked-out paths the server no longer serves at their place,
     /// from one paths read: what a pull after `STATE_RESET` may drop. A
-    /// root moved elsewhere is named too.
+    /// root moved elsewhere is named too, and so is one the server answers
+    /// with a bare entry (`changed_seq` 0: a folder it names to place
+    /// others, such as one above what the caller may read).
     pub fn missing_paths(&self) -> Result<Vec<String>> {
         let remote = self.remote()?;
         let base = self.load()?;
@@ -1215,7 +1190,13 @@ impl ServerCheckout {
         Ok(roots
             .into_iter()
             .zip(page.entries)
-            .filter(|((_, id), entry)| entry.as_ref().map(|entry| &entry.item_id) != Some(id))
+            .filter(|((_, id), entry)| {
+                entry
+                    .as_ref()
+                    .filter(|entry| entry.changed_seq > 0)
+                    .map(|entry| &entry.item_id)
+                    != Some(id)
+            })
             .map(|((path, _), _)| path)
             .collect())
     }
@@ -1329,7 +1310,9 @@ impl ServerCheckout {
                 (rows, after, true)
             }
         };
-        self.advance(&remote, &base, rows, base.roots.clone(), after, reset)
+        let (rows, roots, after, lost) =
+            self.settle(&remote, &base, rows, base.roots.clone(), after)?;
+        self.advance(&remote, &base, rows, roots, after, reset, lost)
     }
 
     /// Check out `paths` as well, keeping local changes. A path the checkout
@@ -1453,7 +1436,6 @@ impl ServerCheckout {
             path: path.clone(),
             base: feed.through.repo_seq,
             through: after.through.repo_seq,
-            own_commits_through: base.own_commits_through(),
             fetched_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             server: Vec::new(),
             both: Vec::new(),
@@ -1514,7 +1496,124 @@ impl ServerCheckout {
             &base.rows,
             held_through,
         )?;
-        self.advance(remote, &base, rows, roots, after, false)
+        let (rows, roots, after, lost) = self.settle(remote, &base, rows, roots, after)?;
+        self.advance(remote, &base, rows, roots, after, false, lost)
+    }
+
+    /// The roots that stay after a read of `roots` into `rows`, with the
+    /// paths of those lost. A root the server no longer serves gives way to
+    /// the topmost folders the base held under it that the server still
+    /// serves, read again with the other roots: a narrower view keeps what
+    /// it still reads, and the folders between become ones above the roots.
+    /// When no root at all is left the lost ones stay, as no roots would
+    /// follow every path. Folders above no remaining root leave the base,
+    /// so none lingers as a change or blocks a later checkout.
+    fn settle(
+        &self,
+        remote: &Remote,
+        base: &Base,
+        rows: Rows,
+        roots: BTreeMap<ItemId, String>,
+        after: Feed,
+    ) -> Result<(Rows, BTreeMap<ItemId, String>, Feed, Vec<String>)> {
+        if roots.keys().all(|id| rows.contains_key(id)) {
+            return Ok((rows, roots, after, Vec::new()));
+        }
+        let old_tree = base_tree(&base.rows, &base.roots)?;
+        let old_paths: HashMap<&ItemId, &String> = old_tree
+            .iter()
+            .map(|(path, node)| (&node.item_id, path))
+            .collect();
+        let mut lost = Vec::new();
+        let mut kept = BTreeMap::new();
+        let mut tops = Vec::new();
+        for (id, path) in &roots {
+            if rows.contains_key(id) {
+                kept.insert(id.clone(), path.clone());
+            } else {
+                let at = old_paths.get(id).map_or(path, |at| *at);
+                lost.push(at.clone());
+                tops.extend(old_paths.get(id).copied());
+            }
+        }
+        lost.sort();
+        // The folders the base held under the lost roots, shallowest first.
+        let mut below: Vec<(&String, &ItemId)> = old_tree
+            .iter()
+            .filter(|(path, node)| {
+                node.kind == NodeKind::Folder
+                    && tops.iter().any(|top| path.starts_with(&format!("{top}/")))
+            })
+            .map(|(path, node)| (path, &node.item_id))
+            .collect();
+        below.sort_by_key(|(path, _)| path.matches('/').count());
+        below.truncate(MAX_PAGE_RECORDS.saturating_sub(kept.len()));
+        let mut settled = None;
+        if !below.is_empty() {
+            // They start as folders above the roots; the read replaces those
+            // it serves.
+            let mut seed: Rows = base
+                .rows
+                .iter()
+                .filter(|(_, row)| row.ancestor)
+                .map(|(id, row)| (id.clone(), row.clone()))
+                .collect();
+            for id in roots.keys().chain(below.iter().map(|(_, id)| *id)) {
+                if let Some(row) = base.rows.get(id).filter(|_| !kept.contains_key(id)) {
+                    seed.insert(
+                        id.clone(),
+                        Row {
+                            ancestor: true,
+                            ..row.clone()
+                        },
+                    );
+                }
+            }
+            let ids: Vec<ItemId> = kept
+                .keys()
+                .chain(below.iter().map(|(_, id)| *id))
+                .cloned()
+                .collect();
+            let (read, read_after) = read_from_start(
+                remote,
+                &self.config.repository,
+                &seed,
+                &ids,
+                &base.rows,
+                base.position.as_ref().map(|feed| &feed.through),
+            )?;
+            let mut more = kept.clone();
+            for (path, id) in &below {
+                let top = read.get(*id).is_some_and(|row| {
+                    !row.ancestor
+                        && row
+                            .parent_id
+                            .as_ref()
+                            .and_then(|parent| read.get(parent))
+                            .is_none_or(|parent| parent.ancestor)
+                });
+                if top {
+                    more.insert((*id).clone(), (*path).clone());
+                }
+            }
+            if more.len() > kept.len() {
+                settled = Some((read, more, read_after));
+            }
+        }
+        let (mut rows, roots, after) = match settled {
+            Some(settled) => settled,
+            None if kept.is_empty() => return Ok((rows, roots, after, lost)),
+            None => (rows, kept, after),
+        };
+        let mut above = HashSet::new();
+        for id in roots.keys() {
+            let mut at = rows.get(id).and_then(|row| row.parent_id.clone());
+            while let Some(parent) = at.filter(|parent| above.insert(parent.clone())) {
+                at = rows.get(&parent).and_then(|row| row.parent_id.clone());
+            }
+        }
+        rows.retain(|id, row| !row.ancestor || above.contains(id));
+        Ok((rows, roots, after, lost))
     }
 
     /// The items at `paths`, as roots under their real names, and the folders
@@ -1601,32 +1700,20 @@ impl ServerCheckout {
     /// Bring the working files and the base from `base` to `rows`, keeping
     /// every local change and merging files changed on both sides. After a
     /// `reset`, an item that left `rows` with local changes in or below it
-    /// leaves the base but keeps its working files.
+    /// leaves the base but keeps its working files. `lost` names the roots
+    /// `settle` dropped.
+    #[allow(clippy::too_many_arguments)]
     fn advance(
         &self,
         remote: &Remote,
         base: &Base,
         rows: Rows,
-        mut roots: BTreeMap<ItemId, String>,
+        roots: BTreeMap<ItemId, String>,
         after: Feed,
         reset: bool,
+        lost: Vec<String>,
     ) -> Result<PullOutcome> {
         let old_tree = base_tree(&base.rows, &base.roots)?;
-        // A root the server no longer serves is no longer followed, unless
-        // it is the last: no roots would follow every path.
-        let old_paths: HashMap<&ItemId, &String> = old_tree
-            .iter()
-            .map(|(path, node)| (&node.item_id, path))
-            .collect();
-        let mut lost: Vec<String> = roots
-            .iter()
-            .filter(|(id, _)| !rows.contains_key(*id))
-            .map(|(id, path)| old_paths.get(id).map_or(path, |at| *at).clone())
-            .collect();
-        lost.sort();
-        if lost.len() < roots.len() {
-            roots.retain(|id, _| rows.contains_key(id));
-        }
         let new_tree = base_tree(&rows, &roots)?;
         let old_selection = selection(&old_tree, &base.roots);
         let new_selection = selection(&new_tree, &roots);
@@ -2099,11 +2186,8 @@ impl ServerCheckout {
             paths,
         };
         write_json(&self.metadata_path, COMMIT_INTENT, &intent)?;
-        let repo_seq = self.send(&remote, &intent)?;
-        Ok(ServerCommit::Committed(Committed {
-            commit_id,
-            repo_seq,
-        }))
+        self.send(&remote, &intent)?;
+        Ok(ServerCommit::Committed(commit_id))
     }
 
     /// Copy a working file into the object cache, checking it still holds
@@ -2143,13 +2227,12 @@ impl ServerCheckout {
     /// changes stay in the working files.
     fn finish_commit(&self, remote: &Remote) -> Result<()> {
         match read_json::<CommitIntent>(&self.metadata_path, COMMIT_INTENT)? {
-            Some(intent) => self.send(remote, &intent).map(drop),
+            Some(intent) => self.send(remote, &intent),
             None => Ok(()),
         }
     }
 
-    /// Send `intent`; the sequence the server published it at.
-    fn send(&self, remote: &Remote, intent: &CommitIntent) -> Result<Option<u64>> {
+    fn send(&self, remote: &Remote, intent: &CommitIntent) -> Result<()> {
         let request: SubmitRequest =
             synck_sync::decode(&unhex(&intent.request)?).map_err(integrity)?;
         let pages = intent
@@ -2162,8 +2245,10 @@ impl ServerCheckout {
         match result {
             Ok(Ok(receipt)) => {
                 receipt.validate_for(&request).map_err(integrity)?;
-                let published = receipt.published.as_ref().map(|cursor| cursor.repo_seq);
-                let changed = published.unwrap_or(0);
+                let changed = receipt
+                    .published
+                    .as_ref()
+                    .map_or(0, |cursor| cursor.repo_seq);
                 let rows: Vec<Row> = intent
                     .rows
                     .iter()
@@ -2181,8 +2266,7 @@ impl ServerCheckout {
                 let base = self.load()?;
                 let tree = base_tree(&base.rows, &base.roots)?;
                 self.observe(&tree, &selection(&tree, &base.roots))?;
-                self.prune(&base.rows)?;
-                Ok(published)
+                self.prune(&base.rows)
             }
             Ok(Err(items)) => {
                 drop_intent()?;

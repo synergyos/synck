@@ -364,8 +364,12 @@ synck commit -m "Revise the brief"   # one proposal, sent at once
   longer served that has local changes stays as a new file, listed in `kept`.
   `--json` lists written paths in `updated`, removed ones in `removed` and
   files left with conflicts only in `conflicts`. A checked-out path the
-  server no longer serves is no longer followed, unless it is the last one,
-  and is listed in `lost_paths`; `checkout PATH` reads it again.
+  server no longer serves is listed in `lost_paths`; the checkout follows
+  instead the folders under it the server still serves, keeping the folders
+  between as ones above them. Files under it that belong to no remaining
+  path are removed when unchanged, and kept and listed in `kept` when
+  changed; they are no longer part of the checkout. Only when nothing at all
+  is left does the lost path stay checked out.
 - `checkout PATH...`, inside the checkout, writes those repository paths as
   well and follows them; it may run with local changes. It reads every
   followed path again from the start, so it also takes in the server's changes
@@ -379,16 +383,15 @@ synck commit -m "Revise the brief"   # one proposal, sent at once
   path is where the item is here, or for an addition where the server put it.
   `--json` prints `path` (empty for the whole checkout), `base` (the sequence
   the checkout is at), `through` (the server's), `fetched_at` and the four
-  lists. A commit does not move `base`; when the checkout committed since its
-  last pull, `own_commits_through` is its last commit's sequence, and those
-  commits are in no list. `status` then says the server is ahead under that path
+  lists. `base` and `through` are repository positions; the checkout's own
+  commits never show as server changes, as their items' versions are the
+  base's. `status` then says the server is ahead under that path
   (`server_ahead` in `--json`, the same records) until a pull takes the
   changes in. When the server answers that what the token may read changed,
   `fetch` fails with `SERVER` and status `STATE_RESET`, naming on stderr the
-  checked-out paths the server no longer serves there: `pull` reads the paths
-  again.
-- `commit -m MSG` sends one commit at once, based on the versions last read,
-  and prints its `commit_id` and published `repo_seq`.
+  checked-out paths the server no longer serves there (or names only as a
+  bare folder above what the token may read): `pull` reads the paths again.
+- `commit -m MSG` sends one commit at once, based on the versions last read.
   If the server has a newer version of an item it changes, the commit is
   refused (`CONFLICT`, listing the paths) and nothing here changes: `pull`,
   then commit again. `commit --dry-run` lists what it would send. A commit cut

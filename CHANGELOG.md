@@ -31,18 +31,23 @@ reads only its own repository format; see [Format and compatibility](docs/format
   tools. `ServerCheckout::pull` takes only `include`; `ServerCheckout::add`
   and `ServerCheckout::fetch` are new. `synck edit` still works in a clone.
 - `pull` lists removed paths in `removed` (`PullOutcome::removed`) instead
-  of `updated`, and a file it leaves with conflicts only in `conflicts`. In
-  a server checkout it stops following a checked-out path the server no
-  longer serves, unless it is the last one, and names it in `lost_paths`
-  (`PullOutcome::lost`); `checkout PATH` then reads it again. Programs that
-  read `updated` as every path a pull touched must add `removed`.
-- A server checkout's `commit` prints the commit's published sequence
-  (`repo_seq`; `ServerCommit::Committed` holds a `Committed`). `status` and
-  `fetch` give `own_commits_through` when the checkout committed since its
-  last pull: the server's sequence passes the base with its own commits,
-  which `fetch` lists in no group. A `fetch` refused with `STATE_RESET`
-  names the checked-out paths the server no longer serves there
-  (`ServerCheckout::missing_paths`).
+  of `updated`, and a file it leaves with conflicts only in `conflicts`.
+  Programs that read `updated` as every path a pull touched must add
+  `removed`.
+- A server checkout's `pull` names a checked-out path the server no longer
+  serves in `lost_paths` (`PullOutcome::lost`) and follows instead the
+  folders under it the server still serves, read again: a narrower view
+  keeps what it still reads, with the folders between kept above it, and
+  their local changes. Files under it that belong to no remaining path are
+  removed when unchanged and kept, named in `kept`, when changed; they are
+  no longer part of the checkout. Only when nothing is left does the lost
+  path stay. Folders above no remaining path leave the checkout instead of
+  showing as deleted or blocking a later `checkout PATH`.
+- A server checkout's `fetch` refused with `STATE_RESET` names on stderr
+  the checked-out paths the server no longer serves there, counting a
+  folder it answers with a bare entry (`changed_seq` 0) as no longer served
+  (`ServerCheckout::missing_paths`). A `fetch` that finds nothing says
+  there is nothing new since the last pull.
 
 ## 0.6.0
 
