@@ -913,8 +913,28 @@ enum VersionCommand {
     Restore { path: PathBuf, version_id: String },
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Stack for the thread that runs a command: Linux's and macOS's default main
+/// stack. Windows gives its main thread 1 MiB, which debug builds' async
+/// frames outgrow on every command.
+const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> ExitCode {
+    let cli = std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(CLI_STACK_BYTES)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("start the async runtime")
+                .block_on(cli_main())
+        })
+        .expect("start the command thread");
+    // A panic was reported by the hook; exit as a panicking main would.
+    cli.join().unwrap_or_else(|_| std::process::exit(101))
+}
+
+async fn cli_main() -> ExitCode {
     exit_quietly_when_output_is_closed();
     let json_requested = std::env::args_os().any(|argument| argument == "--json");
     let cli = match Cli::try_parse() {
