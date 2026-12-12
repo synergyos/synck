@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::json;
-use synck_local::server_checkout::{ServerCheckout, ServerCommit, needs_history};
+use synck_local::server_checkout::{Fetched, ServerCheckout, ServerCommit, needs_history};
 use synck_local::{LocalError, PullOutcome};
 
 use super::{
@@ -74,6 +74,9 @@ pub(super) fn run(
                 if let Some(commit) = &status.pending_commit {
                     value["pending_commit"] = json!(commit);
                 }
+                if !status.fetched.is_empty() {
+                    value["server_ahead"] = json!(status.fetched);
+                }
                 println!("{value}");
             } else {
                 println!(
@@ -83,6 +86,14 @@ pub(super) fn run(
                 );
                 if let Some(commit) = &status.pending_commit {
                     println!("commit {commit} is not confirmed yet; synck push sends it again");
+                }
+                for fetched in &status.fetched {
+                    println!(
+                        "server ahead under {}: {} changes, last fetched {}; synck pull takes them in",
+                        fetched_path(&fetched.path),
+                        fetched.changes(),
+                        fetched.fetched_at
+                    );
                 }
                 print_status(&status.changes, align_change_markers);
                 for conflict in &status.conflicts {
@@ -138,9 +149,29 @@ pub(super) fn run(
             }
         }
         Command::Diff { .. } => return history_only("diff REVISION REVISION"),
-        Command::Pull { include, add } => {
-            let outcome = checkout.pull(&include, &add).map_err(failed)?;
+        Command::Pull { include } => {
+            let outcome = checkout.pull(&include).map_err(failed)?;
             print_pull(json, &outcome, &checkout.checkout_paths().map_err(failed)?);
+        }
+        Command::Checkout { targets, .. } => {
+            let paths = super::repository_paths(&targets).map_err(failed)?;
+            let outcome = checkout.add(&paths).map_err(failed)?;
+            print_pull(json, &outcome, &checkout.checkout_paths().map_err(failed)?);
+        }
+        Command::Fetch { path } => {
+            let path = path.unwrap_or_else(|| PathBuf::from("."));
+            let fetched = match checkout.fetch(&current, &path) {
+                Err(LocalError::Server { status }) if status == "STATE_RESET" => {
+                    if !json {
+                        eprintln!(
+                            "synck: what this checkout may read changed on the server; synck pull reads it again"
+                        );
+                    }
+                    return Err((LocalError::Server { status }, false));
+                }
+                result => result.map_err(failed)?,
+            };
+            print_fetched(json, &fetched);
         }
         Command::Commit {
             message,
@@ -206,21 +237,6 @@ pub(super) fn run(
                 json,
                 json!({"restored": path, "item_seq": item_seq}),
                 format_args!("restored {}", path.display()),
-            );
-        }
-        Command::Edit {
-            path,
-            old,
-            new,
-            all,
-        } => {
-            let replaced = checkout
-                .edit(&current, &path, &old, &new, all)
-                .map_err(failed)?;
-            print_outcome(
-                json,
-                json!({"edited": path, "replaced": replaced}),
-                format_args!("edited {} ({replaced} replaced)", path.display()),
             );
         }
         Command::Versions { path } => {
@@ -291,6 +307,57 @@ pub(super) fn run(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn fetched_path(path: &str) -> String {
+    if path.is_empty() {
+        "the checkout".into()
+    } else {
+        visible(path)
+    }
+}
+
+fn print_fetched(json: bool, fetched: &Fetched) {
+    if json {
+        let mut value = json!(fetched);
+        value["schema_version"] = json!(cli_json::SCHEMA_VERSION);
+        println!("{value}");
+        return;
+    }
+    let path = fetched_path(&fetched.path);
+    if fetched.changes() == 0 {
+        println!(
+            "{path}: no changes on the server since sequence {}",
+            fetched.base
+        );
+        return;
+    }
+    println!(
+        "{path}: {} changes on the server since sequence {} (now {})",
+        fetched.changes(),
+        fetched.base,
+        fetched.through
+    );
+    for (heading, paths) in [
+        ("changed on the server:", &fetched.server),
+        ("changed here and on the server:", &fetched.both),
+    ] {
+        if !paths.is_empty() {
+            println!("{heading}");
+            for path in paths {
+                println!("  {}", visible(path));
+            }
+        }
+    }
+    if !fetched.added.is_empty() || !fetched.removed.is_empty() {
+        println!("added or removed on the server:");
+        for path in &fetched.added {
+            println!("  added {}", visible(path));
+        }
+        for path in &fetched.removed {
+            println!("  removed {}", visible(path));
+        }
+    }
 }
 
 fn print_pull(json: bool, outcome: &PullOutcome, paths: &[String]) {

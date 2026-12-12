@@ -6,17 +6,20 @@
 //! it (protocol 3, "State read"), the subtrees it follows (its roots, with the
 //! folders above them as they were when added) and its feed position. It
 //! trusts the server's state and keeps no history, so it cannot verify,
-//! archive or commit offline. `status`, `diff`, `restore`, `resolve` and
-//! `edit` work from the base; `pull` reads the feed from its position and
-//! merges as a clone's pull does; `commit` sends one proposal at once with the
-//! base's heads and changes the base only when the server accepts it. A
-//! command that needs the whole history refuses and points to `synck clone`.
+//! archive or commit offline. `status`, `diff`, `restore` and `resolve` work
+//! from the base; `pull` reads the feed from its position and merges as a
+//! clone's pull does; `add` follows more subtrees; `fetch` reads what changed
+//! under one path since the base, without changing it or the working files;
+//! `commit` sends one proposal at once with the base's heads and changes the
+//! base only when the server accepts it. A command that needs the whole
+//! history refuses and points to `synck clone`.
 //!
 //! `.synck` holds `config.json` (kind, URL, repository identity, author),
 //! `lock`, `repository.local.sqlite3` (the base in
 //! `local_checkout_items`, `local_checkout_roots` and `local_checkout_position`,
 //! and the scan cache; not disposable here), `objects/` (verified content by
-//! object ID: the base's files and what a commit sends), `conflicts.json`, and
+//! object ID: the base's files and what a commit sends), `conflicts.json`,
+//! `fetched.json` (what `fetch` found, until a pull takes it in), and
 //! while an operation is unfinished `pull.json` or `commit.json`. The next
 //! command finishes a pull from `pull.json` without the server; `commit`,
 //! `pull` and `push` first send the commit in `commit.json` again under its
@@ -87,6 +90,7 @@ const OBJECTS: &str = "objects";
 const PULL_INTENT: &str = "pull.json";
 const PULL_STAGE: &str = "pull-stage";
 const COMMIT_INTENT: &str = "commit.json";
+const FETCHED: &str = "fetched.json";
 const LIVE: u8 = 1;
 const TRASH: u8 = 2;
 
@@ -238,6 +242,38 @@ pub struct ServerStatus {
     pub pending_commit: Option<String>,
     /// The repository sequence the base is complete at.
     pub through: u64,
+    /// What `fetch` found and no pull has taken in yet.
+    pub fetched: Vec<Fetched>,
+}
+
+/// The server's changes under one path since the base, as `fetch` read them.
+/// A path is where the item is here, or for an addition where the server
+/// put it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fetched {
+    /// The repository path read; empty for the whole checkout.
+    pub path: String,
+    /// The sequence the base is complete at.
+    pub base: u64,
+    /// The server's sequence the read was complete at.
+    pub through: u64,
+    /// When, in RFC 3339.
+    pub fetched_at: String,
+    /// Changed on the server only: a pull applies them.
+    pub server: Vec<String>,
+    /// Changed here and on the server: a pull merges them or stops.
+    pub both: Vec<String>,
+    /// Added on the server.
+    pub added: Vec<String>,
+    /// Removed from the server, or moved out of the path.
+    pub removed: Vec<String>,
+}
+
+impl Fetched {
+    pub fn changes(&self) -> usize {
+        self.server.len() + self.both.len() + self.added.len() + self.removed.len()
+    }
 }
 
 /// What `commit` did or, with `dry_run`, would send.
@@ -500,6 +536,11 @@ fn selection(
     paths.sort();
     paths.dedup();
     paths
+}
+
+/// Whether the path `at` is `top` or below it; every path is below "".
+fn under(at: &str, top: &str) -> bool {
+    top.is_empty() || at == top || at.starts_with(&format!("{top}/"))
 }
 
 /// The profile's view of every item the base holds.
@@ -1085,6 +1126,7 @@ impl ServerCheckout {
             conflicts: self.unresolved()?,
             pending_commit: pending.map(|intent| intent.commit_id),
             through: base.position.map_or(0, |feed| feed.through.repo_seq),
+            fetched: read_json(&self.metadata_path, FETCHED)?.unwrap_or_default(),
         })
     }
 
@@ -1140,15 +1182,22 @@ impl ServerCheckout {
         Ok(entries)
     }
 
-    /// Take in the server's changes since the base, keeping local ones. With
-    /// `include`, check out only those paths instead (the working tree must be
-    /// clean); with `add`, those paths as well.
-    pub fn pull(&self, include: &[String], add: &[String]) -> Result<PullOutcome> {
+    /// The server, after sending a pending commit again. A commit it
+    /// refuses leaves its changes in the working files.
+    fn connect_finishing_commit(&self) -> Result<Remote> {
         let remote = self.remote()?;
         match self.finish_commit(&remote) {
             Err(LocalError::ChangedOnBothSides { .. }) => {}
             result => result?,
         }
+        Ok(remote)
+    }
+
+    /// Take in the server's changes since the base, keeping local ones. With
+    /// `include`, check out only those paths instead (the working tree must be
+    /// clean).
+    pub fn pull(&self, include: &[String]) -> Result<PullOutcome> {
+        let remote = self.connect_finishing_commit()?;
         let base = self.load()?;
         let tree = base_tree(&base.rows, &base.roots)?;
         let current = selection(&tree, &base.roots);
@@ -1165,18 +1214,6 @@ impl ServerCheckout {
         let Some(feed) = base.position.clone() else {
             return self.reselect(&remote, &current);
         };
-        let add = normalize_paths(add)?;
-        if !base.roots.is_empty()
-            && add.iter().any(|path| {
-                !current
-                    .iter()
-                    .any(|root| path == root || path.starts_with(&format!("{root}/")))
-            })
-        {
-            let mut paths = current;
-            paths.extend(add);
-            return self.reselect(&remote, &normalize_paths(&paths)?);
-        }
         let roots: Vec<ItemId> = base.roots.keys().cloned().collect();
         let read = read_feed(
             &remote,
@@ -1209,6 +1246,172 @@ impl ServerCheckout {
             }
         };
         self.advance(&remote, &base, rows, base.roots.clone(), after, reset)
+    }
+
+    /// Check out `paths` as well, keeping local changes. A path the checkout
+    /// already holds changes nothing; any other reads every root again from
+    /// the start, which also takes in the server's changes to them.
+    pub fn add(&self, paths: &[String]) -> Result<PullOutcome> {
+        let paths = normalize_paths(paths)?;
+        if paths.is_empty() {
+            return Err(LocalError::Invalid("name the paths to check out".into()));
+        }
+        let remote = self.connect_finishing_commit()?;
+        let base = self.load()?;
+        let mut current = selection(&base_tree(&base.rows, &base.roots)?, &base.roots);
+        if let Some(feed) = &base.position
+            && (base.roots.is_empty()
+                || paths
+                    .iter()
+                    .all(|path| current.iter().any(|root| under(path, root))))
+        {
+            let through = feed.through.repo_seq as i64;
+            return Ok(PullOutcome {
+                from_repo_seq: through,
+                to_repo_seq: through,
+                updated: Vec::new(),
+                conflicts: Vec::new(),
+                unwound: Vec::new(),
+                withdrawn: Vec::new(),
+                kept: Vec::new(),
+            });
+        }
+        current.extend(paths);
+        self.reselect(&remote, &normalize_paths(&current)?)
+    }
+
+    /// What changed on the server under `input` (from `caller`; the
+    /// checkout's top for `.` there) since the base, from a state read rooted
+    /// there. It changes neither the base nor the working files, and keeps
+    /// what it found for `status` until a pull takes it in. A server whose
+    /// view of this checkout changed answers `STATE_RESET`: then `pull`.
+    pub fn fetch(&self, caller: &Path, input: &Path) -> Result<Fetched> {
+        let path = if caller.join(input).canonicalize().ok().as_deref() == Some(&self.root_path) {
+            String::new()
+        } else {
+            normalize_input_path(&self.root_path, caller, input)?
+        };
+        let remote = self.connect_finishing_commit()?;
+        let base = self.load()?;
+        let Some(feed) = &base.position else {
+            return Err(LocalError::Invalid(
+                "this checkout is unfinished; synck pull finishes it".into(),
+            ));
+        };
+        let tree = base_tree(&base.rows, &base.roots)?;
+        // The read's roots, placed where they are here: the item at `path`
+        // inside what is checked out, or else the roots below `path`.
+        let current = selection(&tree, &base.roots);
+        let scope: BTreeMap<ItemId, String> = if current.iter().any(|root| under(&path, root))
+            || current.is_empty() && !path.is_empty()
+        {
+            let node = tree.get(&path).ok_or_else(|| {
+                LocalError::Invalid(format!("{path} is not a checked-out file or folder"))
+            })?;
+            BTreeMap::from([(node.item_id.clone(), path.clone())])
+        } else {
+            let scope: BTreeMap<_, _> = tree
+                .iter()
+                .filter(|(at, node)| base.roots.contains_key(&node.item_id) && under(at, &path))
+                .map(|(at, node)| (node.item_id.clone(), at.clone()))
+                .collect();
+            if scope.is_empty() && !base.roots.is_empty() {
+                return Err(LocalError::Invalid(format!(
+                    "nothing is checked out under {path}"
+                )));
+            }
+            scope
+        };
+        // Only the items under the roots: a departure of a folder above
+        // them is then one this read never held.
+        let rows: Rows = tree
+            .iter()
+            .filter(|(at, _)| scope.is_empty() || scope.values().any(|top| under(at, top)))
+            .map(|(_, node)| (node.item_id.clone(), base.rows[&node.item_id].clone()))
+            .collect();
+        let old = base_tree(&rows, &scope)?;
+        // The base holds everything to its sequence; an entry at that
+        // sequence comes again and changes nothing.
+        let start = StatePosition {
+            repository: self.config.repository.clone(),
+            changed_seq: feed.through.repo_seq,
+            item_id: None,
+        };
+        let ids: Vec<ItemId> = scope.keys().cloned().collect();
+        let Some((rows, after)) = read_feed(
+            &remote,
+            rows,
+            start,
+            feed.view.clone(),
+            &ids,
+            &base.rows,
+            Some(&feed.through),
+        )?
+        else {
+            return Err(LocalError::Server {
+                status: "STATE_RESET".into(),
+            });
+        };
+        let new = base_tree(&rows, &scope)?;
+
+        let (_, changes, _) = self.observe(&tree, &current)?;
+        let local = |at: &str, below: bool| {
+            changes.iter().any(|change| {
+                [Some(&change.path), change.source_path.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|changed| changed == at || below && under(changed, at))
+            })
+        };
+        let by_id = |tree: &BTreeMap<String, CommittedNode>| -> HashMap<ItemId, (String, i64)> {
+            tree.iter()
+                .map(|(at, node)| (node.item_id.clone(), (at.clone(), node.head_seq)))
+                .collect()
+        };
+        let (old, new) = (by_id(&old), by_id(&new));
+        let mut fetched = Fetched {
+            path: path.clone(),
+            base: feed.through.repo_seq,
+            through: after.through.repo_seq,
+            fetched_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            server: Vec::new(),
+            both: Vec::new(),
+            added: Vec::new(),
+            removed: Vec::new(),
+        };
+        for (id, (at, head)) in &old {
+            match new.get(id) {
+                None if local(at, true) => fetched.both.push(at.clone()),
+                None => fetched.removed.push(at.clone()),
+                Some((_, now)) if now == head => {}
+                Some(_) if local(at, false) => fetched.both.push(at.clone()),
+                Some(_) => fetched.server.push(at.clone()),
+            }
+        }
+        for (id, (at, _)) in &new {
+            if !old.contains_key(id) {
+                if local(at, false) {
+                    fetched.both.push(at.clone());
+                } else {
+                    fetched.added.push(at.clone());
+                }
+            }
+        }
+        for paths in [
+            &mut fetched.server,
+            &mut fetched.both,
+            &mut fetched.added,
+            &mut fetched.removed,
+        ] {
+            paths.sort();
+        }
+        let mut kept: Vec<Fetched> = read_json(&self.metadata_path, FETCHED)?.unwrap_or_default();
+        kept.retain(|record| record.path != path);
+        if fetched.changes() > 0 {
+            kept.push(fetched.clone());
+        }
+        write_json(&self.metadata_path, FETCHED, &kept)?;
+        Ok(fetched)
     }
 
     /// Check out `paths` (every path when empty) from scratch: read each
@@ -1525,6 +1728,8 @@ impl ServerCheckout {
             self.remove_inverse_stage(PULL_STAGE)?;
             remove_json(&self.metadata_path, PULL_INTENT)?;
         }
+        // The base now holds every change a fetch found.
+        remove_json(&self.metadata_path, FETCHED)?;
         // A clean merge is an ordinary change once the base is the server's.
         let mut records = read_conflicts(&self.metadata_path)?;
         let before = records.len();
@@ -1660,28 +1865,6 @@ impl ServerCheckout {
             write_conflicts(&self.metadata_path, &records)?;
         }
         Ok(())
-    }
-
-    /// Replace `old` with `new` in a file's text, checking the file out first
-    /// when it is not. `old` must occur exactly once unless `all`.
-    pub fn edit(
-        &self,
-        caller: &Path,
-        input: &Path,
-        old: &str,
-        new: &str,
-        all: bool,
-    ) -> Result<usize> {
-        let path = repository_path(&self.root_path, caller, input)?;
-        let paths = self.checkout_paths()?;
-        if !paths.is_empty()
-            && !paths
-                .iter()
-                .any(|root| path == *root || path.starts_with(&format!("{root}/")))
-        {
-            self.pull(&[], &[path.clone()])?;
-        }
-        edit_text(&self.root_path, &path, old, new, all)
     }
 
     /// Send the working tree's changes, or those under `inputs`, as one

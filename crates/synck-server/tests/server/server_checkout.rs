@@ -81,13 +81,74 @@ async fn a_server_checkout_merges_commits_and_refuses_over_a_newer_change() {
     );
     assert_eq!(read(work.join("docs/plan.txt")), "Uno\ntwo\nTHREE\n");
 
-    // Widening keeps the edit; the pull merges it with the newer change.
-    ok(&work, token, &["pull", "--add", "other"]);
+    // Widening keeps the edit and merges it with the newer change.
+    ok(&work, token, &["checkout", "other"]);
     assert_eq!(read(work.join("other/notes.txt")), "elsewhere\n");
     assert_eq!(read(work.join("docs/plan.txt")), "Uno\ntwo\nTres\n");
     ok(&work, token, &["commit", "-m", "Spanish one"]);
     ok(&laptop, token, &["pull"]);
     assert_eq!(read(laptop.join("docs/plan.txt")), "Uno\ntwo\nTres\n");
+}
+
+#[tokio::test]
+async fn checkout_adds_a_path_and_fetch_lists_server_changes_without_writing() {
+    let fixture = fixture().await;
+    let token = &fixture.writer;
+    let laptop = fixture.clone("laptop", false);
+    std::fs::create_dir_all(laptop.join("docs")).unwrap();
+    std::fs::create_dir_all(laptop.join("other")).unwrap();
+    std::fs::write(laptop.join("docs/theirs.txt"), "one\n").unwrap();
+    std::fs::write(laptop.join("docs/both.txt"), "one\ntwo\nthree\n").unwrap();
+    std::fs::write(laptop.join("other/notes.txt"), "elsewhere\n").unwrap();
+    ok(&laptop, token, &["commit", "-m", "Add the files"]);
+    let work = fixture.parent.path().join("work");
+    let arguments = [
+        "checkout",
+        &fixture.url,
+        work.to_str().unwrap(),
+        "--include",
+        "other",
+        "--author",
+        "agent",
+    ];
+    ok(fixture.parent.path(), token, &arguments);
+    ok(&work, token, &["checkout", "docs"]);
+    assert_eq!(read(work.join("docs/theirs.txt")), "one\n");
+
+    std::fs::write(laptop.join("docs/theirs.txt"), "ONE\n").unwrap();
+    std::fs::write(laptop.join("docs/both.txt"), "one\ntwo\nTHREE\n").unwrap();
+    std::fs::write(laptop.join("docs/new.txt"), "new\n").unwrap();
+    std::fs::write(laptop.join("other/notes.txt"), "not fetched\n").unwrap();
+    ok(&laptop, token, &["commit", "-m", "Change docs"]);
+    std::fs::write(work.join("docs/both.txt"), "ONE\ntwo\nthree\n").unwrap();
+
+    let fetched = json(&work.join("docs"), token, &["fetch"]);
+    assert_eq!(
+        (
+            &fetched["path"],
+            &fetched["server"],
+            &fetched["both"],
+            &fetched["added"],
+            &fetched["removed"]
+        ),
+        (
+            &value!("docs"),
+            &value!(["docs/theirs.txt"]),
+            &value!(["docs/both.txt"]),
+            &value!(["docs/new.txt"]),
+            &value!([])
+        )
+    );
+    assert_eq!(read(work.join("docs/theirs.txt")), "one\n");
+    assert!(!work.join("docs/new.txt").exists());
+    assert_eq!(
+        json(&work, token, &["status"])["server_ahead"][0]["path"],
+        "docs"
+    );
+
+    ok(&work, token, &["pull"]);
+    assert_eq!(read(work.join("docs/both.txt")), "ONE\ntwo\nTHREE\n");
+    assert!(json(&work, token, &["status"])["server_ahead"].is_null());
 }
 
 #[tokio::test]

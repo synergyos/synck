@@ -233,25 +233,38 @@ enum Command {
         on_demand: bool,
     },
     /// Write the working files of a repository a sync server holds, without
-    /// its history.
+    /// its history; or, in a working tree, check out more of it.
     ///
-    /// URL is https://HOST/v2/repositories/REPO_ID, with the token in
-    /// SYNCK_TOKEN. A server checkout keeps only the state it last read and
-    /// trusts the server: status, diff, pull, commit, resolve, restore, edit,
-    /// versions and history work; commands that need the whole history
-    /// refuse. `synck clone URL` makes a complete copy instead. Each commit is
-    /// sent at once. To resume an interrupted checkout, repeat the command.
+    /// `checkout URL [DIR]`: URL is https://HOST/v2/repositories/REPO_ID,
+    /// with the token in SYNCK_TOKEN; DIR is a new or empty directory, the
+    /// current one by default. A server checkout keeps only the state it last
+    /// read and trusts the server: status, diff, fetch, pull, commit,
+    /// resolve, restore, versions and history work; commands that need the
+    /// whole history refuse. `synck clone URL` makes a complete copy instead.
+    /// Each commit is sent at once. To resume an interrupted checkout, repeat
+    /// the command.
+    ///
+    /// `checkout PATH...` in a working tree writes those repository paths as
+    /// well, keeping local changes.
     Checkout {
-        url: String,
-        /// New or empty directory; the current one by default.
-        directory: Option<PathBuf>,
+        /// URL [DIR], or repository paths.
+        #[arg(required = true, value_name = "URL [DIR] | PATH")]
+        targets: Vec<PathBuf>,
         /// Check out only this file or folder; repeat for more.
         #[arg(long = "include")]
         include: Vec<String>,
-        /// Name recorded on commits from the checkout.
+        /// Name recorded on commits from a new checkout.
         #[arg(long)]
-        author: String,
+        author: Option<String>,
     },
+    /// In a server checkout, list what changed on the server under PATH since
+    /// the last pull, without changing any file.
+    ///
+    /// PATH is a file or folder, from the current directory, which is the
+    /// default. Changes are listed as changed on the server only, changed
+    /// here too, and added or removed on the server; `status` then says the
+    /// server is ahead until a pull takes them in.
+    Fetch { path: Option<PathBuf> },
     /// Replace exact text in a working file, checking it out first if needed.
     ///
     /// `--old` must occur exactly once, or with `--all` at least once. The
@@ -273,10 +286,6 @@ enum Command {
         /// Then check out only these files and folders; repeat for more.
         #[arg(long = "include")]
         include: Vec<String>,
-        /// Then check out these files and folders as well; repeat for more.
-        /// Local changes may stay.
-        #[arg(long = "add", conflicts_with = "include")]
-        add: Vec<String>,
     },
     /// Send a clone's held commits to its origin or sync server, after pulling.
     Push {
@@ -1052,14 +1061,31 @@ async fn run(cli: Cli) -> Result<ExitCode, (LocalError, bool)> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Command::Checkout {
-        url,
-        directory,
+        targets,
         include,
         author,
     } = &cli.command
     {
-        let directory = directory.as_deref().unwrap_or(Path::new("."));
-        return server_checkout_cli::checkout(cli.json, url, directory, include, author);
+        let invalid = |message: &str| (LocalError::Invalid(message.into()), false);
+        let url = targets[0]
+            .to_str()
+            .filter(|text| text.starts_with("https://") || text.starts_with("http://"));
+        if let Some(url) = url {
+            let author = author
+                .as_deref()
+                .ok_or_else(|| invalid("a new checkout needs --author"))?;
+            let directory = match &targets[1..] {
+                [] => Path::new("."),
+                [directory] => directory.as_path(),
+                _ => return Err(invalid("checkout URL takes one directory")),
+            };
+            return server_checkout_cli::checkout(cli.json, url, directory, include, author);
+        }
+        if !include.is_empty() || author.is_some() {
+            return Err(invalid(
+                "checkout PATH adds paths to this working tree; --include and --author are for checkout URL",
+            ));
+        }
     }
     if let Some(root) =
         synck_local::server_checkout::discover(&current).map_err(|error| (error, false))?
@@ -2104,15 +2130,8 @@ async fn run_checkout(
             Ok(ExitCode::SUCCESS)
         }
         .await,
-        Command::Pull { include, add } => async {
+        Command::Pull { include } => async {
             let outcome = repository.pull().await.map_err(|error| (error, false))?;
-            if let Some(paths) = repository.checkout_paths().filter(|_| !add.is_empty()) {
-                let paths = paths.iter().chain(&add).cloned().collect::<Vec<_>>();
-                repository
-                    .set_checkout_paths(&paths)
-                    .await
-                    .map_err(|error| (error, false))?;
-            }
             if !include.is_empty() {
                 repository
                     .set_checkout_paths(&include)
@@ -2241,7 +2260,30 @@ async fn run_checkout(
             Ok(ExitCode::SUCCESS)
         }
         .await,
-        Command::Checkout { .. } => unreachable!("a checkout runs before any repository opens"),
+        Command::Checkout { targets, .. } => async {
+            let added = repository_paths(&targets).map_err(|error| (error, false))?;
+            if let Some(paths) = repository.checkout_paths() {
+                let paths = paths.iter().chain(&added).cloned().collect::<Vec<_>>();
+                repository
+                    .set_checkout_paths(&paths)
+                    .await
+                    .map_err(|error| (error, false))?;
+            }
+            print_outcome(
+                json,
+                json!({"checkout_paths": repository.checkout_paths()}),
+                format_args!("checked out {}", visible(&added.join(", "))),
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        .await,
+        Command::Fetch { .. } => Err((
+            LocalError::Invalid(
+                "synck fetch runs in a server checkout; in a clone, synck pull brings in the server's commits"
+                    .into(),
+            ),
+            false,
+        )),
         Command::Push { .. } => async {
             let outcome = repository.push().await.map_err(|error| (error, false))?;
             print_outcome(
@@ -3094,6 +3136,19 @@ async fn run_portable_item(command: &ItemCommand, tokens: &[String]) -> synck_lo
     }
 }
 
+/// The repository paths `checkout PATH...` names.
+fn repository_paths(targets: &[PathBuf]) -> synck_local::Result<Vec<String>> {
+    targets
+        .iter()
+        .map(|target| {
+            target
+                .to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| LocalError::Invalid("path is not valid Unicode".into()))
+        })
+        .collect()
+}
+
 fn uses_worktree(command: &Command) -> bool {
     matches!(command, Command::Diff { revisions } if revisions.is_empty())
         || matches!(
@@ -3111,6 +3166,7 @@ fn uses_worktree(command: &Command) -> bool {
                 | Command::RestoreTree { .. }
                 | Command::Pull { .. }
                 | Command::Push { .. }
+                | Command::Checkout { .. }
                 | Command::Edit { .. }
                 | Command::Duplicate { .. }
                 | Command::Adopt { .. }

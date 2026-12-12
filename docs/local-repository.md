@@ -162,7 +162,11 @@ keeps local changes, and then bases the tree on HEAD. `commit`, `revert`, `mv`,
 `recover` and `version restore` pull first, so commits that touch different
 files land from every working tree with no extra step; one that meets a file
 changed both here and in history stops with `CONFLICT` and the paths, having
-written nothing. `pull --include PATH` then changes the checked-out paths.
+written nothing. `pull --include PATH` then changes the checked-out paths;
+`checkout PATH...` checks out more paths, keeping local changes.
+`edit PATH --old TEXT --new TEXT [--all]` replaces exact text in one step,
+checking the file out first if needed; `--old` must occur once, or with
+`--all` at least once. A server checkout has no `edit`.
 
 ### Changed on both sides
 
@@ -337,12 +341,13 @@ files and folders. It keeps no history: only each file and folder as the
 server last served it, and the content of those versions, verified by hash. It
 trusts the server for everything else, which is why `synck clone` is the
 default way to work and this is not. To resume an interrupted checkout, repeat
-the same command.
+the same command. Edit the files with any tool.
 
 ```sh
 SYNCK_TOKEN=... synck checkout https://sync.example/v2/repositories/0190... work --include Drafts --author agent
 cd work
-synck edit Drafts/brief.txt --old "first draft" --new "second draft"
+synck checkout Briefs                # write Briefs as well
+synck fetch Drafts                   # what changed on the server, writing nothing
 synck commit -m "Revise the brief"   # one proposal, sent at once
 ```
 
@@ -352,12 +357,29 @@ synck commit -m "Revise the brief"   # one proposal, sent at once
 - `pull` reads the server's changes since the last read and merges them with
   local changes as a clone's pull does: text three ways, other files with a
   `~theirs` copy, and a move or delete against an edit stops with `CONFLICT`.
-  `resolve` marks a conflict done. `pull --add PATH` writes more paths and may
-  run with local changes; `pull --include PATH` replaces the paths and needs a
-  clean working tree. When the server answers that what the token may read
+  `resolve` marks a conflict done. `pull --include PATH` replaces the paths
+  and needs a clean working tree. When the server answers that what the token may read
   changed (`STATE_RESET`), `pull` reads the paths again from the start: files
   no longer served are removed, newly readable ones written, and a file no
   longer served that has local changes stays as a new file, listed in `kept`.
+- `checkout PATH...`, inside the checkout, writes those repository paths as
+  well and follows them; it may run with local changes. It reads every
+  followed path again from the start, so it also takes in the server's changes
+  to them, as `pull` does. A path already checked out changes nothing.
+- `fetch [PATH]` lists what changed on the server under a file or folder
+  (from the current directory, which is the default) since the last pull,
+  reading only that subtree, and changes no file. Each change is in one group:
+  changed on the server only (`server`; a pull applies it), changed here too
+  (`both`; a pull merges it or stops with `CONFLICT`), or added or removed on
+  the server (`added`, `removed`; moved out of the path counts as removed). A
+  path is where the item is here, or for an addition where the server put it.
+  `--json` prints `path` (empty for the whole checkout), `base` (the sequence
+  the checkout is at), `through` (the server's), `fetched_at` and the four
+  lists. `status` then says the server is ahead under that path
+  (`server_ahead` in `--json`, the same records) until a pull takes the
+  changes in. When the server answers that what the token may read changed,
+  `fetch` fails with `SERVER` and status `STATE_RESET`: `pull` reads the paths
+  again.
 - `commit -m MSG` sends one commit at once, based on the versions last read.
   If the server has a newer version of an item it changes, the commit is
   refused (`CONFLICT`, listing the paths) and nothing here changes: `pull`,
@@ -366,9 +388,6 @@ synck commit -m "Revise the brief"   # one proposal, sent at once
   under the same operation ID; `status` shows it as `pending_commit`.
 - `restore PATH` puts back the version last read, or with `--item-seq` an
   older one; `versions` and `history` read a file's history from the server.
-- `edit PATH --old TEXT --new TEXT [--all]` replaces exact text in one step,
-  writing the file first if the checkout does not hold it. `--old` must occur
-  once, or with `--all` at least once. It works in any working tree.
 - `log`, `show`, `compare`, `diff A B`, `restore-tree`, `revert`, `recover`,
   `deleted`, `export`, `fsck`, `archive` and the other history commands refuse
   and point to `synck clone`.
@@ -379,8 +398,8 @@ The checkout's state is in `.synck`: `config.json` (`"kind":
 versions last read in
 `repository.local.sqlite3` (tables `local_checkout_items`, `local_checkout_roots`
 and `local_checkout_position`; unlike a clone's, not rebuilt from history),
-their content in `objects/`, and while unfinished `pull.json` or
-`commit.json`. A pull writes its files from content already fetched, so one cut
+their content in `objects/`, what `fetch` found in `fetched.json`, and while
+unfinished `pull.json` or `commit.json`. A pull writes its files from content already fetched, so one cut
 off is finished by the next command without the server. Folders above the
 included paths are kept as they were when the path was added.
 

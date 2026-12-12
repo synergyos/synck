@@ -175,7 +175,9 @@ cannot be read this way. The reading code is `synck_local::remote_read`.
 history ([server checkouts](local-repository.md#server-checkouts-working-files-without-history)):
 it follows its paths through rooted `/state` reads, resolves them with
 `/paths`, reads file versions with `/items/histories`, fetches content with
-`/objects` and commits through `/proposals`. It needs protocol 3.
+`/objects` and commits through `/proposals`. `synck fetch PATH` reads only
+that path's subtree, rooted at its item, from the checkout's sequence. It
+needs protocol 3.
 
 ## History and leases
 

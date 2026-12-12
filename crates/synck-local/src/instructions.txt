@@ -132,8 +132,9 @@ review and commit the result when wanted. restore-tree discards every working
 change; with a revision it writes that commit's tree, which status then shows as
 changes against HEAD. Plain restore-tree returns; commit rolls back to it. Revert/recover require a clean tree.
 Revert accepts filesystem commits; mixed typed-item commits are refused atomically.
-Widen sparse checkout selection before operating outside it. Every command
-accepts --json and prints one machine-readable document, including commit IDs.
+Widen sparse checkout selection (synck checkout <path>...) before operating
+outside it. Every command accepts --json and prints one machine-readable
+document, including commit IDs.
 
 VERIFY, STORE AND COPY
 

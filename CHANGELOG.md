@@ -11,6 +11,20 @@ reads only its own repository format; see [Format and compatibility](docs/format
   report itself is unchanged.
 - `clone` and `checkout` print Windows destinations as `D:\...` instead of
   `\\?\D:\...`.
+- `synck checkout PATH...` inside a working tree checks out those paths as
+  well, keeping local changes; `synck checkout URL [DIR]` still makes a new
+  server checkout. `pull --add` is removed: use `checkout PATH...`.
+  `pull --include` stays, since it replaces the checked-out paths.
+- `synck fetch [PATH]` in a server checkout lists what changed on the server
+  under a file or folder since the last pull, from a state read rooted
+  there, and changes no file: changed on the server only, changed here too,
+  and added or removed. `status` then reports the server ahead under that
+  path (`server_ahead` in `--json`) until a pull. What it found is kept in
+  `.synck/fetched.json`; the local database schema is unchanged.
+- A server checkout no longer runs `synck edit`, and
+  `ServerCheckout::edit` is removed; agents edit the files with their own
+  tools. `ServerCheckout::pull` takes only `include`; `ServerCheckout::add`
+  and `ServerCheckout::fetch` are new. `synck edit` still works in a clone.
 
 ## 0.6.0
 
