@@ -990,7 +990,9 @@ answers every message. In an `AGENT` chat, `assistant_id` is the principal
 key of the identity the AI acts as, such as `user:<tenant_id>:<user_id>` for
 a person's own agent or for an agent user, so the record says who spoke
 wherever it is read. It never changes; how each turn was answered (provider,
-model, reasoning) is in that message's `revision`. `ASSISTANT_DIRECT` is one
+model, reasoning) is in that message's `revision`. A message a host sends on a
+schedule or event, not typed by a person, is committed as `trigger:<trigger_id>`;
+a reader shows that author as the sender like any other. `ASSISTANT_DIRECT` is one
 person and an assistant, kept for the chats that already use it.
 
 A CHAT's map holds, beside `title`, these keys of the CHAT family:
@@ -1053,7 +1055,7 @@ by `item_seq`. The map holds:
 | --- | --- |
 | `ai_run_id` | The turn that called it: nonempty string |
 | `tool` | Nonempty string |
-| `where` | `box`, or the ID of the device it ran on: nonempty string |
+| `where` | `box`, `host` (run by the host outside the box), or the ID of the device it ran on: nonempty string |
 | `kind` | `READ` or `WRITE` |
 | `state` | `RUNNING` or `WAITING` (for approval) when created; later `APPROVED`, `REFUSED`, `COMPLETED` or `FAILED` |
 | `error_code`, `error_message` | String, only when `FAILED`; optional |
