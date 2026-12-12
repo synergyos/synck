@@ -35,9 +35,16 @@ pub fn synck_binary() -> &'static Path {
             .and_then(|name| name.to_str())
             .unwrap();
         let profile = if profile == "debug" { "dev" } else { profile };
-        let output = Command::new(env!("CARGO"))
-            .args(["build", "--locked", "--message-format=json", "--profile"])
-            .arg(profile)
+        let mut build = Command::new(env!("CARGO"));
+        build.args(["build", "--locked", "--message-format=json", "--profile"]);
+        build.arg(profile);
+        // Cargo replaces <target>/<profile>/synck.exe on every build, which
+        // Windows refuses while a monitor started by another test runs it.
+        if cfg!(windows) {
+            let target = executable.ancestors().nth(3).unwrap();
+            build.arg("--target-dir").arg(target.join("synck-client"));
+        }
+        let output = build
             .arg("--manifest-path")
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
