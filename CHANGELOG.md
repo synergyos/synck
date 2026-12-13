@@ -48,6 +48,14 @@ reads only its own repository format; see [Format and compatibility](docs/format
   folder it answers with a bare entry (`changed_seq` 0) as no longer served
   (`ServerCheckout::missing_paths`). A `fetch` that finds nothing says
   there is nothing new since the last pull.
+- Repository copies take one path from a folder or a sync server:
+  `synck repository export DEST [--path SOURCE]` and `synck repository
+  import SOURCE DEST`, each with `--only history|objects`. `synck archive`
+  and `synck repository archive` are removed; use `repository export`.
+  `Repository::archive_complete` is now `Repository::copy_to` with a
+  `CopyPart`. A program copies from its own storage with
+  `portable::copy_repository` and a `Source`. A copy no longer carries
+  federation domain cursors, which no local repository writes.
 
 ## 0.6.0
 

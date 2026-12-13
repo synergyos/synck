@@ -302,7 +302,6 @@ pub(super) fn run(
         Command::Fsck { .. } => return history_only("fsck"),
         Command::Storage { .. } => return history_only("storage"),
         Command::Gc => return history_only("gc"),
-        Command::Archive { .. } => return history_only("archive"),
         Command::Duplicate { .. } => return history_only("duplicate"),
         Command::Adopt { .. } => return history_only("adopt"),
         Command::Version { .. } => return history_only("version"),

@@ -3113,7 +3113,7 @@ impl PortableRepository {
                 generation: Uuid::now_v7(),
             },
         };
-        copy_into(
+        copy_repository(
             &LocalSource(self),
             &identity,
             self.config.encrypted,
@@ -3380,7 +3380,7 @@ pub async fn copy_remote_repository(
     part: CopyPart,
 ) -> Result<()> {
     let (_, remote, capabilities) = crate::remote::connect(url, token)?;
-    copy_into(
+    copy_repository(
         &remote,
         &capabilities.latest.repository,
         capabilities.encrypted,
@@ -3396,8 +3396,8 @@ pub async fn copy_remote_repository(
 /// as a follower into the absent `destination`. It keeps the source's
 /// generation, positions, acceptance times and checkpoints. An encrypted
 /// repository is copied as stored: its keys belong to the product profile
-/// and are not copied.
-async fn copy_into(
+/// and are not copied. `identity` is the history the source publishes.
+pub async fn copy_repository(
     source: &impl crate::remote::Source,
     identity: &RepositoryIdentity,
     encrypted: bool,

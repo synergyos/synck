@@ -482,14 +482,6 @@ enum Command {
     },
     /// Remove stored content that no commit refers to.
     Gc,
-    /// Write a verified copy of this repository to a new directory.
-    Archive {
-        /// New directory to write; it must not exist.
-        destination: PathBuf,
-        /// Storage layout of the copy; the repository's own by default.
-        #[arg(long, value_parser = parse_storage_mode)]
-        storage_mode: Option<synck_local::StorageMode>,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -542,6 +534,22 @@ enum PortableCommand {
     /// The source may be a sync server's repository URL, with a read token in
     /// SYNCK_TOKEN; an encrypted repository is copied as stored, without keys.
     /// An interrupted copy resumes when run again.
+    /// Write a verified copy of a repository to a new directory, as a follower.
+    Export {
+        /// New directory to write; it must not exist, except with
+        /// `--only objects`.
+        destination: PathBuf,
+        /// Repository to copy; it is never changed.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Storage layout of the copy; the repository's own by default.
+        #[arg(long, value_parser = parse_storage_mode)]
+        storage_mode: Option<synck_local::StorageMode>,
+        /// `history`: history and metadata without file content.
+        /// `objects`: the content an existing copy lacks, into it.
+        #[arg(long, value_parser = parse_copy_part)]
+        only: Option<synck_local::portable::CopyPart>,
+    },
     Import {
         /// Repository directory to copy, or a sync server's
         /// https://HOST/v2/repositories/REPO_ID (http:// only to this
@@ -2453,22 +2461,6 @@ async fn run_checkout(
             Ok(ExitCode::SUCCESS)
         }
         .await,
-        Command::Archive {
-            destination,
-            storage_mode,
-        } => async {
-            repository
-                .archive_complete(&destination, storage_mode)
-                .await
-                .map_err(|error| (error, false))?;
-            print_outcome(
-                json,
-                json!({"archived": destination}),
-                format_args!("archived {}", destination.display()),
-            );
-            Ok(ExitCode::SUCCESS)
-        }
-        .await,
     }
 }
 
@@ -2800,6 +2792,34 @@ async fn run_portable(command: &PortableCommand, tokens: &[String]) -> synck_loc
                 "{}",
                 json!({"schema_version":1,"repo_id":repository.repository_id(),"checkout_paths":repository.checkout_paths()})
             );
+            Ok(())
+        }
+        .await,
+        PortableCommand::Export {
+            destination,
+            path,
+            storage_mode,
+            only,
+        } => async {
+            let part = only.unwrap_or_default();
+            // A working repository finishes an interrupted checkout first, and
+            // a local clone's history lives in its origin.
+            if path.join(".synck/checkout.json").exists() {
+                let mut repository = open_waiting_async(|| Repository::discover(path)).await?;
+                repository.set_agent_lock_tokens(tokens)?;
+                repository.copy_to(destination, *storage_mode, part).await?;
+            } else {
+                let mut repository = open_waiting(|| PortableRepository::open_for_read(path))?;
+                repository.set_agent_lock_tokens(tokens)?;
+                repository
+                    .copy_to(
+                        destination,
+                        storage_mode.unwrap_or(repository.storage_mode()),
+                        part,
+                    )
+                    .await?;
+            }
+            println!("{}", json!({"schema_version":1,"exported":destination}));
             Ok(())
         }
         .await,

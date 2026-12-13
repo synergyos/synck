@@ -350,7 +350,7 @@ fn copy_survives(args: &[&str]) {
 #[test]
 #[ignore = "kills a real process at every mutation"]
 fn archive_survives_a_kill_at_every_mutation() {
-    copy_survives(&["archive", "../copy"]);
+    copy_survives(&["repository", "export", "../copy"]);
 }
 
 #[test]

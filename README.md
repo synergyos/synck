@@ -73,7 +73,7 @@ private text and metadata include a random salt. `synck fsck`
   checks history/checkpoints and available objects, reporting absent payloads
   separately from corruption.
 - **Complete, self-contained archives.** A complete archive holds its history
-  and every byte that history refers to. Thin repositories may lack payloads. `synck archive` writes a verified copy
+  and every byte that history refers to. Thin repositories may lack payloads. `synck repository export` writes a verified copy
   that opens with this tool alone.
 
 ### Working from several places

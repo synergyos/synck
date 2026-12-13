@@ -400,7 +400,7 @@ synck commit -m "Revise the brief"   # one proposal, sent at once
 - `restore PATH` puts back the version last read, or with `--item-seq` an
   older one; `versions` and `history` read a file's history from the server.
 - `log`, `show`, `compare`, `diff A B`, `restore-tree`, `revert`, `recover`,
-  `deleted`, `export`, `fsck`, `archive` and the other history commands refuse
+  `deleted`, `export`, `fsck` and the other history commands refuse
   and point to `synck clone`.
 
 The checkout's state is in `.synck`: `config.json` (`"kind":
@@ -532,7 +532,7 @@ A clone is another working tree of a repository on the same machine. Its
 or objects: it reads the origin's `repository.sqlite3`, `objects/` and
 `object-store.sqlite3` in place, holding the origin's `lock` while it does.
 A clone is not a repository a reader can open on its own, and it cannot be
-copied or cloned; archive it to get a repository.
+copied or cloned; `synck repository export` gives a repository.
 
 A held clone (`"hold": true`) also has its own `repository.sqlite3`: a copy of
 the origin's history made when it was cloned, with its unpushed commits after
@@ -597,7 +597,7 @@ storage, and `gc` removes unreferenced content. Reachability includes all retain
 revisions and ref events, not just current heads. These commands do not erase
 referenced content or rewrite history.
 
-`archive DEST` creates a verified complete portable copy, excluding working files
+`repository export DEST` creates a verified complete portable copy, excluding working files
 and caches. Missing referenced objects prevent a complete archive. Imported
 copies and sparse checkout behavior are described in
 [portable repositories](portable-repository.md). For direct save APIs, base

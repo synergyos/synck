@@ -416,7 +416,7 @@ fn coordination_survives_cache_rebuild_and_is_excluded_from_archives() {
     let archive = output.path().join("archive");
     let out = Command::new(env!("CARGO_BIN_EXE_synck"))
         .current_dir(root)
-        .args(["archive", archive.to_str().unwrap()])
+        .args(["repository", "export", archive.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -500,7 +500,7 @@ fn exports_and_archives_cannot_fill_another_agents_reserved_destination() {
     for arguments in [
         vec!["export", "file.txt", "reserved.txt"],
         vec!["export-tree", "HEAD", "reserved-tree"],
-        vec!["archive", "reserved-copy"],
+        vec!["repository", "export", "reserved-copy"],
         vec!["item", "export", &item, "reserved.txt", "--path", "."],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_synck"))

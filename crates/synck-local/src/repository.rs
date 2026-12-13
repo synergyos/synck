@@ -558,15 +558,18 @@ impl Repository {
         }
     }
 
-    pub async fn archive_complete(
+    /// Copy `part` of this repository into `destination`, as `synck
+    /// repository export` does; see `PortableRepository::copy_to`.
+    pub async fn copy_to(
         &self,
         destination: &Path,
         mode: Option<StorageMode>,
+        part: crate::portable::CopyPart,
     ) -> Result<()> {
         self.recover_current().await?;
         let portable = self.portable_view()?;
         portable
-            .archive_with_mode(destination, mode.unwrap_or(portable.storage_mode()))
+            .copy_to(destination, mode.unwrap_or(portable.storage_mode()), part)
             .await
     }
 

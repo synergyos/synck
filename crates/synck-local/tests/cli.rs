@@ -50,7 +50,7 @@ fn long_paths_survive_commit_rename_and_checkout() {
     let archive = temporary.path().join("archive");
     let copy = temporary.path().join("copy");
     for (cwd, args) in [
-        (root.as_path(), vec!["archive", archive.to_str().unwrap()]),
+        (root.as_path(), vec!["repository", "export", archive.to_str().unwrap()]),
         (
             temporary.path(),
             vec![
@@ -2900,7 +2900,7 @@ fn cli_mv_preserves_document_history() {
     let archive = recovery.path().join("archive");
     let restored = recovery.path().join("restored");
     assert!(
-        synck(temporary.path(), &["archive", archive.to_str().unwrap()])
+        synck(temporary.path(), &["repository", "export", archive.to_str().unwrap()])
             .status
             .success()
     );
@@ -3564,7 +3564,7 @@ fn commit_format_limits_survive_portable_writes_copy_and_fsck() {
     let copy = temp.path().join("copy");
     for args in [
         vec!["fsck"],
-        vec!["archive", archive.to_str().unwrap()],
+        vec!["repository", "export", archive.to_str().unwrap()],
         vec![
             "repository",
             "import",

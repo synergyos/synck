@@ -475,13 +475,19 @@ impl Remote {
     }
 }
 
-/// An HTTPS clone's own history and content store.
-/// Where a copy reads published history and objects: a sync server, or a
-/// repository on this machine read in place.
-pub(crate) trait Source {
-    async fn history(&self, request: &HistoryRequest) -> Result<HistoryPage>;
+/// Where a copy reads published history and objects: a sync server, a
+/// repository on this machine read in place, or a server's own storage.
+/// The copy verifies every page and every object against its ID, so a
+/// source is trusted for nothing.
+pub trait Source {
+    /// One page of published history, as protocol 2 serves it.
+    fn history(
+        &self,
+        request: &HistoryRequest,
+    ) -> impl std::future::Future<Output = Result<HistoryPage>>;
 
     /// Each of `ids`' exact bytes, in order, handed to `each` with its size.
+    /// A source that lacks one fails the call.
     fn get_objects(
         &self,
         ids: &[ObjectId],
@@ -503,6 +509,7 @@ impl Source for Remote {
     }
 }
 
+/// An HTTPS clone's own history and content store.
 pub(crate) struct Store<'a> {
     root: &'a Path,
     storage: SqliteStorage,

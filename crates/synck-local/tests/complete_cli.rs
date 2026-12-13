@@ -80,7 +80,7 @@ fn init_history_maintenance_and_copy_work_in_both_modes() {
         let archive = temp.path().join("archive");
         run(
             &root,
-            &["archive", archive.to_str().unwrap(), "--storage-mode", mode],
+            &["repository", "export", archive.to_str().unwrap(), "--storage-mode", mode],
         );
         let imported = temp.path().join("imported");
         run(
@@ -1429,7 +1429,7 @@ async fn imported_checkout_replays_moved_and_deleted_file_content_heads() {
     fs::remove_file(root.join("deleted.txt")).unwrap();
     repo.commit("delete").await.unwrap();
     let archive = temp.path().join("archive");
-    repo.archive_complete(&archive, None).await.unwrap();
+    repo.archive(&archive).await.unwrap();
     drop(repo);
     let mut copy = PortableRepository::open(&archive).unwrap();
     copy.enable_checkout("tester", &[]).await.unwrap();

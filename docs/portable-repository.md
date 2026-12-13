@@ -39,8 +39,10 @@ synck repository checkout ./my-copy --author "Alex"
 
 `repository import SOURCE DESTINATION` copies a repository on this machine, or
 one a [sync server](https://github.com/synergyos/synckhub/blob/dev/docs/community-server.md)
-serves, into a new directory as a follower. `synck archive DESTINATION` is the
-same copy of the current repository. Every copy takes the same path: the
+serves, into a new directory as a follower. `repository export DESTINATION
+[--path SOURCE]` is the same copy, read from a repository on this machine,
+including a working repository or a local clone. Every copy takes the same
+path: the
 source's published history is read as protocol 2 pages, each page is verified,
 each commit is replayed, and every object it names is copied as stored and
 checked against its ID. The copy keeps the source's history exactly: its
@@ -59,6 +61,11 @@ overwritten. After an interruption, run the same command again to resume.
   ID and generation) the content its history names and it lacks, each object
   verified and stored on its own. A later run copies only what is still
   missing. History and objects may come from different sources.
+
+A program copies from its own storage with
+`synck_local::portable::copy_repository` and an implementation of
+`synck_local::Source`: history pages as protocol 2 serves them, and objects by
+ID. The copy verifies both, so the source is trusted for nothing.
 
 Without `--only` the copy is complete: a source that lacks an object history
 names fails the copy. WHOLE_FILE stores one object per file; CHUNKED stores
