@@ -7,7 +7,7 @@ pub mod schema;
 mod state;
 mod storage;
 
-pub use connection::{keep_wal_on_close, open_connection};
+pub use connection::{file_identity, keep_wal_on_close, open_connection};
 pub use metadata::MetadataReader;
 pub use state::SqliteStateStore;
 pub use storage::{

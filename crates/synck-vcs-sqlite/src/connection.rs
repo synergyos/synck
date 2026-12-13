@@ -44,6 +44,26 @@ pub fn open_connection(path: impl AsRef<Path>, flags: OpenFlags) -> rusqlite::Re
     Ok(connection)
 }
 
+/// The file `path` names now. A connection kept open stays with the file it
+/// opened; when the path names another one (its directory moved, a new
+/// repository made in its place), the keeper must open the path again, or
+/// its reads disagree with connections opened by path. Always `None` on
+/// Windows, which cannot move or replace a file a connection holds open.
+pub fn file_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Leave committed WAL frames for the next connection instead of checkpointing
 /// when the last connection closes. A command opens and closes a repository
 /// database many times, and each closing checkpoint costs two more full flushes.

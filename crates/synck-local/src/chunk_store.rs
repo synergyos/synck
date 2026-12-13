@@ -10,7 +10,7 @@ use fastcdc::v2020::{FastCDC, Normalization};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use synck_vcs::types::{ObjectId, RepoId};
-use synck_vcs_sqlite::{keep_wal_on_close, open_connection};
+use synck_vcs_sqlite::{file_identity, keep_wal_on_close, open_connection};
 
 use crate::error::{LocalError, Result};
 use crate::repository::{is_link_or_reparse, sync_directory, sync_file};
@@ -78,20 +78,26 @@ pub struct ChunkStore {
     /// small blob's query. Each is held for one call. A value shared by
     /// threads runs their calls one at a time, so parallel writers each use
     /// their own value.
-    reader: Mutex<Option<Connection>>,
-    writer: Mutex<Option<Connection>>,
+    reader: Mutex<KeptSlot>,
+    writer: Mutex<KeptSlot>,
 }
 
+/// A kept connection and the file its path named when it opened
+/// (`file_identity`).
+type KeptSlot = Option<(Connection, Option<(u64, u64)>)>;
+
 /// A kept connection while one call holds it (`ChunkStore::kept`).
-struct Kept<'a>(MutexGuard<'a, Option<Connection>>);
+struct Kept<'a>(MutexGuard<'a, KeptSlot>);
 
 impl std::ops::Deref for Kept<'_> {
     type Target = Connection;
 
     fn deref(&self) -> &Connection {
-        self.0
+        &self
+            .0
             .as_ref()
             .expect("a kept connection is opened before use")
+            .0
     }
 }
 
@@ -156,34 +162,37 @@ impl ChunkStore {
     /// The connection kept in `slot`, opened by `open` on first use. Every
     /// write through it ends its transaction, by commit or rollback, before
     /// it returns. A call that panicked dropped its statements, so the lock's
-    /// poison is ignored.
-    fn kept(
-        slot: &Mutex<Option<Connection>>,
+    /// poison is ignored. When the path names another file than the one it
+    /// opened, it opens the path again.
+    fn kept<'a>(
+        &self,
+        slot: &'a Mutex<KeptSlot>,
         open: impl FnOnce() -> Result<Connection>,
-    ) -> Result<Kept<'_>> {
+    ) -> Result<Kept<'a>> {
         let mut kept = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let identity = file_identity(&self.path);
+        if kept.as_ref().is_some_and(|(_, opened)| *opened != identity) {
+            *kept = None;
+        }
         if kept.is_none() {
-            *kept = Some(open()?);
+            *kept = Some((open()?, identity));
         }
         Ok(Kept(kept))
     }
 
     fn reader_connection(&self) -> Result<Kept<'_>> {
-        Self::kept(&self.reader, || self.open_readonly())
+        self.kept(&self.reader, || self.open_readonly())
     }
 
     fn writer_connection(&self) -> Result<Kept<'_>> {
-        Self::kept(&self.writer, || self.open_writable())
+        self.kept(&self.writer, || self.open_writable())
     }
 
-    /// Keep `connection`, already open on this store, as the reader.
-    pub(crate) fn keep_reader(&self, connection: Connection) {
-        *self
-            .reader
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(connection);
+    /// Open the reader now and keep it.
+    pub(crate) fn open_reader(&self) -> Result<()> {
+        self.reader_connection().map(drop)
     }
 
     pub(crate) fn path(&self) -> &Path {

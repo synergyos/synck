@@ -36,16 +36,22 @@ struct AppendMetrics {
     descendant_batches: Vec<(usize, usize)>,
 }
 
+/// A kept connection and the file its path named when it opened
+/// (`file_identity`).
+type Kept = Option<(Connection, Option<(u64, u64)>)>;
+
 /// The kept read connection while one read holds it (`SqliteStorage::reader`).
-struct Reader<'a>(MutexGuard<'a, Option<Connection>>);
+struct Reader<'a>(MutexGuard<'a, Kept>);
 
 impl Deref for Reader<'_> {
     type Target = Connection;
 
     fn deref(&self) -> &Connection {
-        self.0
+        &self
+            .0
             .as_ref()
             .expect("the reader is opened before it is handed out")
+            .0
     }
 }
 
@@ -62,7 +68,7 @@ pub struct SqliteStorage {
     /// a query on an open connection microseconds. Shared by clones. WAL
     /// lets it read while another connection writes, and each statement
     /// outside a transaction sees the latest commit.
-    reader: Arc<Mutex<Option<Connection>>>,
+    reader: Arc<Mutex<Kept>>,
     #[cfg(test)]
     append_metrics: Arc<Mutex<AppendMetrics>>,
 }
@@ -259,14 +265,22 @@ impl SqliteStorage {
     /// The kept read connection (`reader`), opened on first use. Held for
     /// one read; a read must not start another read while it holds it. A
     /// read that panicked left the connection usable: its statements were
-    /// dropped, so the lock's poison is ignored.
+    /// dropped, so the lock's poison is ignored. When the path names another
+    /// file than the one it opened, it opens the path again.
     fn reader(&self) -> Result<Reader<'_>, StorageError> {
         let mut reader = self
             .reader
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let identity = crate::connection::file_identity(&self.path);
+        if reader
+            .as_ref()
+            .is_some_and(|(_, opened)| *opened != identity)
+        {
+            *reader = None;
+        }
         if reader.is_none() {
-            *reader = Some(self.open_readonly()?);
+            *reader = Some((self.open_readonly()?, identity));
         }
         Ok(Reader(reader))
     }

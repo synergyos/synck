@@ -484,7 +484,7 @@ impl Repository {
             StorageMode::Chunked => {
                 // Open the kept reader first: the recovery's writer then reuses
                 // its WAL index instead of building one that closes with it.
-                object_store.keep_reader(object_store.open_readonly()?);
+                object_store.open_reader()?;
                 object_store.recover_incomplete()?;
             }
         }
