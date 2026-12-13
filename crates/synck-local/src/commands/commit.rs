@@ -707,6 +707,8 @@ impl Repository {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let failed = std::sync::atomic::AtomicBool::new(false);
         let capture = || -> Result<Vec<(&'a str, ObjectId)>> {
+            // Its own store: a shared one would write one file at a time.
+            let store = self.new_object_store();
             let mut captured = Vec::new();
             loop {
                 let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -723,6 +725,7 @@ impl Repository {
                         digest,
                         size,
                         base,
+                        &store,
                     );
                     match result {
                         Ok(blob_id) => captured.push((path, blob_id)),

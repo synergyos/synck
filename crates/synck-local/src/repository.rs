@@ -362,6 +362,8 @@ pub struct Repository {
     /// past the checkpoint threshold was copied again on every transaction and
     /// never restarted. Every transaction opens its own connection.
     _keep_open: Vec<std::sync::Mutex<Connection>>,
+    /// The object store; a chunked one keeps its reader open from `open`.
+    object_store: ChunkStore,
 }
 
 impl Repository {
@@ -468,7 +470,7 @@ impl Repository {
             LocalError::Integrity(format!("cannot read Core VCS schema: {error}"))
         })?;
         initialize_checkout_schema(&local)?;
-        let mut keep_open = vec![
+        let keep_open = vec![
             std::sync::Mutex::new(history),
             std::sync::Mutex::new(local.open_readonly()?),
         ];
@@ -480,8 +482,10 @@ impl Repository {
                 validate_optional_object_store_path(object_store.path())?;
             }
             StorageMode::Chunked => {
+                // Open the kept reader first: the recovery's writer then reuses
+                // its WAL index instead of building one that closes with it.
+                object_store.keep_reader(object_store.open_readonly()?);
                 object_store.recover_incomplete()?;
-                keep_open.push(std::sync::Mutex::new(object_store.open_readonly()?));
             }
         }
 
@@ -507,6 +511,7 @@ impl Repository {
             repo,
             storage_mode,
             _keep_open: keep_open,
+            object_store,
         };
         // Publish whatever was accepted before this command, then decide whether
         // this working tree is at HEAD. Nothing appended before now is its own.
@@ -611,6 +616,7 @@ impl Repository {
             Storage::new(Arc::new(storage.clone())),
             CoreConfig::default(),
         );
+        let object_store = ChunkStore::new(metadata_path.join(OBJECT_STORE_FILE), &config.repo_id);
         let repository = Self {
             agent_lock_tokens: Vec::new(),
             root_path,
@@ -628,6 +634,7 @@ impl Repository {
             repo,
             storage_mode,
             _keep_open: Vec::new(),
+            object_store,
         };
         repository.load_baseline()?;
         Ok(repository)
@@ -890,7 +897,13 @@ impl Repository {
         Ok(())
     }
 
-    pub(crate) fn object_store(&self) -> ChunkStore {
+    pub(crate) fn object_store(&self) -> &ChunkStore {
+        &self.object_store
+    }
+
+    /// A new value of the object store, with connections of its own, for a
+    /// thread that writes beside others or a reader that owns its store.
+    pub(crate) fn new_object_store(&self) -> ChunkStore {
         ChunkStore::new(
             self.store_path.join(OBJECT_STORE_FILE),
             self.config.repo_id(),

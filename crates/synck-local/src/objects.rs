@@ -7,7 +7,7 @@ use cap_std::fs::OpenOptions;
 use sha2::{Digest, Sha256};
 use synck_vcs::types::ObjectId;
 
-use crate::chunk_store::{ChunkReader, StorageMode};
+use crate::chunk_store::{ChunkReader, ChunkStore, StorageMode};
 use crate::error::{IoContext, LocalError, Result};
 use crate::ooxml::{OoxmlKind, chunk_region_lengths};
 use crate::repository::{
@@ -70,11 +70,12 @@ impl Repository {
             expected_size,
             true,
             None,
+            self.object_store(),
         )
     }
 
     /// `base` is the file's previous version, which new content is stored
-    /// against.
+    /// against. `store` is this thread's object store (`new_object_store`).
     pub(crate) fn install_object_before_commit(
         &self,
         relative: &Path,
@@ -82,6 +83,7 @@ impl Repository {
         expected_digest: &str,
         expected_size: u64,
         base: Option<&ObjectId>,
+        store: &ChunkStore,
     ) -> Result<ObjectId> {
         self.install_object_from_inner(
             self.root(),
@@ -91,6 +93,7 @@ impl Repository {
             expected_size,
             false,
             base,
+            store,
         )
     }
 
@@ -112,6 +115,7 @@ impl Repository {
         expected_size: u64,
         checkpoint_chunk_store: bool,
         base: Option<&ObjectId>,
+        store: &ChunkStore,
     ) -> Result<ObjectId> {
         let mut source_options = OpenOptions::new();
         source_options.read(true).follow(FollowSymlinks::No);
@@ -137,14 +141,13 @@ impl Repository {
         };
         let mut source = source;
         std::io::Seek::rewind(&mut source).at("rewind capture source", display)?;
-        let store = self.object_store();
         let captured = crate::raw_object::capture(
             source,
             expected_size,
             regions,
             &self.store_path().join("objects"),
             &self.store_path().join("tmp"),
-            (self.storage_mode() == StorageMode::Chunked).then_some(&store),
+            (self.storage_mode() == StorageMode::Chunked).then_some(store),
             checkpoint_chunk_store,
             base,
         )?;
@@ -172,6 +175,9 @@ impl Repository {
         size: u64,
         target: &mut W,
     ) -> Result<()> {
+        if self.storage_mode() == StorageMode::Chunked {
+            return self.object_store().copy_blob(blob_id, size, target);
+        }
         let actual = self.portable_view()?.copy_stored_object(blob_id, target)?;
         if actual != size {
             return Err(LocalError::Integrity("decoded object size mismatch".into()));
@@ -182,7 +188,7 @@ impl Repository {
     /// Use one reader for many blobs, as diff and tree export do.
     pub(crate) fn blob_reader(&self) -> Result<BlobReader<'_>> {
         Ok(match self.storage_mode() {
-            StorageMode::Chunked => BlobReader::Chunked(self.object_store().reader()?),
+            StorageMode::Chunked => BlobReader::Chunked(self.new_object_store().reader()?),
             StorageMode::WholeFile => BlobReader::WholeFile(self),
         })
     }

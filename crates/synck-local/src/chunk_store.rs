@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufReader, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use fastcdc::v2020::{FastCDC, Normalization};
@@ -22,6 +22,10 @@ thread_local! {
 
 /// The chunk store's file name in `.synck`.
 pub const OBJECT_STORE_FILE: &str = "object-store.sqlite3";
+/// Blobs at least this large are copied through a connection of their own
+/// (`ChunkStore::copy_blob`). Checking out 8 files of 64 MiB on 4 threads took
+/// 2.2 s through one kept reader and 1.3 s with one connection each.
+const OWN_READER_BYTES: u64 = 1 << 20;
 const APPLICATION_ID: i64 = 0x534f_424a;
 const USER_VERSION: i64 = 2;
 pub(super) const MIN_CHUNK: u32 = 32 * 1024;
@@ -69,6 +73,26 @@ pub struct ChunkStore {
     /// The schema was checked by an earlier open of this value. Comparing it
     /// reads the whole catalog, and a commit or a pack opens per object.
     schema_checked: AtomicBool,
+    /// A read and a write connection, each opened on first use and kept for
+    /// this value's life: an open checks the store and costs more than a
+    /// small blob's query. Each is held for one call. A value shared by
+    /// threads runs their calls one at a time, so parallel writers each use
+    /// their own value.
+    reader: Mutex<Option<Connection>>,
+    writer: Mutex<Option<Connection>>,
+}
+
+/// A kept connection while one call holds it (`ChunkStore::kept`).
+struct Kept<'a>(MutexGuard<'a, Option<Connection>>);
+
+impl std::ops::Deref for Kept<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.0
+            .as_ref()
+            .expect("a kept connection is opened before use")
+    }
 }
 
 /// Reads blobs through one open connection.
@@ -124,7 +148,42 @@ impl ChunkStore {
             path,
             repo_id: repo_id.as_str().to_string(),
             schema_checked: AtomicBool::new(false),
+            reader: Mutex::new(None),
+            writer: Mutex::new(None),
         }
+    }
+
+    /// The connection kept in `slot`, opened by `open` on first use. Every
+    /// write through it ends its transaction, by commit or rollback, before
+    /// it returns. A call that panicked dropped its statements, so the lock's
+    /// poison is ignored.
+    fn kept(
+        slot: &Mutex<Option<Connection>>,
+        open: impl FnOnce() -> Result<Connection>,
+    ) -> Result<Kept<'_>> {
+        let mut kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.is_none() {
+            *kept = Some(open()?);
+        }
+        Ok(Kept(kept))
+    }
+
+    fn reader_connection(&self) -> Result<Kept<'_>> {
+        Self::kept(&self.reader, || self.open_readonly())
+    }
+
+    fn writer_connection(&self) -> Result<Kept<'_>> {
+        Self::kept(&self.writer, || self.open_writable())
+    }
+
+    /// Keep `connection`, already open on this store, as the reader.
+    pub(crate) fn keep_reader(&self, connection: Connection) {
+        *self
+            .reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(connection);
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -322,7 +381,7 @@ impl ChunkStore {
     }
 
     pub(crate) fn contains_complete(&self, digest: &[u8; 32], size: u64) -> Result<bool> {
-        let connection = self.open_readonly()?;
+        let connection = self.reader_connection()?;
         let found: Option<i64> = connection
             .query_row(
                 "SELECT size_bytes FROM blobs WHERE digest = ?1 AND complete = 1",
@@ -391,7 +450,7 @@ impl ChunkStore {
     {
         let expected_size_i64 = i64::try_from(expected_size)
             .map_err(|_| LocalError::Invalid("file is too large for local storage".to_string()))?;
-        let connection = self.open_writable()?;
+        let connection = self.writer_connection()?;
         delete_incomplete_blob(&connection, &expected_digest, false)?;
         connection.execute_batch("BEGIN IMMEDIATE")?;
         let prepare_result = (|| -> Result<()> {
@@ -500,9 +559,11 @@ impl ChunkStore {
         if staging == digest {
             return Ok(true);
         }
-        let mut connection = self.open_writable()?;
-        let transaction =
-            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let connection = self.writer_connection()?;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let complete: Option<bool> = transaction
             .query_row(
                 "SELECT complete FROM blobs WHERE digest=?1",
@@ -554,20 +615,24 @@ impl ChunkStore {
     ) -> Result<()> {
         let size = i64::try_from(size)
             .map_err(|_| LocalError::Invalid("file is too large for local storage".to_string()))?;
-        let connection = self.open_writable()?;
-        connection.execute_batch("BEGIN IMMEDIATE")?;
-        let changed = connection.execute(
+        let connection = self.writer_connection()?;
+        // Dropped on any error, it rolls back: the kept writer must not leave
+        // a transaction holding the write lock.
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let changed = transaction.execute(
             "UPDATE blobs SET complete = 1
              WHERE digest = ?1 AND size_bytes = ?2 AND complete = 0",
             params![digest.as_slice(), size],
         )?;
         if changed != 1 {
-            let _ = connection.execute_batch("ROLLBACK");
             return Err(LocalError::Integrity(
                 "incomplete blob disappeared before completion".to_string(),
             ));
         }
-        connection.execute_batch("COMMIT")?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -581,7 +646,13 @@ impl ChunkStore {
         expected_size: u64,
         target: &mut W,
     ) -> Result<()> {
-        let connection = self.open_readonly()?;
+        // A large copy takes longer than an open: it gets a connection of its
+        // own, so threads copying beside it do not wait for the kept reader.
+        if expected_size >= OWN_READER_BYTES {
+            let connection = self.open_readonly()?;
+            return self.copy_blob_from(&connection, blob_id, expected_size, target);
+        }
+        let connection = self.reader_connection()?;
         self.copy_blob_from(&connection, blob_id, expected_size, target)
     }
 
@@ -676,7 +747,7 @@ impl ChunkStore {
     pub fn holds_blob(&self, id: &ObjectId) -> Result<bool> {
         let digest = blob_digest(id)?;
         let held = self
-            .open_readonly()?
+            .reader_connection()?
             .query_row(
                 "SELECT 1 FROM blobs WHERE digest=?1 AND complete=1",
                 [digest.as_slice()],
@@ -689,7 +760,7 @@ impl ChunkStore {
     /// A complete blob's size; an error when it is not stored.
     pub fn blob_size(&self, id: &ObjectId) -> Result<u64> {
         let digest = blob_digest(id)?;
-        let size: i64 = self.open_readonly()?.query_row(
+        let size: i64 = self.reader_connection()?.query_row(
             "SELECT size_bytes FROM blobs WHERE digest=?1 AND complete=1",
             [digest.as_slice()],
             |row| row.get(0),
