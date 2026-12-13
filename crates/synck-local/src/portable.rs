@@ -3520,6 +3520,8 @@ pub async fn copy_repository(
     let connection = storage.open_writable().map_err(corrupt)?;
     connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
     drop(connection);
+    // Its kept read connection holds the database open.
+    drop(storage);
     sync_file(&database)?;
     sync_directory(&objects)?;
     sync_directory(&metadata)?;
