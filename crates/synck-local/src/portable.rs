@@ -191,6 +191,8 @@ pub struct PortableRepository {
     metadata: Dir,
     config: Config,
     storage: SqliteStorage,
+    /// Kept for the value's life, so its reads share one connection.
+    object_store: ChunkStore,
     _lock: Arc<RepositoryLock>,
     /// A clone's view of its origin: the origin's checkout files are the
     /// origin's, though this view has no checkout.
@@ -546,11 +548,10 @@ impl PortableRepository {
         let storage = SqliteStorage::new(root.join(".synck/repository.sqlite3"))
             .with_encrypted(config.encrypted);
         storage.open_readonly().map_err(corrupt)?;
+        let object_store =
+            ChunkStore::new(root.join(".synck").join(OBJECT_STORE_FILE), &config.repo_id);
         if config.storage_mode == StorageMode::Chunked {
-            drop(
-                ChunkStore::new(root.join(".synck").join(OBJECT_STORE_FILE), &config.repo_id)
-                    .open_readonly()?,
-            );
+            object_store.open_reader()?;
         }
         Ok(Self {
             agent_lock_tokens: Vec::new(),
@@ -558,6 +559,7 @@ impl PortableRepository {
             metadata,
             config,
             storage,
+            object_store,
             _lock: lock,
             origin_view: false,
             read_only_clone,
@@ -584,12 +586,15 @@ impl PortableRepository {
         let clone = fields.remove("origin").is_some();
         let mut view: Config = serde_json::from_value(value)?;
         view.checkout = if clone { None } else { config.checkout.clone() };
+        let object_store =
+            ChunkStore::new(root.join(".synck").join(OBJECT_STORE_FILE), &view.repo_id);
         Ok(Self {
             agent_lock_tokens: tokens.to_vec(),
             root: root.to_path_buf(),
             metadata: directory(&root.join(".synck"))?,
             config: view,
             storage,
+            object_store,
             _lock: lock,
             origin_view: clone,
             read_only_clone: false,
@@ -638,11 +643,20 @@ impl PortableRepository {
         self.config.storage_mode
     }
 
-    fn object_store(&self) -> ChunkStore {
-        ChunkStore::new(
-            self.root.join(".synck").join(OBJECT_STORE_FILE),
-            self.repo_id(),
-        )
+    fn object_store(&self) -> &ChunkStore {
+        &self.object_store
+    }
+
+    /// Makes the objects one write stored durable before its history names
+    /// them: one barrier for all of them, not one each.
+    fn sync_objects(&self) -> Result<()> {
+        match self.storage_mode() {
+            StorageMode::Chunked => {
+                self.object_store.sync_wal()?;
+                self.object_store.shrink_wal()
+            }
+            StorageMode::WholeFile => sync_directory(&self.root.join(".synck/objects")),
+        }
     }
 
     fn stored_objects(&self) -> Result<BTreeMap<String, u64>> {
@@ -1634,7 +1648,7 @@ impl PortableRepository {
 
     pub(crate) fn copy_stored_object(&self, id: &ObjectId, out: &mut dyn Write) -> Result<u64> {
         let store = self.object_store();
-        let chunked = (self.storage_mode() == StorageMode::Chunked).then_some(&store);
+        let chunked = (self.storage_mode() == StorageMode::Chunked).then_some(store);
         copy_stored(&self.root, &self.metadata, chunked, id, out)
     }
 
@@ -2499,9 +2513,10 @@ impl PortableRepository {
         }
     }
 
+    /// Stores one object; `sync_objects` makes the write's objects durable.
     fn store_bytes(&self, bytes: &[u8]) -> Result<String> {
         if self.storage_mode() == StorageMode::Chunked {
-            return self.object_store().store_bytes(bytes);
+            return self.object_store().store_bytes_before_batch_checkpoint(bytes);
         }
         let folder = "objects";
         let name = hex::encode(Sha256::digest(bytes));
@@ -2532,6 +2547,7 @@ impl PortableRepository {
         Ok(name)
     }
 
+    /// Stores one file's content; `sync_objects` makes it durable.
     fn store_file(&self, source: &Path) -> Result<BlobRef> {
         let file = open_regular_file_nofollow(source)?;
         let before = file.metadata().at("inspect capture source", source)?;
@@ -2546,8 +2562,8 @@ impl PortableRepository {
             regions,
             &self.root.join(".synck/objects"),
             &self.staging_directory()?,
-            (self.storage_mode() == StorageMode::Chunked).then_some(&store),
-            true,
+            (self.storage_mode() == StorageMode::Chunked).then_some(store),
+            false,
             None,
         )?;
         let after = fs::symlink_metadata(source).at("inspect capture source", source)?;
@@ -2754,6 +2770,7 @@ impl PortableRepository {
         self.writable()?;
         options.validate()?;
         let content = self.store_file(source)?;
+        self.sync_objects()?;
         self.create_file_content(parent, name, content, options)
             .await
     }
@@ -2892,6 +2909,7 @@ impl PortableRepository {
         for (_, bytes) in prepared.objects {
             self.store_bytes(&bytes)?;
         }
+        self.sync_objects()?;
         let commit = self
             .core()
             .append(
@@ -2923,6 +2941,7 @@ impl PortableRepository {
         self.writable()?;
         options.validate()?;
         let content = self.store_file(source)?;
+        self.sync_objects()?;
         if let Some((_, commit)) = self
             .replayed_file_write(options, Some(id), None, &content)
             .await?
@@ -3060,6 +3079,7 @@ impl PortableRepository {
                 .map_err(invalid)?;
             events.push(EventProposal::from_fields(json!({"item_id":chat,"event_type":"CHAT::MESSAGE.ATTACHMENT::CREATE","set_metadata":{"parent_item_seq":owner.head_seq + 1,"meta":meta},"set_content":EventContent::source(blob.blob_id, blob.size)}))?);
         }
+        self.sync_objects()?;
         let commit = self
             .core()
             .append_materializing_base_seq(self.repo_id().clone(), self.proposal(events))
@@ -3493,6 +3513,10 @@ pub async fn copy_repository(
         agent_lock_tokens: Vec::new(),
         root: staging.clone(),
         metadata: directory(&metadata)?,
+        object_store: ChunkStore::new(
+            staging.join(".synck").join(OBJECT_STORE_FILE),
+            &config.repo_id,
+        ),
         config,
         storage: storage.clone(),
         _lock: lock.clone(),

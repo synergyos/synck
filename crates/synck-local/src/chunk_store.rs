@@ -779,7 +779,8 @@ impl ChunkStore {
         u64::try_from(size).map_err(|_| LocalError::Integrity("negative blob size".into()))
     }
 
-    pub(crate) fn store_bytes(&self, bytes: &[u8]) -> Result<String> {
+    /// Stores `bytes` complete; `sync_wal` makes it durable.
+    pub(crate) fn store_bytes_before_batch_checkpoint(&self, bytes: &[u8]) -> Result<String> {
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         let size = bytes.len() as u64;
         if self.contains_complete(&digest, size)? {
@@ -790,7 +791,7 @@ impl ChunkStore {
             )?;
         } else {
             self.stage_blob(digest, size, bytes)?;
-            self.complete_blob(&digest, size)?;
+            self.complete_blob_before_batch_checkpoint(&digest, size)?;
         }
         Ok(hex::encode(digest))
     }
