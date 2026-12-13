@@ -1,10 +1,8 @@
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
-
-#[cfg(test)]
-use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -38,6 +36,19 @@ struct AppendMetrics {
     descendant_batches: Vec<(usize, usize)>,
 }
 
+/// The kept read connection while one read holds it (`SqliteStorage::reader`).
+struct Reader<'a>(MutexGuard<'a, Option<Connection>>);
+
+impl Deref for Reader<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.0
+            .as_ref()
+            .expect("the reader is opened before it is handed out")
+    }
+}
+
 static EXPECTED_SCHEMA: OnceLock<SchemaShape> = OnceLock::new();
 const SCHEMA: &str = include_str!("schema.sql");
 pub(crate) const STATE_SCHEMA: &str = include_str!("state-schema.sql");
@@ -46,6 +57,12 @@ pub(crate) const STATE_SCHEMA: &str = include_str!("state-schema.sql");
 pub struct SqliteStorage {
     path: PathBuf,
     encrypted: bool,
+    /// One read-only connection, opened and checked on the first read and
+    /// kept: an open costs milliseconds (the schema check, the WAL index),
+    /// a query on an open connection microseconds. Shared by clones. WAL
+    /// lets it read while another connection writes, and each statement
+    /// outside a transaction sees the latest commit.
+    reader: Arc<Mutex<Option<Connection>>>,
     #[cfg(test)]
     append_metrics: Arc<Mutex<AppendMetrics>>,
 }
@@ -69,6 +86,7 @@ impl SqliteStorage {
         Self {
             path: path.into(),
             encrypted: false,
+            reader: Arc::default(),
             #[cfg(test)]
             append_metrics: Arc::new(Mutex::new(AppendMetrics::default())),
         }
@@ -236,6 +254,21 @@ impl SqliteStorage {
         let conn = open_connection(path, flags).map_err(map_sqlite_error)?;
         configure_writable(&conn)?;
         Ok(conn)
+    }
+
+    /// The kept read connection (`reader`), opened on first use. Held for
+    /// one read; a read must not start another read while it holds it. A
+    /// read that panicked left the connection usable: its statements were
+    /// dropped, so the lock's poison is ignored.
+    fn reader(&self) -> Result<Reader<'_>, StorageError> {
+        let mut reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reader.is_none() {
+            *reader = Some(self.open_readonly()?);
+        }
+        Ok(Reader(reader))
     }
 
     pub fn open_readonly(&self) -> Result<Connection, StorageError> {
@@ -849,7 +882,7 @@ impl StorageBackend for SqliteStorage {
         repo_id: &RepoId,
         item_id: &ItemId,
     ) -> Result<Option<ItemRow>, StorageError> {
-        let conn = self.open_readonly()?;
+        let conn = self.reader()?;
         conn.query_row(
             &format!("SELECT {ITEM_COLUMNS} FROM vcs_items WHERE repo_id = ?1 AND item_id = ?2"),
             params![repo_id.as_str(), item_id.as_str()],
@@ -864,7 +897,7 @@ impl StorageBackend for SqliteStorage {
         repo_id: &RepoId,
         item_ids: &[ItemId],
     ) -> Result<Vec<ItemRow>, StorageError> {
-        let conn = self.open_readonly()?;
+        let conn = self.reader()?;
         get_items(&conn, repo_id, item_ids)
     }
 
@@ -873,7 +906,7 @@ impl StorageBackend for SqliteStorage {
         repo_id: &RepoId,
         commit_id: &CommitId,
     ) -> Result<Option<CommitRow>, StorageError> {
-        let conn = self.open_readonly()?;
+        let conn = self.reader()?;
         conn.query_row(
             &format!(
                 "SELECT {COMMIT_COLUMNS} FROM vcs_commits WHERE repo_id = ?1 AND commit_id = ?2"
@@ -893,7 +926,7 @@ impl StorageBackend for SqliteStorage {
         repo_id: &RepoId,
         operation_id: &str,
     ) -> Result<Option<CommitRow>, StorageError> {
-        let conn = self.open_readonly()?;
+        let conn = self.reader()?;
         conn.query_row(
             &format!(
                 "SELECT {COMMIT_COLUMNS} FROM vcs_commits WHERE repo_id = ?1 AND operation_id = ?2 AND commit_id IS NOT NULL"
@@ -911,7 +944,7 @@ impl StorageBackend for SqliteStorage {
         commit_id: &CommitId,
         limit: usize,
     ) -> Result<Vec<EventRow>, StorageError> {
-        let conn = self.open_readonly()?;
+        let conn = self.reader()?;
         let limit = checked_limit(limit)?;
         collect_rows(
             &conn,
@@ -934,7 +967,7 @@ impl StorageBackend for SqliteStorage {
         from_seq: i64,
         limit: usize,
     ) -> Result<Vec<EventRow>, StorageError> {
-        let conn = self.open_readonly()?;
+        let conn = self.reader()?;
         list_events_for_item(&conn, repo_id, item_id, from_seq, limit)
     }
 
@@ -945,7 +978,7 @@ impl StorageBackend for SqliteStorage {
         from_seq: i64,
         limit: usize,
     ) -> Result<Vec<RefEventRow>, StorageError> {
-        let conn = self.open_readonly()?;
+        let conn = self.reader()?;
         collect_rows(
             &conn,
             &format!(
@@ -979,7 +1012,7 @@ impl StorageBackend for SqliteStorage {
         after: Option<&RepoEventCursor>,
         limit: usize,
     ) -> Result<Vec<CommitEventRow>, StorageError> {
-        let conn = self.open_readonly()?;
+        let conn = self.reader()?;
         let (after_repo_seq, after_event_idx) = after
             .map(|cursor| (cursor.repo_seq, cursor.commit_event_idx))
             .unwrap_or((0, -1));
@@ -1031,7 +1064,7 @@ impl StorageBackend for SqliteStorage {
         after: Option<&RepoEventCursor>,
         limit: usize,
     ) -> Result<Vec<EventRow>, StorageError> {
-        let conn = self.open_readonly()?;
+        let conn = self.reader()?;
         let limit = checked_limit(limit)?;
         let (sql, values): (String, Vec<Value>) = match after {
             Some(cursor) => (
@@ -1063,7 +1096,7 @@ impl StorageBackend for SqliteStorage {
         to_repo_seq: Option<i64>,
         limit: usize,
     ) -> Result<Vec<CommitRow>, StorageError> {
-        let conn = self.open_readonly()?;
+        let conn = self.reader()?;
         let limit = checked_limit(limit)?;
         let (sql, values): (String, Vec<Value>) = match to_repo_seq {
             Some(to) => (
@@ -1111,7 +1144,7 @@ impl StorageBackend for SqliteStorage {
         lifecycle_state: Option<LifecycleState>,
         limit: usize,
     ) -> Result<Vec<ItemRow>, StorageError> {
-        let conn = self.open_readonly()?;
+        let conn = self.reader()?;
         let limit = checked_limit(limit)?;
         let lifecycle = lifecycle_state.map(lifecycle_text);
         let (sql, values): (String, Vec<Value>) = match (after, lifecycle) {
@@ -1873,7 +1906,7 @@ impl SqliteStorage {
         from_idx: usize,
         limit: usize,
     ) -> Result<Vec<CommitEventRow>, StorageError> {
-        let conn = self.open_readonly()?;
+        let conn = self.reader()?;
         collect_rows(
             &conn,
             &commit_events_sql(true),

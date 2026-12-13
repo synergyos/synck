@@ -483,6 +483,14 @@ async fn replay_reads_use_exact_operation_and_commit_bounds() {
         CoreConfig::default(),
     );
     let operation_id = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    // Opens the kept read connection before the commit: it must see it.
+    assert!(
+        storage
+            .get_commit_by_operation_id_readonly(&repo_id, operation_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let accepted = repo
         .append(
             repo_id.clone(),
