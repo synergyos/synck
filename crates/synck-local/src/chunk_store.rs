@@ -26,6 +26,8 @@ pub const OBJECT_STORE_FILE: &str = "object-store.sqlite3";
 /// (`ChunkStore::copy_blob`). Checking out 8 files of 64 MiB on 4 threads took
 /// 2.2 s through one kept reader and 1.3 s with one connection each.
 const OWN_READER_BYTES: u64 = 1 << 20;
+/// `journal_size_limit`, and the WAL size past which `shrink_wal` empties it.
+const WAL_LIMIT_BYTES: u64 = 64 << 20;
 const APPLICATION_ID: i64 = 0x534f_424a;
 const USER_VERSION: i64 = 2;
 pub(super) const MIN_CHUNK: u32 = 32 * 1024;
@@ -285,13 +287,13 @@ impl ChunkStore {
              PRAGMA synchronous = NORMAL;",
         )?;
         keep_wal_on_close(&connection)?;
-        // Content is large, and every write path ends with `checkpoint`. Each
-        // automatic checkpoint fully flushes the drive twice and stalls the other
-        // writer, so let the WAL grow to 1 GiB (32768 pages of 32 KiB) first.
-        connection.execute_batch(
+        // Each automatic checkpoint fully flushes the drive twice and stalls the
+        // other writer, so let the WAL grow to 1 GiB (32768 pages of 32 KiB)
+        // within a write; `shrink_wal` empties it once the write is over.
+        connection.execute_batch(&format!(
             "PRAGMA wal_autocheckpoint = 32768;
-             PRAGMA journal_size_limit = 67108864;",
-        )?;
+             PRAGMA journal_size_limit = {WAL_LIMIT_BYTES};"
+        ))?;
         // A commit captures files on several threads, each with its own writer.
         connection.busy_timeout(Duration::from_secs(5))?;
         let foreign_keys: i64 =
@@ -994,6 +996,26 @@ impl ChunkStore {
                 .parent()
                 .ok_or_else(|| LocalError::Invalid("object database has no directory".into()))?,
         )
+    }
+
+    /// Empties a WAL past `WAL_LIMIT_BYTES` into the database, without waiting
+    /// for readers: a blocked checkpoint copies what it can and leaves the rest
+    /// to the next write. Call it once a write is durable and over. The 1 GiB
+    /// automatic threshold keeps long writes from stopping for checkpoints
+    /// (an 891 MiB import took 5.2 s with it, 14-27 s at 32-128 MiB), but the
+    /// first connection of every process then rebuilds the WAL index from the
+    /// whole WAL (`synck info`: 115 ms at 788 MB, 21 ms once emptied, which
+    /// took 0.43 s), and the WAL holds a second copy of the content.
+    pub(crate) fn shrink_wal(&self) -> Result<()> {
+        let mut wal = self.path.clone().into_os_string();
+        wal.push("-wal");
+        if fs::metadata(&wal).map_or(true, |metadata| metadata.len() <= WAL_LIMIT_BYTES) {
+            return Ok(());
+        }
+        let connection = self.open_writable()?;
+        connection.busy_timeout(Duration::ZERO)?;
+        connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
     }
 
     #[cfg(test)]

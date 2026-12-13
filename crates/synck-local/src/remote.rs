@@ -699,7 +699,10 @@ impl<'a> Store<'a> {
 
     pub(crate) fn sync_content(&self) -> Result<()> {
         match &self.chunks {
-            Some(chunks) => chunks.sync_wal(),
+            Some(chunks) => {
+                chunks.sync_wal()?;
+                chunks.shrink_wal()
+            }
             None => crate::repository::sync_directory(&self.metadata().join("objects")),
         }
     }

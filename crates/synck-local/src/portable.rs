@@ -855,6 +855,7 @@ impl PortableRepository {
         }
         store.verify_all()?;
         store.sync_wal()?;
+        store.shrink_wal()?;
         self.config.storage_mode = StorageMode::Chunked;
         if let Err(error) = self.write_config() {
             self.config.storage_mode = StorageMode::WholeFile;
