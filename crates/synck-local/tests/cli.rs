@@ -3321,7 +3321,7 @@ fn fsck_rebuild_state_index_replaces_corrupt_derived_nodes() {
         String::from_utf8_lossy(&broken.stderr)
     );
 
-    let rebuilt = synck(temporary.path(), &["fsck", "--rebuild-state-index"]);
+    let rebuilt = synck(temporary.path(), &["fsck", "--rebuild-state-index", "--json"]);
     assert!(
         rebuilt.status.success(),
         "{}",
