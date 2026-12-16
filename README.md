@@ -7,6 +7,10 @@
 email and structured records with their complete history, in a folder you own,
 readable and verifiable without the service that produced it.
 
+Synck is short for *sync kernel*: the small core that keeps every copy of a
+record in step, with its whole history. [SynckHub](https://synckhub.com) is the
+hub built on it.
+
 ```console
 $ synck init . --author "Alex"
 initialized Synck repository 01a178e7-f433-7720-9811-70994ded0458
