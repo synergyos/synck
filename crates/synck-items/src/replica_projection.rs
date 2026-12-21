@@ -408,7 +408,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(created.item_date_kind, "SOURCE_MODIFIED");
-        assert_eq!(created.item_date_at.to_rfc3339(), "2020-05-06T07:08:09+00:00");
+        assert_eq!(
+            created.item_date_at.to_rfc3339(),
+            "2020-05-06T07:08:09+00:00"
+        );
 
         // New bytes without a date: the older file's date is gone, the
         // color stays.
@@ -439,7 +442,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(redated.item_date_kind, "SOURCE_MODIFIED");
-        assert_eq!(redated.item_date_at.to_rfc3339(), "2020-12-31T23:00:00+00:00");
+        assert_eq!(
+            redated.item_date_at.to_rfc3339(),
+            "2020-12-31T23:00:00+00:00"
+        );
     }
 
     #[test]

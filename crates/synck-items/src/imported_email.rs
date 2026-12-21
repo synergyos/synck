@@ -9,7 +9,7 @@ use std::path::Path;
 
 mod msg_rtf;
 
-pub const IMPORTED_EMAIL_PARSER_VERSION: u32 = 17;
+pub const IMPORTED_EMAIL_PARSER_VERSION: u32 = 18;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ImportedEmailLimits {
@@ -661,7 +661,9 @@ fn parse_msg(
     limits: &ImportedEmailLimits,
 ) -> Result<ParsedImportedEmail, ImportedEmailParseError> {
     let source_digest: [u8; 32] = Sha256::digest(source.as_slice()).into();
-    let (message, mapi) = match cfb::CompoundFile::open(Cursor::new(source.as_slice())) {
+    let (message, mapi, body_attachments) = match cfb::CompoundFile::open(Cursor::new(
+        source.as_slice(),
+    )) {
         Ok(mut compound) => {
             for (index, entry) in compound.walk().enumerate() {
                 require_limit(
@@ -676,11 +678,12 @@ fn parse_msg(
                 )?;
             }
             let mapi = MsgMapiIdentity::read(&mut compound, limits)?;
+            let body_attachments = msg_body_attachments(&mut compound)?;
             drop(compound);
             let normalized_source = normalize_msg_strings(source)?;
             let message = outlook_from_slice(normalized_source.as_slice())
                 .map_err(ImportedEmailParseError::InvalidFormat)?;
-            (message, mapi)
+            (message, mapi, body_attachments)
         }
         Err(cfb_error) if duplicate_minifat_reference(&cfb_error) => {
             let message = outlook_from_slice(source.as_slice()).map_err(|parse_error| {
@@ -688,7 +691,7 @@ fn parse_msg(
                     "open MSG compound file failed: {cfb_error}; direct MSG parse failed: {parse_error}"
                 ))
             })?;
-            (message, MsgMapiIdentity::default())
+            (message, MsgMapiIdentity::default(), Vec::new())
         }
         Err(error) => {
             return Err(ImportedEmailParseError::InvalidFormat(format!(
@@ -884,17 +887,22 @@ fn parse_msg(
                     html_for_cid.contains(format!("cid:{}", cid.to_ascii_lowercase()).as_str())
                 })
                 .unwrap_or(false);
-            ImportedEmailAttachment {
-                filename: msg_attachment_filename(attachment, index),
-                mime_type: normalize_mime_type(attachment.mime_tag.as_str()).unwrap_or_else(|| {
+            let mime_type =
+                normalize_mime_type(attachment.mime_tag.as_str()).unwrap_or_else(|| {
                     if attachment.is_embedded_message() {
                         "application/vnd.ms-outlook".to_string()
                     } else {
                         "application/octet-stream".to_string()
                     }
-                }),
+                });
+            // Only images: a document Outlook hides must stay reachable.
+            let body_image = mime_type.starts_with("image/")
+                && body_attachments.get(index).is_some_and(|in_body| *in_body);
+            ImportedEmailAttachment {
+                filename: msg_attachment_filename(attachment, index),
+                mime_type,
                 bytes: attachment.payload_bytes.clone(),
-                is_inline: referenced_inline,
+                is_inline: referenced_inline || body_image,
                 content_id,
                 embedded_data_image: false,
             }
@@ -1152,6 +1160,66 @@ impl MsgMapiIdentity {
             sent_representing_smtp: msg_root_string(compound, "5D02", limits)?,
         })
     }
+}
+
+/// Which of the message's attachments Outlook shows in the body instead of
+/// the attachment list, in storage order, which is msg_parser's order. The
+/// flags also cover signature and quoted images the HTML no longer names.
+fn msg_body_attachments<F: Read + std::io::Seek>(
+    compound: &mut cfb::CompoundFile<F>,
+) -> Result<Vec<bool>, ImportedEmailParseError> {
+    let mut storages: Vec<_> = compound
+        .read_storage("/")
+        .map_err(|error| {
+            ImportedEmailParseError::ParseFailed(format!("list MSG attachments failed: {error}"))
+        })?
+        .filter_map(|entry| {
+            let id = entry.name().strip_prefix("__attach_version1.0_#")?;
+            Some((u32::from_str_radix(id, 16).ok()?, entry.path().to_owned()))
+        })
+        .collect();
+    storages.sort();
+    storages
+        .into_iter()
+        .map(|(_, storage)| {
+            let path = storage.join("__properties_version1.0");
+            if !compound.is_stream(path.as_path()) {
+                return Ok(false);
+            }
+            let mut properties = Vec::new();
+            compound
+                .open_stream(path.as_path())
+                .and_then(|mut stream| stream.read_to_end(&mut properties))
+                .map_err(|error| {
+                    ImportedEmailParseError::ParseFailed(format!(
+                        "read MSG property table {} failed: {error}",
+                        path.display()
+                    ))
+                })?;
+            Ok(attachment_shown_in_body(properties.as_slice()))
+        })
+        .collect()
+}
+
+/// PidTagAttachmentHidden, or attRenderedInBody in PidTagAttachFlags, in an
+/// attachment's property table (an 8-byte header, then 16-byte entries).
+fn attachment_shown_in_body(properties: &[u8]) -> bool {
+    const ATTACHMENT_HIDDEN_TAG: u32 = 0x7ffe_000b;
+    const ATTACH_FLAGS_TAG: u32 = 0x3714_0003;
+    const RENDERED_IN_BODY: u32 = 0x4;
+    properties
+        .get(8..)
+        .unwrap_or_default()
+        .chunks_exact(16)
+        .any(|entry| {
+            let tag = u32::from_le_bytes(entry[0..4].try_into().expect("property tag bytes"));
+            let value = u32::from_le_bytes(entry[8..12].try_into().expect("property value bytes"));
+            match tag {
+                ATTACHMENT_HIDDEN_TAG => value & 0xffff != 0,
+                ATTACH_FLAGS_TAG => value & RENDERED_IN_BODY != 0,
+                _ => false,
+            }
+        })
 }
 
 /// Reads root property `tag` as Unicode (001F) or String8 (001E). These
@@ -2870,14 +2938,13 @@ mod tests {
             hex_lower(&Sha256::digest(body_html)),
             "96c87cd6806ba7c52c52532a33e07643a4d0300b21f2f0431bb3e2a2301509c5"
         );
+        // Outlook hides all eleven images; the HTML names only ten.
         assert_eq!(parsed.attachments.len(), 11);
-        assert_eq!(
+        assert!(
             parsed
                 .attachments
                 .iter()
-                .filter(|attachment| attachment.is_inline)
-                .count(),
-            10
+                .all(|attachment| attachment.is_inline)
         );
         assert_eq!(parsed.attachments[0].filename, "colors.png");
         assert_eq!(parsed.attachments[0].bytes.len(), 5_306);
@@ -2898,7 +2965,7 @@ mod tests {
         );
         assert_eq!(
             hex_lower(&Sha256::digest(&parsed.raw_rfc822)),
-            "9d6d758947271dd1a470d2fcee93afbf80ee4b74211955a507ddb0285204c527"
+            "73129c33096ddcb6d46f3a940f246ba159737a185aa00eea454077dc1056ac3c"
         );
     }
 
