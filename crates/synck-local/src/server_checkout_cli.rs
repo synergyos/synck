@@ -297,6 +297,21 @@ pub(super) fn run(
         Command::Recover { .. } => return history_only("recover"),
         Command::Deleted => return history_only("deleted"),
         Command::Withdrawn { .. } => return history_only("withdrawn"),
+        Command::Export {
+            path,
+            destination,
+            base: true,
+            ..
+        } => {
+            checkout
+                .export_base(&current, &path, &destination)
+                .map_err(failed)?;
+            print_outcome(
+                json,
+                json!({"exported": path, "item_seq": null, "destination": destination}),
+                format_args!("exported {} to {}", path.display(), destination.display()),
+            );
+        }
         Command::Export { .. } => return history_only("export"),
         Command::ExportTree { .. } => return history_only("export-tree"),
         Command::Fsck { .. } => return history_only("fsck"),

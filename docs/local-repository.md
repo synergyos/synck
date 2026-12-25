@@ -184,12 +184,20 @@ checking the file out first if needed; `--old` must occur once, or with
   ```
 
 - Anything else keeps this tree's version and writes the repository's beside
-  it as `<name>.~theirs.<ext>`, for example `plan.~theirs.docx`.
+  it as `<name>.~theirs.<ext>`, for example `plan.~theirs.docx`. Folio sheets
+  and presentations (`.fsheet`, `.fslides`) are text but are kept this way
+  too: their lines depend on each other, so a formula would point to another
+  row after a merge with an inserted one.
 
 A clean merge is an ordinary change; review it and commit. The others are
 conflicts: `status` lists them and `commit` refuses until each is resolved.
 Edit the file (remove every marker, or keep the version you want), delete the
 `~theirs` copy or keep it as a new file, then run `synck resolve PATH...`.
+A program that merges a file kept twice also needs the version both sides
+changed: `synck export PATH DESTINATION --base` writes it, and `status --json`
+gives its `base_blob_id` with the conflict. It is the same version until the
+conflict is resolved, also after more pulls, and absent when both sides added
+the file. A server checkout has `export` only with `--base`.
 `restore` and `restore-tree` drop a conflict along with the merged file.
 Changes that are not content, such as a move against an edit or a deletion
 against an edit, are not merged: `pull` fails with `CONFLICT`, writes nothing,
@@ -234,7 +242,7 @@ one of its items it can never be accepted there. `pull` then **withdraws** it:
 the held commits before the first such one stay held with their IDs, and that
 one and every later one leave the clone's history. Their changes stay in the
 working files, merged with the origin's as
-[above](#clones-one-working-tree-per-agent-or-person): text three-way with
+[above](#changed-on-both-sides): text three-way with
 markers, any other file kept with the clone's version and the origin's beside
 it. `pull` names the paths and the withdrawn saves (`unwound` and `withdrawn`
 in JSON). Check the files, `synck resolve` any conflicts and commit; `push`

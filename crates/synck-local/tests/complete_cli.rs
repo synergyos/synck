@@ -80,7 +80,13 @@ fn init_history_maintenance_and_copy_work_in_both_modes() {
         let archive = temp.path().join("archive");
         run(
             &root,
-            &["repository", "export", archive.to_str().unwrap(), "--storage-mode", mode],
+            &[
+                "repository",
+                "export",
+                archive.to_str().unwrap(),
+                "--storage-mode",
+                mode,
+            ],
         );
         let imported = temp.path().join("imported");
         run(
@@ -658,6 +664,10 @@ fn pull_merges_text_and_keeps_both_versions_of_anything_else() {
     fs::write(origin.join("a.txt"), b"1\n2\n3\n4\n5\n").unwrap();
     fs::write(origin.join("c.txt"), b"x\ny\n").unwrap();
     fs::write(origin.join("plan.bin"), b"plan\0base").unwrap();
+    // Folio sheets and presentations are text that must not merge by line.
+    for name in ["s.fsheet", "t.FSLIDES"] {
+        fs::write(origin.join(name), b"1\n2\n3\n4\n5\n").unwrap();
+    }
     run(&origin, &["init", "--author", "origin"]);
     run(&origin, &["commit", "-m", "start"]);
     run(temp.path(), &["clone", "origin", "b", "--author", "b"]);
@@ -665,6 +675,10 @@ fn pull_merges_text_and_keeps_both_versions_of_anything_else() {
     fs::write(origin.join("a.txt"), b"1 origin\n2\n3\n4\n5\n").unwrap();
     fs::write(origin.join("c.txt"), b"x origin\ny\n").unwrap();
     fs::write(origin.join("plan.bin"), b"plan\0origin").unwrap();
+    for name in ["s.fsheet", "t.FSLIDES"] {
+        fs::write(origin.join(name), b"1 origin\n2\n3\n4\n5\n").unwrap();
+        fs::write(b.join(name), b"1\n2\n3\n4\n5 b\n").unwrap();
+    }
     run(&origin, &["commit", "-m", "origin"]);
     fs::write(b.join("a.txt"), b"1\n2\n3\n4\n5 b\n").unwrap();
     fs::write(b.join("c.txt"), b"x b\ny\n").unwrap();
@@ -678,12 +692,19 @@ fn pull_merges_text_and_keeps_both_versions_of_anything_else() {
     let pulled = json(&b, &["pull", "--json"]);
     assert_eq!(
         pulled["conflicts"],
-        serde_json::json!(["c.txt", "plan.bin"])
+        serde_json::json!(["c.txt", "plan.bin", "s.fsheet", "t.FSLIDES"])
     );
     assert_eq!(
         fs::read(b.join("a.txt")).unwrap(),
         b"1 origin\n2\n3\n4\n5 b\n"
     );
+    for (name, theirs) in [
+        ("s.fsheet", "s.~theirs.fsheet"),
+        ("t.FSLIDES", "t.~theirs.FSLIDES"),
+    ] {
+        assert_eq!(fs::read(b.join(name)).unwrap(), b"1\n2\n3\n4\n5 b\n");
+        assert_eq!(fs::read(b.join(theirs)).unwrap(), b"1 origin\n2\n3\n4\n5\n");
+    }
     assert_eq!(
         fs::read(b.join("c.txt")).unwrap(),
         b"<<<<<<< ours\nx b\n=======\nx origin\n>>>>>>> theirs\ny\n"
@@ -696,6 +717,22 @@ fn pull_merges_text_and_keeps_both_versions_of_anything_else() {
     let status = json(&b, &["status", "--json"]);
     assert_eq!(status["conflicts"][1]["theirs"], "plan.~theirs.bin");
 
+    // The version both sides changed stays the one before the first pull
+    // while the conflict is unresolved, however often the origin saves.
+    fs::write(origin.join("plan.bin"), b"plan\0origin again").unwrap();
+    run(&origin, &["commit", "-m", "origin again"]);
+    run(&b, &["pull"]);
+    let base = temp.path().join("base.bin");
+    run(
+        &b,
+        &["export", "plan.bin", base.to_str().unwrap(), "--base"],
+    );
+    assert_eq!(fs::read(&base).unwrap(), b"plan\0base");
+    assert_eq!(
+        fs::read(b.join("plan.~theirs-2.bin")).unwrap(),
+        b"plan\0origin again"
+    );
+
     // Nothing is committed until every conflict is resolved.
     assert_eq!(
         fails(&b, &["commit", "-m", "b", "--json"])["error"]["kind"],
@@ -707,7 +744,10 @@ fn pull_merges_text_and_keeps_both_versions_of_anything_else() {
     );
     fs::write(b.join("c.txt"), b"x both\ny\n").unwrap();
     fs::remove_file(b.join("plan.~theirs.bin")).unwrap();
-    run(&b, &["resolve", "c.txt", "plan.bin"]);
+    run(
+        &b,
+        &["resolve", "c.txt", "plan.bin", "s.fsheet", "t.FSLIDES"],
+    );
     assert!(json(&b, &["status", "--json"]).get("conflicts").is_none());
     run(&b, &["commit", "-m", "b merged"]);
     run(&origin, &["pull"]);

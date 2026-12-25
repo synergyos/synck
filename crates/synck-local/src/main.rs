@@ -458,6 +458,9 @@ enum Command {
         /// Version to export, as listed by `versions`; the latest by default.
         #[arg(long)]
         item_seq: Option<i64>,
+        /// Export the version both sides of an unresolved conflict changed.
+        #[arg(long, conflicts_with = "item_seq")]
+        base: bool,
     },
     /// Export a folder or complete repository tree at an accepted commit.
     ExportTree {
@@ -2323,11 +2326,16 @@ async fn run_checkout(
             path,
             destination,
             item_seq,
+            base,
         } => async {
-            repository
-                .export(&current, &path, &destination, item_seq)
-                .await
-                .map_err(|error| (error, false))?;
+            if base {
+                repository.export_base(&current, &path, &destination).await
+            } else {
+                repository
+                    .export(&current, &path, &destination, item_seq)
+                    .await
+            }
+            .map_err(|error| (error, false))?;
             print_outcome(
                 json,
                 json!({"exported": path, "item_seq": item_seq, "destination": destination}),

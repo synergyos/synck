@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn resolve_export_destination(
+pub(crate) fn resolve_export_destination(
     caller: &Path,
     input: &Path,
     metadata_path: &Path,
@@ -83,6 +83,16 @@ impl Repository {
             .await?;
         self.ensure_content([(&blob_id, display.as_str(), size as u64)])?;
         self.export_object(caller, destination, &blob_id, size)
+    }
+
+    /// Copy out the version both sides of an unresolved conflict started
+    /// from, for a program that merges the file.
+    pub async fn export_base(&self, caller: &Path, input: &Path, destination: &Path) -> Result<()> {
+        self.recover().await?;
+        let path = normalize_input_path(self.root_path(), caller, input)?;
+        let base = conflict_base(self.metadata_path(), &path)?;
+        self.ensure_content([(&base.blob_id, path.as_str(), base.size as u64)])?;
+        self.export_object(caller, destination, &base.blob_id, base.size)
     }
 
     /// Copy stored bytes to `destination`, which must not exist.

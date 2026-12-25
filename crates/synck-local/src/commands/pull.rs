@@ -6,9 +6,9 @@
 //! alone. A file whose content changed on both sides is merged: text
 //! three-way, with conflict markers where both sides changed the same lines;
 //! anything else keeps this tree's version and writes the repository's beside
-//! it as `<name>.~theirs.<ext>`. Then the baseline is HEAD, and merged files
-//! are changes here like any other. Any other change on both sides, such as a
-//! move against an edit, is reported and nothing is written.
+//! it as `<name>.~theirs.<ext>` (`crate::merge`). Then the baseline is HEAD,
+//! and merged files are changes here like any other. Any other change on both
+//! sides, such as a move against an edit, is reported and nothing is written.
 //!
 //! `conflicts.json` records each merge before its file is written, so a pull
 //! repeated after an interruption keeps the merged file instead of merging it
@@ -39,6 +39,52 @@ pub(crate) struct Merged {
     pub(crate) theirs: Option<String>,
     /// Both sides changed the same lines, or the file is not text.
     pub(crate) conflicted: bool,
+    /// With `theirs`: the version both sides changed, unless both added it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) base: Option<MergeBase>,
+}
+
+/// The content both sides of a merge started from.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MergeBase {
+    pub(crate) blob_id: ObjectId,
+    pub(crate) size: i64,
+}
+
+/// The version both sides of a file kept twice started from. While an earlier
+/// conflict of the file is unresolved, the local version never took in what
+/// that pull brought, so its base stays.
+pub(crate) fn merge_base(
+    records: &[Merged],
+    item_id: &ItemId,
+    base: Option<&CommittedNode>,
+) -> Option<MergeBase> {
+    match records
+        .iter()
+        .find(|record| record.item_id == *item_id && record.theirs.is_some())
+    {
+        Some(unresolved) => unresolved.base.clone(),
+        None => base.and_then(|node| {
+            Some(MergeBase {
+                blob_id: node.blob_id.clone()?,
+                size: node.size?,
+            })
+        }),
+    }
+}
+
+/// The version both sides of the unresolved conflict at `path` started from.
+pub(crate) fn conflict_base(metadata: &Path, path: &str) -> Result<MergeBase> {
+    let record = read_conflicts(metadata)?
+        .into_iter()
+        .find(|record| record.path == path && record.theirs.is_some())
+        .ok_or_else(|| {
+            LocalError::Invalid(format!("no conflict at {path} that kept both versions"))
+        })?;
+    record.base.ok_or_else(|| {
+        LocalError::Invalid(format!("{path} has no earlier version both sides changed"))
+    })
 }
 
 /// An unresolved conflict, for `status`.
@@ -47,6 +93,20 @@ pub struct Conflict {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theirs: Option<String>,
+    /// With `theirs`: the content both sides changed, which `export --base`
+    /// writes. Absent when both sides added the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_blob_id: Option<ObjectId>,
+}
+
+impl From<Merged> for Conflict {
+    fn from(record: Merged) -> Self {
+        Self {
+            path: record.path,
+            theirs: record.theirs,
+            base_blob_id: record.base.map(|base| base.blob_id),
+        }
+    }
 }
 
 enum Resolution {
@@ -94,9 +154,9 @@ pub(crate) fn write_conflicts(metadata: &Path, records: &[Merged]) -> Result<()>
     sync_directory(metadata)
 }
 
-fn text(bytes: FileBytes) -> Option<String> {
+fn text(path: &str, bytes: FileBytes) -> Option<String> {
     match bytes {
-        FileBytes::Bytes(bytes) => crate::merge::text(bytes),
+        FileBytes::Bytes(bytes) => crate::merge::text(path, bytes),
         FileBytes::TooLarge => None,
     }
 }
@@ -487,6 +547,10 @@ impl Repository {
                     true,
                 ),
             };
+            let merge_base = theirs_path
+                .is_some()
+                .then(|| merge_base(&records, &theirs.item_id, base.get(path)))
+                .flatten();
             records.retain(|record| record.path != *path);
             records.push(Merged {
                 path: path.clone(),
@@ -495,6 +559,7 @@ impl Repository {
                 digest,
                 theirs: theirs_path,
                 conflicted,
+                base: merge_base,
             });
             resolutions.push((path, theirs, resolution));
         }
@@ -567,13 +632,13 @@ impl Repository {
         {
             let objects = self.blob_reader()?;
             let base_text = match base {
-                Some(node) => text(self.read_object_bytes(&objects, path, node)?),
+                Some(node) => text(path, self.read_object_bytes(&objects, path, node)?),
                 None => Some(String::new()),
             };
             if let (Some(base), Some(mine), Some(theirs)) = (
                 base_text,
-                text(self.read_working_bytes(path, mine)?),
-                text(self.read_object_bytes(&objects, path, theirs)?),
+                text(path, self.read_working_bytes(path, mine)?),
+                text(path, self.read_object_bytes(&objects, path, theirs)?),
             ) {
                 let merged = crate::merge::merge_text(&base, &mine, &theirs);
                 return Ok(Resolution::Text {
@@ -647,10 +712,7 @@ impl Repository {
         Ok(read_conflicts(self.metadata_path())?
             .into_iter()
             .filter(|record| record.conflicted)
-            .map(|record| Conflict {
-                path: record.path,
-                theirs: record.theirs,
-            })
+            .map(Conflict::from)
             .collect())
     }
 

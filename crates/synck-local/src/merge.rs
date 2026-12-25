@@ -2,10 +2,11 @@
 //! repository, so a client that keeps no checkout can merge the same way.
 //!
 //! A file changed on both sides in place is merged: text three-way, with
-//! conflict markers where both changed the same lines; anything else keeps
-//! the local version and writes the other beside it as
-//! `<stem>.~theirs.<ext>`. Any other change on both sides, such as a move or
-//! a delete against an edit, is a conflict and nothing is written.
+//! conflict markers where both changed the same lines; anything else, and a
+//! Folio sheet or presentation, keeps the local version and writes the other
+//! beside it as `<stem>.~theirs.<ext>`. Any other change on both sides, such
+//! as a move or a delete against an edit, is a conflict and nothing is
+//! written.
 
 /// What to do with an item both sides changed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,8 +64,18 @@ pub fn merge_text(base: &str, mine: &str, theirs: &str) -> TextMerge {
     }
 }
 
-/// `bytes` as text to merge: UTF-8 without NUL.
-pub fn text(bytes: Vec<u8>) -> Option<String> {
+/// The file at `path` as text to merge: UTF-8 without NUL. Folio sheets and
+/// presentations are text whose lines depend on each other: a formula names
+/// rows by number, so merging it with an inserted row changes its result
+/// without a conflict.
+pub fn text(path: &str, bytes: Vec<u8>) -> Option<String> {
+    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    if ["fsheet", "fslides"]
+        .iter()
+        .any(|kind| extension.eq_ignore_ascii_case(kind))
+    {
+        return None;
+    }
     String::from_utf8(bytes)
         .ok()
         .filter(|text| !text.contains('\0'))

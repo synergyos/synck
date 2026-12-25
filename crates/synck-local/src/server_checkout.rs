@@ -68,8 +68,9 @@ use uuid::Uuid;
 use crate::checkout::normalize_paths;
 use crate::commands::{
     Conflict, HistoryCommit, InverseTarget, Merged, PullOutcome, RevertIntentItem, VersionEntry,
-    build_intents, content_from_event, display_to_path, materialize_events, normalize_input_path,
-    plan_pull, pulled_paths, read_conflicts, reject_ignored_restore_descendants, select_changes,
+    build_intents, conflict_base, content_from_event, display_to_path, materialize_events,
+    merge_base, normalize_input_path, plan_pull, pulled_paths, read_conflicts,
+    reject_ignored_restore_descendants, resolve_export_destination, select_changes,
     validate_commit_message, write_conflicts,
 };
 use crate::comparison::{
@@ -1131,10 +1132,7 @@ impl ServerCheckout {
         Ok(read_conflicts(&self.metadata_path)?
             .into_iter()
             .filter(|record| record.conflicted)
-            .map(|record| Conflict {
-                path: record.path,
-                theirs: record.theirs,
-            })
+            .map(Conflict::from)
             .collect())
     }
 
@@ -1811,6 +1809,10 @@ impl ServerCheckout {
                     true,
                 ),
             };
+            let merge_base = theirs_path
+                .is_some()
+                .then(|| merge_base(&records, &theirs.item_id, old_tree.get(path)))
+                .flatten();
             records.retain(|record| record.path != *path);
             records.push(Merged {
                 path: path.clone(),
@@ -1819,6 +1821,7 @@ impl ServerCheckout {
                 digest,
                 theirs: theirs_path.clone(),
                 conflicted,
+                base: merge_base,
             });
             merged.push((path, theirs, text, theirs_path));
         }
@@ -1922,7 +1925,7 @@ impl ServerCheckout {
         mine: &WorkingNode,
     ) -> Result<Option<(Vec<u8>, bool)>> {
         let text = |bytes: FileBytes| match bytes {
-            FileBytes::Bytes(bytes) => crate::merge::text(bytes),
+            FileBytes::Bytes(bytes) => crate::merge::text(path, bytes),
             FileBytes::TooLarge => None,
         };
         let object = |node: &CommittedNode| {
@@ -2037,6 +2040,31 @@ impl ServerCheckout {
             write_conflicts(&self.metadata_path, &records)?;
         }
         Ok(())
+    }
+
+    /// Copy out the version both sides of an unresolved conflict started
+    /// from, for a program that merges the file.
+    pub fn export_base(&self, caller: &Path, input: &Path, destination: &Path) -> Result<()> {
+        let path = normalize_input_path(&self.root_path, caller, input)?;
+        let base = conflict_base(&self.metadata_path, &path)?;
+        let (parent, _, destination) =
+            resolve_export_destination(caller, destination, &self.metadata_path)?;
+        if !self.object_path(&base.blob_id)?.exists() {
+            self.cache(&self.remote()?, [base.blob_id.clone()])?;
+        }
+        let staged = parent.join(format!(".synck-tmp-{}", Uuid::new_v4()));
+        let result = std::fs::copy(self.object_path(&base.blob_id)?, &staged)
+            .at("write", &staged)
+            .and_then(|_| crate::repository::sync_file(&staged))
+            .and_then(|()| {
+                crate::repository::rename_noreplace(&staged, &destination)
+                    .at("publish export", &destination)
+            });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        result?;
+        sync_directory(&parent)
     }
 
     /// Send the working tree's changes, or those under `inputs`, as one

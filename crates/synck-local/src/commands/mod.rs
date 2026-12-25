@@ -76,6 +76,7 @@ mod withdrawn;
 pub use commit::*;
 pub use held::PushOutcome;
 pub use held::is_conflict;
+pub(crate) use export::resolve_export_destination;
 pub(crate) use held::{
     HELD_FILE, Held, PINS_DIRECTORY, Pin, PinnedUntil, empty_history, pin_path, read_held,
     stored_proposal, write_held,
@@ -83,7 +84,9 @@ pub(crate) use held::{
 pub use history::*;
 use moves::*;
 pub use pull::{Conflict, PullOutcome};
-pub(crate) use pull::{Merged, plan_pull, pulled_paths, read_conflicts, write_conflicts};
+pub(crate) use pull::{
+    Merged, conflict_base, merge_base, plan_pull, pulled_paths, read_conflicts, write_conflicts,
+};
 use pull::{PULL_INTENT_NAME, PULL_STAGE_NAME};
 pub use recover::*;
 pub(crate) use restore::*;

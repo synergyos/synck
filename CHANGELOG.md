@@ -56,6 +56,16 @@ reads only its own repository format; see [Format and compatibility](docs/format
   `CopyPart`. A program copies from its own storage with
   `portable::copy_repository` and a `Source`. A copy no longer carries
   federation domain cursors, which no local repository writes.
+- `pull` no longer merges Folio sheets and presentations (`.fsheet`,
+  `.fslides`) by line. A formula names rows by number, so a merge with an
+  inserted row changed its result without a conflict. Like any file that is
+  not text, both versions are kept.
+- `export PATH DESTINATION --base` writes the version both sides of an
+  unresolved conflict changed, for a program that merges the file, also in a
+  server checkout. `status --json` gives its `base_blob_id`
+  (`Conflict::base_blob_id`). An earlier release refuses a working tree's
+  `conflicts.json` while it holds such a conflict.
+- `synck_local::merge::text` takes the file's path.
 
 ## 0.6.0
 
