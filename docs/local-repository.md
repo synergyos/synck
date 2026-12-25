@@ -361,7 +361,7 @@ synck commit -m "Revise the brief"   # one proposal, sent at once
 
 - `status` says it is a server checkout (`"kind": "server_checkout"` in
   `--json`); `diff` compares the working files with the versions last read,
-  Office documents and PDFs by their text.
+  Office documents, PDFs and folios by their text.
 - `pull` reads the server's changes since the last read and merges them with
   local changes as a clone's pull does: text three ways, other files with a
   `~theirs` copy, and a move or delete against an edit stops with `CONFLICT`.
@@ -484,6 +484,12 @@ as Git names a function. JSON marks this `DOCUMENT`; the patch describes the
 text and cannot be applied to the file. A change only in formatting, images or
 anything else outside that text, and a document that cannot be read, shows as
 a binary difference. Files over 8 MiB are not compared.
+
+A folio (`.folio`) is compared by its parts in their order: each document, sheet
+and presentation as its own source text under `=== Name (file) ===`, then the
+fields, then a line per asset with its size and SHA-256. Comments, saved results,
+the sources of answers and the earlier version kept for tracked changes are
+left out.
 
 A PDF's text is what its pages draw, read through each font's Unicode map or
 encoding. Lines that wrap join into one paragraph, so a word added to a

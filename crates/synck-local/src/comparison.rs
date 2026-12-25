@@ -20,7 +20,8 @@ pub const TEXT_DIFF_MAX_BYTES: u64 = 8 * 1024 * 1024;
 #[derive(Debug, Eq, PartialEq)]
 pub enum TextDiffKind {
     Patch(String),
-    /// A patch of the text of an Office document or a PDF, not of its bytes.
+    /// A patch of the text of an Office document, a PDF or a folio, not of its
+    /// bytes.
     Document(String),
     Binary,
     TooLarge,
@@ -267,11 +268,10 @@ pub(crate) fn text_diff_entry(
                 &old_text,
                 &new_text,
             )?;
-            if old_sections || new_sections {
-                TextDiffKind::Document(section_headers(&patch, &old_text, &new_text))
-            } else {
-                TextDiffKind::Document(patch)
-            }
+            TextDiffKind::Document(match old_sections.or(new_sections) {
+                Some(is_section) => section_headers(&patch, &old_text, &new_text, is_section),
+                None => patch,
+            })
         };
         return Ok(Some(TextDiffEntry {
             old_path,
@@ -300,27 +300,39 @@ pub(crate) fn text_diff_entry(
     }))
 }
 
-/// The text of an Office document or a PDF at `path`, or "" for an absent
-/// side, and whether its lines fall under section lines: `Slide N`, `Sheet N`
-/// or `Page N`. None when the present side is not a readable document.
-pub(crate) fn document_text(path: Option<&str>, bytes: &[u8]) -> Option<(String, bool)> {
+/// Whether a line of a document's text starts a section.
+type IsSection = fn(&str) -> bool;
+
+/// The text of an Office document, a PDF or a folio at `path`, or "" for an
+/// absent side, and how to tell its section lines when it has them: `Slide N`,
+/// `Sheet N`, `Page N` or a folio's part. None when the present side is not a
+/// readable document.
+pub(crate) fn document_text(
+    path: Option<&str>,
+    bytes: &[u8],
+) -> Option<(String, Option<IsSection>)> {
     let Some(path) = path.map(Path::new) else {
-        return Some((String::new(), false));
+        return Some((String::new(), None));
     };
     if let Some(kind) = OoxmlKind::from_path(path) {
         let text = crate::office_text::document_text(kind, bytes)?;
-        return Some((text, kind != OoxmlKind::Docx));
+        return Some((text, (kind != OoxmlKind::Docx).then_some(is_section as _)));
     }
-    if !path.extension()?.eq_ignore_ascii_case("pdf") {
+    let extension = path.extension()?;
+    if extension.eq_ignore_ascii_case("folio") {
+        let text = crate::folio_text::document_text(bytes)?;
+        return Some((text, Some(crate::folio_text::is_section)));
+    }
+    if !extension.eq_ignore_ascii_case("pdf") {
         return None;
     }
-    Some((crate::pdf_text::document_text(bytes)?, true))
+    Some((crate::pdf_text::document_text(bytes)?, Some(is_section)))
 }
 
 /// Names the section each hunk starts in after its `@@` line, as Git names
-/// the enclosing function: the last `Page N`, `Slide N` or `Sheet N` line
-/// before the hunk, in the old text, or in the new one for an added file.
-fn section_headers(patch: &str, old_text: &str, new_text: &str) -> String {
+/// the enclosing function: the last section line before the hunk, in the old
+/// text, or in the new one for an added file.
+fn section_headers(patch: &str, old_text: &str, new_text: &str, is_section: IsSection) -> String {
     let added = old_text.is_empty();
     let lines: Vec<&str> = if added { new_text } else { old_text }.lines().collect();
     let mut out = String::with_capacity(patch.len());
@@ -514,6 +526,59 @@ mod tests {
             docx("<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Term: 12 months</w:t></w:r></w:p>");
         assert_eq!(diff_kind(old.clone(), restyled), TextDiffKind::Binary);
         assert_eq!(diff_kind(old, b"not a zip".to_vec()), TextDiffKind::Binary);
+    }
+
+    #[test]
+    fn folios_diff_by_their_parts() {
+        use std::io::Write;
+        let folio = |clause: &str, picture: &str| {
+            let info = r#"{"com.synergyos.folio":{"version":1,"parts":[
+                {"id":"a","file":"text.fdoc","name":"Agreement"},
+                {"id":"b","file":"Costs.fsheet"}]}}"#;
+            let mut output = std::io::Cursor::new(Vec::new());
+            let mut archive = rawzip::ZipArchiveWriter::new(&mut output);
+            for (name, content) in [
+                ("info.json", info),
+                ("text.fdoc", "Page 1\nOne\nTwo\nThree"),
+                ("Costs.fsheet", &format!("a\nb\nc\n{clause}\n")),
+                ("fields.json", "{}"),
+                ("results/b.json", "\u{1}"),
+                ("assets/logo.png", picture),
+            ] {
+                let (mut entry, config) = archive.new_file(name).start().unwrap();
+                let mut writer = config.wrap(&mut entry);
+                writer.write_all(content.as_bytes()).unwrap();
+                let (_, descriptor) = writer.finish().unwrap();
+                entry.finish(descriptor).unwrap();
+            }
+            archive.finish().unwrap();
+            output.into_inner()
+        };
+        let old = folio("Rent 100", "png");
+        assert_eq!(
+            document_text(Some("Deal.folio"), &old).unwrap().0,
+            "=== Agreement (text.fdoc) ===\nPage 1\nOne\nTwo\nThree\n\
+             === Costs (Costs.fsheet) ===\na\nb\nc\nRent 100\n\
+             === fields.json ===\n{}\n=== assets ===\nassets/logo.png 3 \
+             8f8cbb7dcf46e0bc7d53265749a6c17d116093a6ba95e442764060c76fd4a86c\n"
+        );
+        let path = Some("Deal.folio".to_string());
+        let entry = text_diff_entry(
+            path.clone(),
+            path,
+            Some(FileBytes::Bytes(old)),
+            Some(FileBytes::Bytes(folio("Rent 120", "png"))),
+        )
+        .unwrap()
+        .unwrap();
+        let TextDiffKind::Document(patch) = entry.kind else {
+            panic!("expected a document diff");
+        };
+        assert!(
+            patch.contains("@@ === Costs (Costs.fsheet) ===\n"),
+            "{patch}"
+        );
+        assert!(patch.contains("-Rent 100\n+Rent 120\n"), "{patch}");
     }
 
     #[test]

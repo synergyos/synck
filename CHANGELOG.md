@@ -65,6 +65,9 @@ reads only its own repository format; see [Format and compatibility](docs/format
   server checkout. `status --json` gives its `base_blob_id`
   (`Conflict::base_blob_id`). An earlier release refuses a working tree's
   `conflicts.json` while it holds such a conflict.
+- `diff` and `document_text` read folios (`.folio`): their documents, sheets
+  and presentations under a line with each name, their fields and a line per
+  asset.
 - `synck_local::merge::text` takes the file's path.
 
 ## 0.6.0

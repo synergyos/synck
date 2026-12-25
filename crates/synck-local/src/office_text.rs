@@ -11,12 +11,12 @@
 //! records. A document that cannot be read this way has no text, and `diff`
 //! reports it as a binary file.
 
-use rawzip::{CompressionMethod, ZipArchive};
+use rawzip::{CompressionMethod, ZipArchive, ZipFileHeaderRecord, ZipSliceArchive};
 
 use crate::ooxml::OoxmlKind;
 
-/// Most inflated XML read from one document.
-const MAX_XML: usize = 64 * 1024 * 1024;
+/// Most inflated content read from one document.
+pub(crate) const MAX_INFLATED: usize = 64 * 1024 * 1024;
 
 pub(crate) fn document_text(kind: OoxmlKind, bytes: &[u8]) -> Option<String> {
     let parts = parts(bytes, kind)?;
@@ -51,7 +51,7 @@ pub(crate) fn document_text(kind: OoxmlKind, bytes: &[u8]) -> Option<String> {
 fn parts(bytes: &[u8], kind: OoxmlKind) -> Option<Vec<(u32, String)>> {
     let archive = ZipArchive::from_slice(bytes).ok()?;
     let mut parts = Vec::new();
-    let mut budget = MAX_XML;
+    let mut budget = MAX_INFLATED;
     for entry in archive.entries() {
         let entry = entry.ok()?;
         let Ok(name) = std::str::from_utf8(entry.file_path().as_bytes()) else {
@@ -66,23 +66,7 @@ fn parts(bytes: &[u8], kind: OoxmlKind) -> Option<Vec<(u32, String)>> {
         let Some(number) = number else {
             continue;
         };
-        let data = archive.get_entry(entry.wayfinder()).ok()?;
-        let expected = data.claim_verifier();
-        let size = usize::try_from(expected.uncompressed_size)
-            .ok()
-            .filter(|size| *size <= budget)?;
-        let method = entry.compression_method();
-        let xml = if method == CompressionMethod::STORE {
-            data.data().to_vec()
-        } else if method == CompressionMethod::DEFLATE {
-            miniz_oxide::inflate::decompress_to_vec_with_limit(data.data(), size).ok()?
-        } else {
-            return None;
-        };
-        if xml.len() != size || rawzip::crc32(&xml) != expected.crc {
-            return None;
-        }
-        budget -= size;
+        let xml = entry_bytes(&archive, &entry, &mut budget)?;
         parts.push((number, String::from_utf8(xml).ok()?));
     }
     parts.sort_by_key(|(number, _)| *number);
@@ -90,6 +74,33 @@ fn parts(bytes: &[u8], kind: OoxmlKind) -> Option<Vec<(u32, String)>> {
         return None;
     }
     Some(parts)
+}
+
+/// One archive member's content, checked against the CRC and size the ZIP
+/// directory records and taken from `budget`.
+pub(crate) fn entry_bytes(
+    archive: &ZipSliceArchive<&[u8]>,
+    entry: &ZipFileHeaderRecord<'_>,
+    budget: &mut usize,
+) -> Option<Vec<u8>> {
+    let data = archive.get_entry(entry.wayfinder()).ok()?;
+    let expected = data.claim_verifier();
+    let size = usize::try_from(expected.uncompressed_size)
+        .ok()
+        .filter(|size| *size <= *budget)?;
+    let method = entry.compression_method();
+    let content = if method == CompressionMethod::STORE {
+        data.data().to_vec()
+    } else if method == CompressionMethod::DEFLATE {
+        miniz_oxide::inflate::decompress_to_vec_with_limit(data.data(), size).ok()?
+    } else {
+        return None;
+    };
+    if content.len() != size || rawzip::crc32(&content) != expected.crc {
+        return None;
+    }
+    *budget -= size;
+    Some(content)
 }
 
 /// `prefix<N>.xml` with N > 0.

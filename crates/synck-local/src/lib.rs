@@ -13,6 +13,7 @@ mod comparison;
 mod email_import;
 mod error;
 mod event_profile;
+mod folio_text;
 mod history_install;
 mod inspection;
 mod integrity;
@@ -80,9 +81,9 @@ pub mod server_support {
 /// Create a complete format-8 repository with chunked storage and a checkout.
 pub use portable::init_repository as init;
 
-/// The text of an Office document (`.docx`, `.xlsx`, `.pptx`) or a PDF, by
-/// `path`'s extension, as `synck diff` compares it. None when it is neither
-/// or cannot be read.
+/// The text of an Office document (`.docx`, `.xlsx`, `.pptx`), a PDF or a
+/// folio, by `path`'s extension, as `synck diff` compares it. None when it is
+/// none of them or cannot be read.
 pub fn document_text(path: &str, bytes: &[u8]) -> Option<String> {
     comparison::document_text(Some(path), bytes).map(|(text, _)| text)
 }
